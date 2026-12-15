@@ -1155,6 +1155,105 @@ void test_anthropic_messages_and_openai_responses() {
     server.stop();
 }
 
+void test_responses_reasoning_roundtrip() {
+    auto convert = [](const char* input) {
+        return serve::responses_to_chat_body(Json::parse(input)).at("messages");
+    };
+
+    // Preserve raw content, including whitespace, and do not duplicate a summary.
+    const Json raw = convert(R"({"input":[
+        {"role":"user","content":"task"},
+        {"type":"reasoning","content":[{"type":"reasoning_text","text":" first "},{"type":"text","text":"second\n"}],
+         "summary":[{"type":"summary_text","text":"not raw"}]},
+        {"type":"message","role":"assistant","content":"Working."},
+        {"type":"function_call","call_id":"c1","name":"run","arguments":"{}"},
+        {"type":"function_call","call_id":"c2","name":"run","arguments":"{}"},
+        {"type":"function_call_output","call_id":"c1","output":"ok"},
+        {"type":"function_call_output","call_id":"c2","output":"ok"}
+    ]})");
+    SEPPIA_TEST_EQ(raw.size(), std::size_t{4});
+    SEPPIA_TEST_EQ(raw.at(1).at("reasoning_content").get<std::string>(), " first second\n");
+    SEPPIA_TEST_EQ(raw.at(1).at("content").get<std::string>(), "Working.");
+    SEPPIA_TEST_EQ(raw.at(1).at("tool_calls").size(), std::size_t{2});
+    SEPPIA_TEST_EQ(raw.at(1).at("tool_calls").at(0).at("id").get<std::string>(), "c1");
+    SEPPIA_TEST_EQ(raw.at(1).at("tool_calls").at(1).at("id").get<std::string>(), "c2");
+    SEPPIA_TEST_EQ(raw.at(2).at("tool_call_id").get<std::string>(), "c1");
+    SEPPIA_TEST_EQ(raw.at(3).at("tool_call_id").get<std::string>(), "c2");
+
+    const Json calls = convert(R"({"input":[
+        {"role":"user","content":"task"},
+        {"role":"assistant","content":"Earlier response."},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"one "}]},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"two"}]},
+        {"type":"function_call","call_id":"c1","name":"run","arguments":"{}"},
+        {"type":"function_call_output","call_id":"c1","output":"ok"},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"done"}]},
+        {"role":"assistant","content":"Finished."}
+    ]})");
+    SEPPIA_TEST_EQ(calls.size(), std::size_t{5});
+    SEPPIA_TEST_CHECK(!calls.at(1).contains("reasoning_content"));
+    SEPPIA_TEST_EQ(calls.at(2).at("reasoning_content").get<std::string>(), "one two");
+    SEPPIA_TEST_EQ(calls.at(2).at("tool_calls").size(), std::size_t{1});
+    SEPPIA_TEST_EQ(calls.at(4).at("reasoning_content").get<std::string>(), "done");
+
+    const Json ignored = convert(R"({"input":[
+        {"role":"user","content":"task"},
+        {"type":"reasoning","encrypted_content":"opaque","summary":[]},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":""}]},
+        {"role":"assistant","content":"First."},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"orphan"}]},
+        "next user",
+        {"role":"assistant","content":"Second."},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"orphan"}]},
+        {"role":"developer","content":"instruction"},
+        {"role":"assistant","content":"Third."},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"trailing"}]}
+    ]})");
+    SEPPIA_TEST_EQ(ignored.size(), std::size_t{6});
+    for (const auto& m : ignored) SEPPIA_TEST_CHECK(!m.contains("reasoning_content"));
+
+    const Json tail = convert(R"({"input":[
+        {"role":"user","content":"task"},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"plan"}]},
+        {"type":"function_call","call_id":"c1","name":"run","arguments":"{}"}
+    ]})");
+    SEPPIA_TEST_EQ(tail.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(tail.at(1).at("reasoning_content").get<std::string>(), "plan");
+
+    // Replay the actual non-streaming and SSE representations emitted by Seppia.
+    text::Completion completion{};
+    completion.reasoning_content = "plan";
+    completion.content = "answer";
+    completion.finish_reason = "stop";
+    const Json response = serve::responses_object_json("j", 1, "m", completion, 1, 2);
+    auto replay = [](const Json& output) {
+        Json input = Json::array({Json{{"role", "user"}, {"content", "task"}}});
+        for (const auto& item : output) input.push_back(item);
+        return serve::responses_to_chat_body(Json{{"input", input}});
+    };
+    const Json replayed = replay(response.at("output"));
+    SEPPIA_TEST_EQ(replayed.at("messages").at(1).at("reasoning_content").get<std::string>(), "plan");
+    SEPPIA_TEST_EQ(replayed.at("messages").at(1).at("content").get<std::string>(), "answer");
+
+    struct Sink final : serve::SseSink {
+        std::string buf;
+        void write(std::string_view s) override { buf.append(s); }
+    } sink;
+    auto writer = serve::make_responses_sse_writer(sink, "j", 1, "m", 1);
+    writer->write_delta(text::Delta{.reasoning_content = "pl"}, 1);
+    writer->write_delta(text::Delta{.reasoning_content = "an"}, 1);
+    writer->write_delta(text::Delta{.content = "answer"}, 1);
+    writer->finish("stop", std::nullopt, 3);
+    const auto events = parse_named_sse(sink.buf);
+    SEPPIA_TEST_EQ(events.back().event, "response.completed");
+    const Json streamed = replay(events.back().data.at("response").at("output"));
+    SEPPIA_TEST_EQ(streamed.at("messages").at(1).at("reasoning_content").get<std::string>(), "plan");
+
+    const auto body = serve::responses_to_chat_body(Json{
+        {"input", "task"}, {"chat_template_kwargs", {{"preserve_thinking", false}}}});
+    SEPPIA_TEST_EQ(body.at("chat_template_kwargs").at("preserve_thinking").get<bool>(), false);
+}
+
 void test_cached_tokens_usage() {
     text::Completion done{};
     done.content = "ok";
@@ -1311,6 +1410,7 @@ int main() {
         test_inkling_tool_calls_http();
         test_response_format_parsing_and_toggle();
         test_anthropic_messages_and_openai_responses();
+        test_responses_reasoning_roundtrip();
         test_cached_tokens_usage();
         test_api_key_auth();
     });
