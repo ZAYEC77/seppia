@@ -37,6 +37,28 @@ Json convert_responses_content(const Json& content) {
     return parts;
 }
 
+// Prefer raw reasoning content when present; summary is the compatibility
+// fallback used by our own Responses writer. Never interpret opaque state.
+std::string responses_reasoning_text(const Json& item) {
+    auto collect = [](const Json& parts) {
+        std::string result;
+        if (!parts.is_array()) return result;
+        for (const Json& part : parts) {
+            const std::string* type = str_at(part, "type");
+            if (!type || (*type != "reasoning_text" && *type != "summary_text" &&
+                          *type != "text")) continue;
+            if (const std::string* value = str_at(part, "text")) result += *value;
+        }
+        return result;
+    };
+    if (const auto it = item.find("content"); it != item.end()) {
+        std::string raw = collect(*it);
+        if (!raw.empty()) return raw;
+    }
+    if (const auto it = item.find("summary"); it != item.end()) return collect(*it);
+    return {};
+}
+
 class ResponsesSseWriter final : public SseWriter {
   public:
     ResponsesSseWriter(SseSink& sink, std::string_view job_id, int64_t created,
@@ -344,6 +366,21 @@ Json responses_to_chat_body(const Json& body) {
         messages.push_back(Json{{"role", "user"}, {"content", *input_it}});
     } else if (input_it->is_array()) {
         Json pending_calls = Json::array();
+        std::string pending_reasoning;
+        auto flush_assistant = [&] {
+            if (pending_calls.empty()) return;
+            if (pending_reasoning.empty()) {
+                flush_pending_assistant(pending_calls, messages);
+            } else {
+                // A reasoning item starts a new assistant turn, even if the
+                // previous message was also from the assistant.
+                messages.push_back(Json{{"role", "assistant"}, {"content", ""},
+                                        {"reasoning_content", std::move(pending_reasoning)},
+                                        {"tool_calls", std::move(pending_calls)}});
+                pending_reasoning.clear();
+                pending_calls = Json::array();
+            }
+        };
         Json pending_tool_images = Json::array();
         auto flush_tool_images = [&] {
             if (!pending_tool_images.empty()) {
@@ -354,7 +391,8 @@ Json responses_to_chat_body(const Json& body) {
         };
         for (const Json& item : *input_it) {
             if (item.is_string()) {
-                flush_pending_assistant(pending_calls, messages);
+                flush_assistant();
+                pending_reasoning.clear();
                 flush_tool_images();
                 messages.push_back(Json{{"role", "user"}, {"content", item}});
                 continue;
@@ -364,14 +402,19 @@ Json responses_to_chat_body(const Json& body) {
             const std::string* role = str_at(item, "role");
 
             if ((!type || *type == "message") && role) {
-                flush_pending_assistant(pending_calls, messages);
+                flush_assistant();
                 flush_tool_images();
                 const std::string mapped_role = (*role == "developer") ? "system" : *role;
                 const auto content_it = item.find("content");
                 Json content = (content_it == item.end() || content_it->is_null())
                                    ? Json("")
                                    : convert_responses_content(*content_it);
-                messages.push_back(Json{{"role", mapped_role}, {"content", std::move(content)}});
+                Json message{{"role", mapped_role}, {"content", std::move(content)}};
+                if (mapped_role == "assistant" && !pending_reasoning.empty()) {
+                    message["reasoning_content"] = std::move(pending_reasoning);
+                }
+                pending_reasoning.clear();
+                messages.push_back(std::move(message));
             } else if (type && *type == "function_call") {
                 flush_tool_images();
                 const std::string* call_id = str_at(item, "call_id");
@@ -389,7 +432,8 @@ Json responses_to_chat_body(const Json& body) {
                                              {"type", "function"},
                                              {"function", {{"name", *name}, {"arguments", args}}}});
             } else if (type && *type == "function_call_output") {
-                flush_pending_assistant(pending_calls, messages);
+                flush_assistant();
+                pending_reasoning.clear();
                 const std::string* call_id = str_at(item, "call_id");
                 if (!call_id) throw BadRequest("function_call_output requires 'call_id'", "input");
                 const auto out_it = item.find("output");
@@ -419,14 +463,19 @@ Json responses_to_chat_body(const Json& body) {
                     }
                 }
             } else if (type && *type == "reasoning") {
-                continue;
+                std::string reasoning = responses_reasoning_text(item);
+                if (!reasoning.empty()) {
+                    flush_assistant();
+                    flush_tool_images();
+                    pending_reasoning += reasoning;
+                }
             } else {
                 throw BadRequest(
                     "unsupported input item type: " + (type ? *type : std::string("<missing>")),
                     "input");
             }
         }
-        flush_pending_assistant(pending_calls, messages);
+        flush_assistant();
         flush_tool_images();
     } else {
         throw BadRequest("'input' must be a string or an array", "input");
@@ -496,7 +545,7 @@ Json responses_to_chat_body(const Json& body) {
     for (const char* k :
          {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
           "repeat_penalty", "repetition_penalty", "repeat_last_n", "seed", "stop",
-          "parallel_tool_calls", "stream", "store"}) {
+          "parallel_tool_calls", "stream", "store", "chat_template_kwargs"}) {
         if (const auto it = body.find(k); it != body.end() && !it->is_null()) out[k] = *it;
     }
     return out;
