@@ -37,8 +37,6 @@ Json convert_responses_content(const Json& content) {
     return parts;
 }
 
-// Prefer raw reasoning content when present; summary is the compatibility
-// fallback used by our own Responses writer. Never interpret opaque state.
 std::string responses_reasoning_text(const Json& item) {
     auto collect = [](const Json& parts) {
         std::string result;
@@ -372,8 +370,6 @@ Json responses_to_chat_body(const Json& body) {
             if (pending_reasoning.empty()) {
                 flush_pending_assistant(pending_calls, messages);
             } else {
-                // A reasoning item starts a new assistant turn, even if the
-                // previous message was also from the assistant.
                 messages.push_back(Json{{"role", "assistant"}, {"content", ""},
                                         {"reasoning_content", std::move(pending_reasoning)},
                                         {"tool_calls", std::move(pending_calls)}});

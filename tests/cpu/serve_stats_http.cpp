@@ -760,7 +760,6 @@ void test_responses_reasoning_roundtrip() {
         return serve::responses_to_chat_body(Json::parse(input)).at("messages");
     };
 
-    // Preserve raw content, including whitespace, and do not duplicate a summary.
     const Json raw = convert(R"({"input":[
         {"role":"user","content":"task"},
         {"type":"reasoning","content":[{"type":"reasoning_text","text":" first "},{"type":"text","text":"second\n"}],
@@ -820,7 +819,6 @@ void test_responses_reasoning_roundtrip() {
     SEPPIA_TEST_EQ(tail.size(), std::size_t{2});
     SEPPIA_TEST_EQ(tail.at(1).at("reasoning_content").get<std::string>(), "plan");
 
-    // Replay the actual non-streaming and SSE representations emitted by Seppia.
     text::Completion completion{};
     completion.reasoning_content = "plan";
     completion.content = "answer";
