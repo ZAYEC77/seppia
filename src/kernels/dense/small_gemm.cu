@@ -2,9 +2,10 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
+#include "kernels/dense/gemv_common.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
 #include "kernels/dense/small_gemm.h"
-#include "kernels/dense/weight_tile.cuh"
+#include "kernels/dense/weight_tile_dp4a.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -175,8 +176,9 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
     const auto* ds = reinterpret_cast<const float2*>(static_cast<const std::byte*>(ws) + qs_bytes);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const detail::Q8ScratchDev q8 = detail::q8_scratch_for_current_device(stream);
     detail::s8tc_gemv_q8(w, m, qs, ds, static_cast<uint16_t*>(out_bf16), nullptr, facts.sms,
-                         use_pdl, use_l2, stream);
+                         use_pdl, use_l2, stream, q8.split_partial, q8.split_done);
 }
 
 bool supports_small_gemm_hc_mix(const weights::Dense& down_w, const weights::Dense& up_w, int m,
@@ -219,7 +221,8 @@ void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::De
                        int group_dim, float pre_scale, float tail_scale, float* tail_out,
                        void* out_bf16, void* tap_out, std::size_t tap_row_elems,
                        std::size_t tap_col_offset, void* ws, std::size_t ws_bytes,
-                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream) {
+                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                       int q8_out_slot) {
     SEPPIA_CHECK(xn_bf16 != nullptr && out_bf16 != nullptr && ws != nullptr &&
                      down_w.cols == hc_dim &&
                      supports_small_gemm_hc_mix(down_w, up_w, m, silu_rows, tail_rows, groups,
@@ -258,8 +261,9 @@ void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::De
 
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    const detail::Q8ScratchDev q8 = detail::q8_scratch_for_current_device(stream);
     detail::s8tc_gemv_q8(down_w, m, in_qs, in_ds, nullptr, part, facts.sms, use_pdl, use_l2,
-                         stream);
+                         stream, q8.split_partial, q8.split_done);
 
     const dim3 rgrid(static_cast<unsigned>(m), static_cast<unsigned>((silu_rows + 255) / 256));
     small_gemm_silu_q8_emit_kernel<<<rgrid, 256, 0, stream>>>(
@@ -267,15 +271,22 @@ void small_gemm_hc_mix(const void* xn_bf16, int m, int hc_dim, const weights::De
         tail_scale);
     CUDA_CHECK(cudaGetLastError());
 
+    const bool emit_q8 = (q8_out_slot >= 0);
+    if (emit_q8) {
+        SEPPIA_CHECK(m <= k_max_batch_decode_m && (group_dim >> 5) <= detail::k_q8_max_blocks,
+                     "dense::small_gemm_hc_mix: q8_out_slot requires m <= 32");
+    }
+    const detail::Q8ScratchDev q8_out =
+        emit_q8 ? detail::slot_of(q8, q8_out_slot) : detail::Q8ScratchDev{};
     GatedMixSpec mix_spec{};
     mix_spec.groups = groups;
     mix_spec.group_dim = group_dim;
-    mix_spec.emit_q8 = false;
+    mix_spec.emit_q8 = emit_q8;
     mix_spec.tap_out = tap_out;
     mix_spec.tap_row_elems = tap_row_elems;
     mix_spec.tap_col_offset = tap_col_offset;
     detail::s8tc_gated_mix_q8(up_w, m, lo_qs, lo_ds, xn_ptr, nullptr, nullptr,
-                              static_cast<uint16_t*>(out_bf16), nullptr, nullptr, mix_spec,
+                              static_cast<uint16_t*>(out_bf16), q8_out.qs, q8_out.ds, mix_spec,
                               facts.sms, use_pdl, use_l2, stream);
 }
 
@@ -294,5 +305,21 @@ void bf16_row1_dot(const void* x_bf16, int m, const weights::Dense& w, void* out
         w.cols, static_cast<__nv_bfloat16*>(out_bf16));
     CUDA_CHECK(cudaGetLastError());
 }
+
+#ifndef SEPPIA_HAS_SM120A
+bool supports_block_gemm_120a(const weights::Dense&, int, const gpu::Facts&,
+                              const gpu::Paths&) noexcept {
+    return false;
+}
+
+std::size_t block_gemm_120a_scratch_bytes(const weights::Dense&, int) noexcept {
+    return 0;
+}
+
+void block_gemm_120a(const void*, int, const weights::Dense&, void*, void*, std::size_t,
+                     const gpu::Facts&, const gpu::Paths&, Stream) {
+    SEPPIA_CHECK(false, "dense::block_gemm_120a: binary built without sm_120a/sm_120f support");
+}
+#endif
 
 }  // namespace seppia::kernels::dense

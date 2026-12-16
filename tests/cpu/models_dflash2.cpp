@@ -200,6 +200,131 @@ void test_checkpoint_detection() {
     SEPPIA_TEST_CHECK(!is_dflash2_checkpoint(tmp.child("nonexistent")));
 }
 
+void test_codebook_layout_and_vram_policy() {
+    const CodebookLayout i4 = plan_codebook_layout(248320, 256, weights::DenseFormat::int4);
+    const CodebookLayout i8 = plan_codebook_layout(248320, 256, weights::DenseFormat::int8);
+    SEPPIA_TEST_EQ(i4.total_bytes, std::size_t{65556480});
+    SEPPIA_TEST_EQ(i8.total_bytes, std::size_t{129126400});
+    const double i4_mib = static_cast<double>(i4.total_bytes) / (1024.0 * 1024.0);
+    const double i8_mib = static_cast<double>(i8.total_bytes) / (1024.0 * 1024.0);
+    SEPPIA_TEST_NEAR(i4_mib, 62.52, 0.05);
+    SEPPIA_TEST_NEAR(i8_mib, 123.14, 0.05);
+
+    constexpr std::size_t k_base = std::size_t{500} << 20;
+    constexpr std::size_t k_reserve = std::size_t{256} << 20;
+    const std::size_t exact_fit =
+        k_reserve + k_base + i4.total_bytes + k_codebook_vram_headroom_bytes;
+
+    SEPPIA_TEST_CHECK(!should_use_host_codebooks(false, 0, k_reserve, k_base, i4.total_bytes));
+    SEPPIA_TEST_CHECK(
+        should_use_host_codebooks(true, std::size_t{24} << 30, 0, k_base, i4.total_bytes));
+    SEPPIA_TEST_CHECK(
+        !should_use_host_codebooks(std::nullopt, exact_fit, k_reserve, k_base, i4.total_bytes));
+    SEPPIA_TEST_CHECK(
+        should_use_host_codebooks(std::nullopt, exact_fit - 1, k_reserve, k_base, i4.total_bytes));
+    SEPPIA_TEST_CHECK(should_use_host_codebooks(std::nullopt, std::size_t{1} << 30,
+                                                std::size_t{2} << 30, k_base, i4.total_bytes));
+}
+
+void test_dflash2_discovery_and_suffix_policy() {
+    test::TempDir tmp("dflash2_discover");
+    const std::filesystem::path model_dir = tmp.child("Qwen4-35B");
+    const std::filesystem::path upper_df = model_dir / "DFlash2";
+    test::write_text_file(model_dir / "config.json", R"({"architectures":["Qwen4ForCausalLM"]})");
+    test::write_text_file(upper_df / "config.json", k_qwen4_dflash2_json);
+
+    const auto found = discover_checkpoint(model_dir);
+    SEPPIA_TEST_CHECK(found.has_value());
+    SEPPIA_TEST_EQ(found->filename().string(), std::string("DFlash2"));
+
+    const std::filesystem::path sib_model = tmp.child("Inkling-2-Mini");
+    const std::filesystem::path sib_df = tmp.child("Inkling-2-Mini-DFlash2");
+    test::write_text_file(sib_model / "config.json", R"({"architectures":["Inkling2ForCausalLM"]})");
+    test::write_text_file(sib_df / "config.json", k_inkling_dflash2_json);
+    const auto found_sib = discover_checkpoint(sib_model);
+    SEPPIA_TEST_CHECK(found_sib.has_value());
+    SEPPIA_TEST_EQ(found_sib->filename().string(), std::string("Inkling-2-Mini-DFlash2"));
+
+    const std::filesystem::path plain_model = tmp.child("PlainModel");
+    test::write_text_file(plain_model / "config.json", R"({"architectures":["Other"]})");
+    SEPPIA_TEST_CHECK(!discover_checkpoint(plain_model).has_value());
+
+    draft::Settings default_s{};
+    SEPPIA_TEST_CHECK(default_s.has_dflash2_suffix);
+    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(draft::Kind::dflash2, default_s, model_dir));
+    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(draft::Kind::hybrid, default_s, model_dir));
+    SEPPIA_TEST_CHECK(!wants_hybrid_dflash2(draft::Kind::hybrid, default_s, plain_model));
+
+    draft::Settings no_suf{};
+    no_suf.has_dflash2_suffix = false;
+    SEPPIA_TEST_CHECK(!wants_hybrid_dflash2(draft::Kind::dflash2, no_suf, model_dir));
+    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(draft::Kind::hybrid, no_suf, model_dir));
+
+    draft::Settings explicit_path{};
+    explicit_path.weights_path = upper_df;
+    SEPPIA_TEST_CHECK(wants_hybrid_dflash2(draft::Kind::hybrid, explicit_path, plain_model));
+}
+
+void test_shortlist_tier_plan_and_compact_q4_policy() {
+    static_assert(k_shortlist_tier0 == 65536);
+    static_assert(k_max_shortlist_tiers == 4);
+
+    const ShortlistTierPlan p_qwen = plan_shortlist_tiers(248320, 16);
+    SEPPIA_TEST_EQ(p_qwen.count, 4);
+    SEPPIA_TEST_EQ(p_qwen.vocabs[0], 65536);
+    SEPPIA_TEST_EQ(p_qwen.vocabs[1], 131072);
+    SEPPIA_TEST_EQ(p_qwen.vocabs[2], 188416);
+    SEPPIA_TEST_EQ(p_qwen.vocabs[3], 248320);
+
+    const ShortlistTierPlan p_ink = plan_shortlist_tiers(200064, 16);
+    SEPPIA_TEST_EQ(p_ink.count, 4);
+    SEPPIA_TEST_EQ(p_ink.vocabs[0], 65536);
+    SEPPIA_TEST_EQ(p_ink.vocabs[1], 131072);
+    SEPPIA_TEST_EQ(p_ink.vocabs[2], 163840);
+    SEPPIA_TEST_EQ(p_ink.vocabs[3], 200064);
+
+    const ShortlistTierPlan p_mid = plan_shortlist_tiers(129280, 16);
+    SEPPIA_TEST_EQ(p_mid.count, 3);
+    SEPPIA_TEST_EQ(p_mid.vocabs[0], 65536);
+    SEPPIA_TEST_EQ(p_mid.vocabs[1], 94208);
+    SEPPIA_TEST_EQ(p_mid.vocabs[2], 129280);
+
+    const ShortlistTierPlan p_80k = plan_shortlist_tiers(80000, 16);
+    SEPPIA_TEST_EQ(p_80k.count, 2);
+    SEPPIA_TEST_EQ(p_80k.vocabs[0], 65536);
+    SEPPIA_TEST_EQ(p_80k.vocabs[1], 80000);
+
+    const ShortlistTierPlan p_boundary = plan_shortlist_tiers(69632, 16);
+    SEPPIA_TEST_EQ(p_boundary.count, 1);
+    SEPPIA_TEST_EQ(p_boundary.vocabs[0], 69632);
+
+    const ShortlistTierPlan p_small = plan_shortlist_tiers(64000, 16);
+    SEPPIA_TEST_EQ(p_small.count, 1);
+    SEPPIA_TEST_EQ(p_small.vocabs[0], 64000);
+
+    for (int v : {32000, 40960, 68000, 129280, 200064, 248320, 524288}) {
+        const ShortlistTierPlan p = plan_shortlist_tiers(v, 16);
+        SEPPIA_TEST_CHECK(p.count >= 1 && p.count <= k_max_shortlist_tiers);
+        SEPPIA_TEST_EQ(p.vocabs[static_cast<std::size_t>(p.count - 1)], v);
+        for (int i = 1; i < p.count; ++i) {
+            SEPPIA_TEST_CHECK(p.vocabs[static_cast<std::size_t>(i)] >
+                              p.vocabs[static_cast<std::size_t>(i - 1)]);
+        }
+    }
+
+    const std::size_t q4_2304 = q4_lm_head_bytes(65024, 2304);
+    const std::size_t q4_3072 = q4_lm_head_bytes(32256, 3072);
+    SEPPIA_TEST_EQ(q4_2304, std::size_t{4064} * 72u * 288u);
+    SEPPIA_TEST_EQ(q4_3072, std::size_t{2016} * 96u * 288u);
+
+    constexpr std::size_t k_reserve = std::size_t{512} << 20;
+    const std::size_t exact = k_reserve + q4_2304 + k_compact_q4_vram_headroom_bytes;
+    SEPPIA_TEST_CHECK(!should_build_compact_q4(exact, k_reserve, 0));
+    SEPPIA_TEST_CHECK(should_build_compact_q4(exact, k_reserve, q4_2304));
+    SEPPIA_TEST_CHECK(!should_build_compact_q4(exact - 1, k_reserve, q4_2304));
+    SEPPIA_TEST_CHECK(!should_build_compact_q4(k_reserve / 2, k_reserve, q4_2304));
+}
+
 #ifdef SEPPIA_HAS_CUDA
 void test_nn_ctx_measure_sizing() {
     const auto* aligned_ptr = reinterpret_cast<const void*>(std::uintptr_t{0x1000});
@@ -242,8 +367,9 @@ void test_nn_ctx_measure_sizing() {
         SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv(w_o, 8));
         SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv(w_d, 8));
         SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv_topk(w_h, 7, 16));
+        SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv_topk(w_h, 32, 16));
         SEPPIA_TEST_CHECK(!seppia::kernels::dense::supports_gemv_topk(w_o, 7, 16));
-        SEPPIA_TEST_CHECK(!seppia::kernels::dense::supports_gemv_topk(w_h, 9, 16));
+        SEPPIA_TEST_CHECK(!seppia::kernels::dense::supports_gemv_topk(w_h, 33, 16));
     }
     SEPPIA_TEST_EQ(seppia::kernels::dense::gemv_topk_blocks(200064),
                    seppia::kernels::dense::k_gemv_topk_max_blocks);
@@ -273,11 +399,62 @@ void test_nn_ctx_measure_sizing() {
                                weights::DenseFormat::q6_k};
     SEPPIA_TEST_CHECK(!seppia::kernels::dense::supports_gemv_topk(w_q6k, 7, 16));
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_q6k_lm_head_topk(w_q6k, 7, 16));
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_q6k_lm_head_topk(w_q6k, 64, 16));
+    SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q6k_lm_head_topk(w_q6k, 65, 16));
     SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv(w_q6k, 7));
     const weights::Dense w_i4{nullptr, nullptr, nullptr, nullptr, 2048, 10240, 128,
                               weights::DenseFormat::int4};
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 8));
-    SEPPIA_TEST_CHECK(!dflash2::kernels::supports_int4_gemv(w_i4, 9));
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 32));
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 64));
+    SEPPIA_TEST_CHECK(!dflash2::kernels::supports_int4_gemv(w_i4, 65));
+    const weights::Dense w_fc1_g128{nullptr, nullptr, nullptr, nullptr, 13824, 2304, 128,
+                                    weights::DenseFormat::int4};
+    const weights::Dense w_fc1_g32{nullptr, nullptr, nullptr, nullptr, 12288, 2048, 32,
+                                   weights::DenseFormat::int4};
+    const weights::Dense w_fc1_odd{nullptr, nullptr, nullptr, nullptr, 1025, 2048, 128,
+                                   weights::DenseFormat::int4};
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv_swiglu(w_fc1_g128, 7));
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv_swiglu(w_fc1_g32, 32));
+    SEPPIA_TEST_CHECK(!dflash2::kernels::supports_int4_gemv_swiglu(w_fc1_odd, 7));
+
+    const auto* dummy_map = reinterpret_cast<const int32_t*>(std::uintptr_t{0x2000});
+    for (int cols : {2048, 2304, 3072}) {
+        for (weights::DenseFormat fmt :
+             {weights::DenseFormat::bf16, weights::DenseFormat::fp8, weights::DenseFormat::int8,
+              weights::DenseFormat::q8_0, weights::DenseFormat::q4_k, weights::DenseFormat::q6_k,
+              weights::DenseFormat::nvfp4}) {
+            const weights::Dense w_h{nullptr, nullptr, nullptr, nullptr, 200064, cols, 0, fmt};
+            SEPPIA_TEST_CHECK(dflash2::kernels::supports_compact_q4_head(w_h));
+            SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 1, 16));
+            SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 7, 16));
+            SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 64, 16));
+            SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(w_h, 0, 16));
+            SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(w_h, 65, 16));
+            SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(w_h, 7, 17));
+            weights::Dense w_mapped = w_h;
+            w_mapped.row_map = dummy_map;
+            SEPPIA_TEST_CHECK(!dflash2::kernels::supports_compact_q4_head(w_mapped));
+            SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_mapped, 7, 16));
+        }
+    }
+    for (weights::DenseFormat fmt :
+         {weights::DenseFormat::q8_0, weights::DenseFormat::q4_k, weights::DenseFormat::q6_k}) {
+        weights::Dense w_s8{nullptr, nullptr, nullptr, nullptr, 200064, 2304, 0, fmt};
+        w_s8.layout = weights::DenseLayout::s8tc_16x32;
+        SEPPIA_TEST_CHECK(dflash2::kernels::supports_compact_q4_head(w_s8));
+        SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_s8, 7, 16));
+    }
+    const weights::Dense w_bad_cols{nullptr, nullptr, nullptr, nullptr, 200064, 2032, 0,
+                                    weights::DenseFormat::bf16};
+    SEPPIA_TEST_CHECK(!dflash2::kernels::supports_compact_q4_head(w_bad_cols));
+    const weights::Dense w_bad_kquant{nullptr, nullptr, nullptr, nullptr, 200064, 224, 0,
+                                      weights::DenseFormat::q6_k};
+    SEPPIA_TEST_CHECK(!dflash2::kernels::supports_compact_q4_head(w_bad_kquant));
+
+    const std::size_t ink_q4_scratch = measure_draft_scratch_bytes(
+        cfg, weights::DenseFormat::bf16, ink_unembed, 200064, false, 0, 0, 0, true);
+    SEPPIA_TEST_CHECK(ink_q4_scratch >= draft_bf16 && ink_q4_scratch < (8u << 20));
 
     const weights::Dense w_q6k_aligned =
         make_unembed(248320, 2048, weights::DenseFormat::q6_k, aligned_ptr);
@@ -314,6 +491,9 @@ int main() {
     return seppia::test::run("models_dflash2", [] {
         test_enum_and_config();
         test_checkpoint_detection();
+        test_codebook_layout_and_vram_policy();
+        test_dflash2_discovery_and_suffix_policy();
+        test_shortlist_tier_plan_and_compact_q4_policy();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();
 #endif

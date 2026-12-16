@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/os.h"
+#include "seppia/draft.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -21,6 +22,7 @@ inline constexpr int k_suffix_max_match = 64;
 inline constexpr int k_suffix_buckets = 65536;
 inline constexpr int k_suffix_max_probe = 64;
 inline constexpr int k_suffix_hist_cap = 524288;
+inline constexpr int k_slot_suffix_hist_tokens = 32768;
 inline constexpr uint32_t k_suffix_corpus_version = 1;
 inline constexpr uint32_t k_suffix_endian_tag = 0x01020304u;
 inline constexpr int32_t k_suffix_placeholder_sentinel = std::numeric_limits<int32_t>::max();
@@ -104,6 +106,7 @@ class SuffixIndex {
                          int32_t placeholder_id = k_suffix_placeholder_sentinel);
 
     void load_corpus(const std::filesystem::path& path);
+    void share_corpus_from(const SuffixIndex& other) noexcept;
     bool has_corpus() const noexcept { return corpus_entries_ > 0; }
     uint64_t corpus_fingerprint() const noexcept { return corpus_fp_; }
 
@@ -113,6 +116,7 @@ class SuffixIndex {
     void restore_checkpoint();
 
     std::size_t size() const noexcept { return hist_.size(); }
+    std::size_t capacity() const noexcept { return hist_.capacity(); }
     int origin_pos() const noexcept { return origin_pos_; }
 
     SuffixMatch lookup(int max_tokens = k_suffix_max_tokens) const noexcept;
@@ -151,6 +155,33 @@ class SuffixIndex {
     uint64_t corpus_tokens_n_ = 0;
     uint64_t corpus_entries_ = 0;
     uint64_t corpus_fp_ = 0;
+};
+
+class SuffixSlotPool {
+  public:
+    explicit SuffixSlotPool(int32_t placeholder_id = k_suffix_placeholder_sentinel,
+                            int solo_cap_tokens = k_suffix_hist_cap);
+
+    int init(int requested_slots, const SuffixIndex* corpus_owner = nullptr);
+    int slot_count() const noexcept { return static_cast<int>(slots_.size()); }
+    bool multi_slot_initialized() const noexcept { return initialized_; }
+    SuffixIndex& slot(int32_t slot_id) noexcept { return slots_[static_cast<std::size_t>(slot_id)]; }
+    const SuffixIndex& slot(int32_t slot_id) const noexcept {
+        return slots_[static_cast<std::size_t>(slot_id)];
+    }
+    void reset_slot(int32_t slot_id) noexcept;
+    void reset_all() noexcept;
+    void observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens);
+    void propose_slots(std::span<const ProposeSlot> reqs, std::span<int32_t> out_tokens,
+                       std::span<float> out_confs, std::span<int32_t> out_counts,
+                       int slot_stride_tokens) const noexcept;
+    std::size_t slot_capacity(int32_t slot_id) const noexcept;
+
+  private:
+    int32_t placeholder_id_ = k_suffix_placeholder_sentinel;
+    int solo_cap_tokens_ = k_suffix_hist_cap;
+    bool initialized_ = false;
+    std::vector<SuffixIndex> slots_;
 };
 
 constexpr int32_t sanitize_token_id(int32_t token_id, int32_t placeholder_id) noexcept {
@@ -192,6 +223,16 @@ inline int lookup_wide_suffix(const SuffixIndex& suffix, const SuffixAimd& aimd,
         (!m.from_corpus && m.match_len >= 8 && m.count >= 32) ? fast_win : base_win;
     const int cap = std::min(probe_cap, std::min(max_tokens, eff_win));
     return std::min(m.count, cap);
+}
+
+constexpr Proposal bind_verify_proposal(const Proposal& prop, const int32_t* dev_draft_tokens,
+                                        int draft_tokens, bool from_host_suffix) noexcept {
+    Proposal out = from_host_suffix ? Proposal{} : prop;
+    out.tokens_dev = dev_draft_tokens;
+    out.max_tokens = draft_tokens;
+    out.host_count = draft_tokens;
+    out.count_dev = nullptr;
+    return out;
 }
 
 }

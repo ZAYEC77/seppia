@@ -48,6 +48,7 @@ class Dspark final : public DeviceDrafter {
     Kind kind() const noexcept override { return Kind::dspark; }
     bool has_taps() const noexcept override { return true; }
     int max_tokens() const noexcept override { return max_tokens_; }
+    std::size_t workspace_bytes() const noexcept override { return heap_.used_bytes(); }
     uint64_t fingerprint_hash() const noexcept override { return fingerprint_hash_; }
     Proposal proposal_buffers() const noexcept override;
 
@@ -246,5 +247,11 @@ class Dspark final : public DeviceDrafter {
     void* tree_ws_ = nullptr;
     cuda::Graph commit_graph_;
 };
+
+std::unique_ptr<Drafter> make_inkling2_drafter(Kind kind, const Settings& settings,
+                                               const gpu::Facts& facts, bool use_cuda_graphs,
+                                               const std::filesystem::path& model_path,
+                                               const SharedWeights& shared_weights,
+                                               int max_ctx_tokens, Stream stream);
 
 }  // namespace seppia::draft

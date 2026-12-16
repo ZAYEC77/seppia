@@ -1,8 +1,11 @@
 #include "nn/head.h"
 
+#include "core/perf.h"
 #include "kernels/dense/dense.h"
+#include "kernels/norm/norm.h"
 #include "nn/nn_internal.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace seppia::nn {
@@ -24,7 +27,26 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                                   f.sms, c.stream);
         return;
     }
-    if (x.rows <= kernels::dense::k_max_decode_m && in_features() == kernels::dense::k_head_hidden) {
+    if (kernels::dense::supports_block_gemm_120a(w, x.rows, f, p)) {
+        auto tmp = c.scope();
+        auto y_bf16 = c.alloc<__nv_bfloat16>(x.rows, vocab_size());
+        auto ws = c.alloc_ws(kernels::dense::block_gemm_120a_scratch_bytes(w, x.rows));
+        if (c.is_measuring()) return;
+        kernels::dense::block_gemm_120a(x.data, x.rows, w, y_bf16.data, ws.data, ws.bytes, f, p,
+                                        c.stream);
+        kernels::norm::bf16_to_f32(y_bf16.data, logits.data, logits.numel(), c.stream);
+        return;
+    }
+    if (kernels::dense::supports_mx_mma(w, x.rows, f, p)) {
+        auto tmp = c.scope();
+        auto y_bf16 = c.alloc<__nv_bfloat16>(x.rows, vocab_size());
+        if (c.is_measuring()) return;
+        kernels::dense::mx_mma_bf16(x.data, x.rows, w, y_bf16.data, f, p, c.stream);
+        kernels::norm::bf16_to_f32(y_bf16.data, logits.data, logits.numel(), c.stream);
+        return;
+    }
+    if (x.rows <= kernels::dense::k_max_decode_m && in_features() == kernels::dense::k_head_hidden &&
+        kernels::dense::supports_gemv(w, x.rows)) {
         if (c.is_measuring()) return;
         kernels::dense::head(x.data, x.rows, w, logits.data, f, p, c.stream);
         return;
@@ -32,6 +54,42 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
     if (kernels::dense::supports_gemv(w, x.rows)) {
         if (c.is_measuring()) return;
         kernels::dense::gemv(x.data, x.rows, in_features(), w, logits.data, f, p, c.stream);
+        return;
+    }
+    constexpr int k_head_strip_max_rows = 64;
+    if (f.cc_major >= 8 && x.rows <= k_head_strip_max_rows &&
+        kernels::dense::supports_small_gemm_q8(
+            w, std::min(x.rows, kernels::dense::k_small_gemm_max_m))) {
+        const int strip_rows = std::min(x.rows, kernels::dense::k_small_gemm_max_m);
+        auto tmp = c.scope();
+        auto y_bf16 = c.alloc<__nv_bfloat16>(strip_rows, vocab_size());
+        auto qws = c.alloc_ws(kernels::dense::small_gemm_q8_scratch_bytes(strip_rows, in_features()));
+        if (c.is_measuring()) return;
+        const auto cols_u = static_cast<std::size_t>(in_features());
+        const auto vocab_u = static_cast<std::size_t>(vocab_size());
+        for (int off = 0; off < x.rows; off += strip_rows) {
+            const int chunk = std::min(strip_rows, x.rows - off);
+            kernels::dense::small_gemm_bf16(x.data + static_cast<std::size_t>(off) * cols_u, chunk,
+                                            in_features(), w, y_bf16.data, qws.data, qws.bytes,
+                                            false, f, p, c.stream);
+            kernels::norm::bf16_to_f32(
+                y_bf16.data, logits.data + static_cast<std::size_t>(off) * vocab_u,
+                static_cast<std::size_t>(chunk) * vocab_u, c.stream);
+        }
+        return;
+    }
+    if (w.format != weights::DenseFormat::bf16 && x.rows <= k_head_strip_max_rows &&
+        kernels::dense::supports_gemv(w, std::min(x.rows, kernels::dense::k_max_decode_m))) {
+        if (c.is_measuring()) return;
+        const auto cols_u = static_cast<std::size_t>(in_features());
+        const auto vocab_u = static_cast<std::size_t>(vocab_size());
+        for (int off = 0; off < x.rows; off += kernels::dense::k_max_decode_m) {
+            const int chunk = std::min(kernels::dense::k_max_decode_m, x.rows - off);
+            kernels::dense::gemv(x.data + static_cast<std::size_t>(off) * cols_u, chunk,
+                                 in_features(), w,
+                                 logits.data + static_cast<std::size_t>(off) * vocab_u, f, p,
+                                 c.stream);
+        }
         return;
     }
 
@@ -44,6 +102,7 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
 
     const void* w_bf16 = w.data;
     if (need_dequant) {
+        perf::state().note("head_dequant_fallback", "nn::LmHead fell back to bf16 dequant");
         kernels::dense::dequant_rows(w, w_dequant.data, c.stream);
         w_bf16 = w_dequant.data;
     }

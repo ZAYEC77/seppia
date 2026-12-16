@@ -1,6 +1,7 @@
 #pragma once
 
 #include "seppia/engine.h"
+#include "text/grammar.h"
 
 #include <functional>
 #include <optional>
@@ -13,7 +14,7 @@
 
 namespace seppia::cli {
 
-inline constexpr std::string_view k_version = "0.6.4";
+inline constexpr std::string_view k_version = "0.7.0";
 
 struct ArgError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
@@ -127,12 +128,17 @@ struct EngineFlags {
     std::string suffix_corpus;
     double min_confidence = 0.8;
     int draft_tokens = 7;
+    int draft_experts = 0;
+    std::string draft_profile;
+    bool no_prompt_skip = false;
     std::string embed_host;
     std::string kv_grow;
     std::string vision;
     std::string ple_path;
     std::string ple_io;
     std::string ple_cache;
+    std::vector<std::string> extra_weights;
+    bool verify_pack = false;
     std::vector<std::string> lora;
     std::string layer_policy;
     std::string quant_override_dir;
@@ -143,10 +149,18 @@ struct EngineFlags {
     std::string control_layer_range;
     std::string kv_host_budget;
     std::string vram_budget;
+    std::string vram_reserve_mib;
     std::string moe_host_mb;
+    std::string peer_gpus;
+    std::vector<std::string> plan_reclaim_mib;
+    bool gpu_plan = false;
     std::string kv_disk;
     std::string kv_disk_budget;
     int min_park_tokens = 256;
+    std::string max_batch;
+    std::string cache_isolation;
+    int itl_target_ms = 0;
+    bool no_multi_slot_spec = false;
     std::string qcache_dir;
     bool no_qcache = false;
     bool no_cuda_graphs = false;
@@ -156,15 +170,37 @@ struct EngineFlags {
 struct ServeFlags {
     EngineFlags engine;
     std::string host = "127.0.0.1";
+    std::string listen;
+    std::string admin_host = "127.0.0.1";
     std::string model_id;
+    std::vector<std::string> models;
+    std::string models_config;
+    std::string model_cache;
     std::string log_level = "INFO";
     std::string structured_outputs_opt = "on";
+    std::string thinking_loop_guard_opt = "on";
+    std::string thinking_close_note{text::k_default_thinking_close_note};
+    std::string thinking_loop_note{text::k_default_thinking_loop_note};
     std::string api_key;
     std::string api_key_file;
+    std::string admin_api_key;
+    std::string admin_api_key_file;
+    std::string lora_dir;
+    std::string log_format = "text";
+    std::string lang = "en";
     std::string cors_origin = "*";
     int port = 8003;
-    int max_queue = 4;
+    int admin_port = 0;
+    int stats_history = 240;
+    int rpm_limit = 0;
+    int tpm_limit = 0;
+    int max_queue = 64;
+    int max_connections = 1024;
+    int max_loaded_models = 1;
+    double queue_timeout_s = 60.0;
+    double drain_timeout_s = 30.0;
     int max_model_len = 0;
+    int thinking_answer_reserve_tokens = 0;
     int image_max_tokens = 4096;
     int max_images = 16;
     int max_image_tokens = 32768;
@@ -178,6 +214,8 @@ struct ServeFlags {
     int repeat_last_n = 0;
     bool no_banner = false;
     bool hud = false;
+    bool zdr = false;
+    bool unsafe_admin_no_auth = false;
 };
 
 struct BenchFlags {
@@ -191,6 +229,10 @@ struct BenchFlags {
     std::string suite_spec = "v3";
     std::string bench_dir;
     std::string lengths_spec;
+    std::string concurrency;
+    int requests = 0;
+    bool mixed_prefill = false;
+    bool par_test = false;
     std::string json_out;
 };
 
@@ -236,6 +278,8 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& flags, bool
 
 void add_flags(ArgParser& ap, ServeFlags& flags);
 void check_flags(const ArgParser& ap, const ServeFlags& flags, int max_single_image_tokens);
+int parse_thinking_loop_guard(std::string_view value);
+std::pair<std::string, int> parse_listen_addr(std::string_view addr);
 
 void add_flags(ArgParser& ap, BenchFlags& flags);
 void check_flags(const BenchFlags& flags);

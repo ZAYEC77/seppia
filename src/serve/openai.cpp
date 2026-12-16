@@ -1,5 +1,4 @@
 #include "serve/openai.h"
-#include "serve/telemetry.h"
 
 #include "core/log.h"
 #include "seppia/draft.h"
@@ -21,16 +20,6 @@
 namespace seppia::serve {
 namespace {
 
-struct Bound {
-    double value;
-    const char* text;
-};
-
-const Json* find_non_null(const Json& body, const char* key) {
-    const auto it = body.find(key);
-    return it == body.end() || it->is_null() ? nullptr : &*it;
-}
-
 std::string range_message(const char* key, const std::optional<Bound>& lo,
                           const std::optional<Bound>& hi) {
     return std::string("'") + key + "' must be in [" + (lo ? lo->text : "None") + ", " +
@@ -41,45 +30,6 @@ int64_t saturate_i64(double v) {
     if (v >= 9.2233720368547758e18) return std::numeric_limits<int64_t>::max();
     if (v <= -9.2233720368547758e18) return std::numeric_limits<int64_t>::min();
     return static_cast<int64_t>(v);
-}
-
-std::optional<int64_t> parse_int_field(const Json& body, const char* key,
-                                       std::optional<Bound> lo = std::nullopt,
-                                       std::optional<Bound> hi = std::nullopt) {
-    const Json* v = find_non_null(body, key);
-    if (!v) return std::nullopt;
-    if (v->is_boolean() || !v->is_number() ||
-        (v->is_number_float() && std::trunc(v->get<double>()) != v->get<double>())) {
-        throw BadRequest(std::string("'") + key + "' must be an integer", key);
-    }
-    int64_t value = 0;
-    if (v->is_number_unsigned()) {
-        value = static_cast<int64_t>(
-            std::min<uint64_t>(v->get<uint64_t>(), static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
-    } else if (v->is_number_integer()) {
-        value = v->get<int64_t>();
-    } else {
-        value = saturate_i64(v->get<double>());
-    }
-    if ((lo && static_cast<double>(value) < lo->value) ||
-        (hi && static_cast<double>(value) > hi->value)) {
-        throw BadRequest(range_message(key, lo, hi), key);
-    }
-    return value;
-}
-
-std::optional<double> parse_float_field(const Json& body, const char* key,
-                                        std::optional<Bound> lo, std::optional<Bound> hi) {
-    const Json* v = find_non_null(body, key);
-    if (!v) return std::nullopt;
-    if (v->is_boolean() || !v->is_number()) {
-        throw BadRequest(std::string("'") + key + "' must be a number", key);
-    }
-    const double value = v->get<double>();
-    if (!std::isfinite(value) || (lo && value < lo->value) || (hi && value > hi->value)) {
-        throw BadRequest(range_message(key, lo, hi), key);
-    }
-    return value;
 }
 
 int clamp_int(int64_t v) { return static_cast<int>(std::clamp<int64_t>(v, INT_MIN, INT_MAX)); }
@@ -248,15 +198,6 @@ Json usage_json(int prompt_tokens, int completion_tokens, int cached_tokens,
     };
 }
 
-Json tier_usage_json(const std::optional<tier::Usage>& u) {
-    if (!u.has_value()) return nullptr;
-    return Json{
-        {"slots_used", u->slots_used},
-        {"used_bytes", u->used_bytes},
-        {"budget_bytes", u->budget_bytes},
-    };
-}
-
 text::ResponseFormat parse_response_format(const Json& body, bool structured_outputs) {
     text::ResponseFormat out{};
     const Json* rf = find_non_null(body, "response_format");
@@ -408,6 +349,51 @@ text::ToolChoice parse_tool_choice(const Json& body, const Json* tools_ptr,
     return choice;
 }
 
+}  // namespace
+
+const Json* find_non_null(const Json& body, const char* key) {
+    const auto it = body.find(key);
+    return it == body.end() || it->is_null() ? nullptr : &*it;
+}
+
+std::optional<int64_t> parse_int_field(const Json& body, const char* key,
+                                       std::optional<Bound> lo, std::optional<Bound> hi) {
+    const Json* v = find_non_null(body, key);
+    if (!v) return std::nullopt;
+    if (v->is_boolean() || !v->is_number() ||
+        (v->is_number_float() && std::trunc(v->get<double>()) != v->get<double>())) {
+        throw BadRequest(std::string("'") + key + "' must be an integer", key);
+    }
+    int64_t value = 0;
+    if (v->is_number_unsigned()) {
+        value = static_cast<int64_t>(
+            std::min<uint64_t>(v->get<uint64_t>(), static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+    } else if (v->is_number_integer()) {
+        value = v->get<int64_t>();
+    } else {
+        value = saturate_i64(v->get<double>());
+    }
+    if ((lo && static_cast<double>(value) < lo->value) ||
+        (hi && static_cast<double>(value) > hi->value)) {
+        throw BadRequest(range_message(key, lo, hi), key);
+    }
+    return value;
+}
+
+std::optional<double> parse_float_field(const Json& body, const char* key,
+                                        std::optional<Bound> lo, std::optional<Bound> hi) {
+    const Json* v = find_non_null(body, key);
+    if (!v) return std::nullopt;
+    if (v->is_boolean() || !v->is_number()) {
+        throw BadRequest(std::string("'") + key + "' must be a number", key);
+    }
+    const double value = v->get<double>();
+    if (!std::isfinite(value) || (lo && value < lo->value) || (hi && value > hi->value)) {
+        throw BadRequest(range_message(key, lo, hi), key);
+    }
+    return value;
+}
+
 std::vector<std::pair<int32_t, float>> parse_logit_bias(const Json& body, int vocab_size) {
     std::vector<std::pair<int32_t, float>> out;
     const Json* lb = find_non_null(body, "logit_bias");
@@ -449,7 +435,98 @@ std::vector<std::pair<int32_t, float>> parse_logit_bias(const Json& body, int vo
     return out;
 }
 
-}  // namespace
+void parse_sampling_fields(const Json& body, const Sampling& defaults, int vocab_size,
+                           Sampling& out) {
+    out.temperature = static_cast<float>(
+        parse_float_field(body, "temperature", Bound{0.0, "0.0"}, Bound{2.0, "2.0"})
+            .value_or(defaults.temperature));
+    out.top_p = static_cast<float>(
+        parse_float_field(body, "top_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"})
+            .value_or(defaults.top_p));
+    if (out.top_p <= 0.0f) throw BadRequest("'top_p' must be in (0, 1]", "top_p");
+
+    if (const auto k = parse_int_field(body, "top_k", Bound{-1, "-1"})) {
+        if (*k > 0) out.top_k = clamp_int(*k);
+        else out.top_k = std::nullopt;
+    } else {
+        out.top_k = defaults.top_k;
+    }
+    out.min_p = static_cast<float>(
+        parse_float_field(body, "min_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"})
+            .value_or(defaults.min_p));
+    out.presence_penalty = static_cast<float>(
+        parse_float_field(body, "presence_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"})
+            .value_or(defaults.presence_penalty));
+    out.frequency_penalty = static_cast<float>(
+        parse_float_field(body, "frequency_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"})
+            .value_or(defaults.frequency_penalty));
+
+    const std::optional<double> rp =
+        parse_float_field(body, "repeat_penalty", Bound{0.0, "0.0"}, std::nullopt);
+    const std::optional<double> rep_p =
+        parse_float_field(body, "repetition_penalty", Bound{0.0, "0.0"}, std::nullopt);
+    if (rp.has_value() && *rp <= 0.0) {
+        throw BadRequest("'repeat_penalty' must be > 0", "repeat_penalty");
+    }
+    if (rep_p.has_value() && *rep_p <= 0.0) {
+        throw BadRequest("'repetition_penalty' must be > 0", "repetition_penalty");
+    }
+    if (rp.has_value() && rep_p.has_value() && std::fabs(*rp - *rep_p) > 1e-6) {
+        throw BadRequest("'repeat_penalty' and 'repetition_penalty' must match when both are set",
+                         "repeat_penalty");
+    }
+    out.repeat_penalty = static_cast<float>(
+        rp.has_value() ? *rp : (rep_p.has_value() ? *rep_p : defaults.repeat_penalty));
+
+    if (const auto rln = parse_int_field(body, "repeat_last_n", Bound{-1, "-1"})) {
+        out.repeat_last_n = clamp_int(*rln);
+    } else {
+        out.repeat_last_n = defaults.repeat_last_n;
+    }
+
+    out.logit_bias = parse_logit_bias(body, vocab_size);
+
+    if (const auto seed = parse_int_field(body, "seed")) {
+        out.seed = static_cast<uint64_t>(*seed);
+    }
+}
+
+std::vector<std::string> parse_stop_field(const Json& body) {
+    std::vector<std::string> out;
+    if (const Json* stop = find_non_null(body, "stop")) {
+        if (stop->is_string()) {
+            out.push_back(stop->get<std::string>());
+        } else if (stop->is_array() &&
+                   std::all_of(stop->begin(), stop->end(),
+                               [](const Json& s) { return s.is_string(); })) {
+            for (const Json& s : *stop) out.push_back(s.get<std::string>());
+        } else {
+            throw BadRequest("'stop' must be a string or a list of strings", "stop");
+        }
+    }
+    return out;
+}
+
+void parse_stream_options(const Json& body, bool& stream, bool& include_usage) {
+    if (const Json* st = find_non_null(body, "stream")) {
+        if (!st->is_boolean()) throw BadRequest("'stream' must be a boolean", "stream");
+        stream = st->get<bool>();
+    }
+    if (const Json* so = find_non_null(body, "stream_options")) {
+        if (!so->is_object()) throw BadRequest("'stream_options' must be an object", "stream_options");
+        if (!stream) {
+            throw BadRequest("'stream_options' may only be set when 'stream' is true",
+                             "stream_options");
+        }
+        if (const Json* u = find_non_null(*so, "include_usage")) {
+            if (!u->is_boolean()) {
+                throw BadRequest("'stream_options.include_usage' must be a boolean",
+                                 "stream_options");
+            }
+            include_usage = u->get<bool>();
+        }
+    }
+}
 
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
                           const Sampling& defaults, const ImageOptions& image_options,
@@ -457,6 +534,9 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     reject_unsupported_fields(body);
     if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
         throw BadRequest("only n=1 is supported", "n");
+    }
+    if (parse_int_field(body, "best_of", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
+        throw BadRequest("only best_of=1 is supported", "best_of");
     }
 
     Json kwargs = Json::object();
@@ -542,59 +622,8 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     std::optional<int64_t> max_tokens = parse_int_field(body, "max_completion_tokens", Bound{1, "1"});
     if (!max_tokens) max_tokens = parse_int_field(body, "max_tokens", Bound{1, "1"});
 
-    req.sampling.temperature = static_cast<float>(
-        parse_float_field(body, "temperature", Bound{0.0, "0.0"}, Bound{2.0, "2.0"})
-            .value_or(defaults.temperature));
-    req.sampling.top_p = static_cast<float>(
-        parse_float_field(body, "top_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"})
-            .value_or(defaults.top_p));
-    if (req.sampling.top_p <= 0.0f) throw BadRequest("'top_p' must be in (0, 1]", "top_p");
-
-    if (const auto k = parse_int_field(body, "top_k", Bound{-1, "-1"})) {
-        if (*k > 0) req.sampling.top_k = clamp_int(*k);
-        else req.sampling.top_k = std::nullopt;
-    } else {
-        req.sampling.top_k = defaults.top_k;
-    }
-    req.sampling.min_p = static_cast<float>(
-        parse_float_field(body, "min_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"})
-            .value_or(defaults.min_p));
-    req.sampling.presence_penalty = static_cast<float>(
-        parse_float_field(body, "presence_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"})
-            .value_or(defaults.presence_penalty));
-    req.sampling.frequency_penalty = static_cast<float>(
-        parse_float_field(body, "frequency_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"})
-            .value_or(defaults.frequency_penalty));
-
-    const std::optional<double> rp =
-        parse_float_field(body, "repeat_penalty", Bound{0.0, "0.0"}, std::nullopt);
-    const std::optional<double> rep_p =
-        parse_float_field(body, "repetition_penalty", Bound{0.0, "0.0"}, std::nullopt);
-    if (rp.has_value() && *rp <= 0.0) {
-        throw BadRequest("'repeat_penalty' must be > 0", "repeat_penalty");
-    }
-    if (rep_p.has_value() && *rep_p <= 0.0) {
-        throw BadRequest("'repetition_penalty' must be > 0", "repetition_penalty");
-    }
-    if (rp.has_value() && rep_p.has_value() && std::fabs(*rp - *rep_p) > 1e-6) {
-        throw BadRequest("'repeat_penalty' and 'repetition_penalty' must match when both are set",
-                         "repeat_penalty");
-    }
-    req.sampling.repeat_penalty = static_cast<float>(
-        rp.has_value() ? *rp : (rep_p.has_value() ? *rep_p : defaults.repeat_penalty));
-
-    if (const auto rln = parse_int_field(body, "repeat_last_n", Bound{-1, "-1"})) {
-        req.sampling.repeat_last_n = clamp_int(*rln);
-    } else {
-        req.sampling.repeat_last_n = defaults.repeat_last_n;
-    }
-
-    req.sampling.logit_bias =
-        parse_logit_bias(body, static_cast<int>(fmt.tokenizer().vocab_size()));
-
-    if (const auto seed = parse_int_field(body, "seed")) {
-        req.sampling.seed = static_cast<uint64_t>(*seed);
-    }
+    parse_sampling_fields(body, defaults, static_cast<int>(fmt.tokenizer().vocab_size()),
+                          req.sampling);
 
     if (const Json* ptc = find_non_null(body, "parallel_tool_calls")) {
         if (!ptc->is_boolean()) {
@@ -606,44 +635,43 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         req.thinking_budget_tokens = clamp_int(*tbt);
     }
 
-    if (const Json* stop = find_non_null(body, "stop")) {
-        if (stop->is_string()) {
-            req.stop.push_back(stop->get<std::string>());
-        } else if (stop->is_array() &&
-                   std::all_of(stop->begin(), stop->end(), [](const Json& s) { return s.is_string(); })) {
-            for (const Json& s : *stop) req.stop.push_back(s.get<std::string>());
-        } else {
-            throw BadRequest("'stop' must be a string or a list of strings", "stop");
-        }
-    }
-
-    if (const Json* st = find_non_null(body, "stream")) {
-        if (!st->is_boolean()) throw BadRequest("'stream' must be a boolean", "stream");
-        req.stream = st->get<bool>();
-    }
-    if (const Json* so = find_non_null(body, "stream_options")) {
-        if (!so->is_object()) throw BadRequest("'stream_options' must be an object", "stream_options");
-        if (!req.stream) {
-            throw BadRequest("'stream_options' may only be set when 'stream' is true",
-                             "stream_options");
-        }
-        if (const Json* u = find_non_null(*so, "include_usage")) {
-            if (!u->is_boolean()) {
-                throw BadRequest("'stream_options.include_usage' must be a boolean",
-                                 "stream_options");
-            }
-            req.include_usage = u->get<bool>();
-        }
-    }
+    req.stop = parse_stop_field(body);
+    parse_stream_options(body, req.stream, req.include_usage);
 
     req.tool_choice = tool_choice;
     req.enable_thinking = enable_thinking;
     req.response_format = response_format;
     req.max_new_tokens = static_cast<int>(std::min(max_tokens.value_or(room), room));
     if (tools_ref.is_array()) req.tools = tools_ref;
-    if (rendered.gen_prompt_tokens > 0 &&
+
+    if (options.cache_plan != nullptr && options.cache_plan->count > 0 && render_messages->is_array()) {
+        req.has_explicit_cache_control = true;
+        int prev_split = 0;
+        for (int i = 0; i < options.cache_plan->count && i < 4; ++i) {
+            const int msg_idx = options.cache_plan->message_indices[static_cast<std::size_t>(i)];
+            if (msg_idx < 0 || static_cast<std::size_t>(msg_idx) >= render_messages->size()) continue;
+            Json slice = Json::array();
+            for (int k = 0; k <= msg_idx; ++k) slice.push_back((*render_messages)[static_cast<std::size_t>(k)]);
+            const text::RenderedPrompt prefix_r = fmt.render(slice, tools_ref, chat_opts);
+            int split_pos = static_cast<int>(prefix_r.ids.size()) - prefix_r.gen_prompt_tokens;
+            if (split_pos <= prev_split ||
+                static_cast<std::size_t>(split_pos) > rendered.ids.size()) {
+                continue;
+            }
+            if (std::equal(prefix_r.ids.begin(),
+                           prefix_r.ids.begin() + static_cast<std::ptrdiff_t>(split_pos),
+                           rendered.ids.begin())) {
+                req.checkpoint_splits[static_cast<std::size_t>(req.checkpoint_split_count++)] =
+                    split_pos;
+                prev_split = split_pos;
+            }
+        }
+    }
+    if (req.checkpoint_split_count == 0 && rendered.gen_prompt_tokens > 0 &&
         static_cast<std::size_t>(rendered.gen_prompt_tokens) < rendered.ids.size()) {
-        req.checkpoint_split = static_cast<int>(rendered.ids.size()) - rendered.gen_prompt_tokens;
+        req.checkpoint_splits[0] =
+            static_cast<int>(rendered.ids.size()) - rendered.gen_prompt_tokens;
+        req.checkpoint_split_count = 1;
     }
     if (const Json* lp = find_non_null(body, "logprobs")) {
         if (!lp->is_boolean()) throw BadRequest("'logprobs' must be a boolean", "logprobs");
@@ -831,82 +859,6 @@ Json completion_json(std::string_view id, int64_t created, std::string_view mode
              {"usage", usage_json(prompt_tokens, completion_tokens, cached_tokens, result.reasoning_tokens)}};
     if (timings.has_value()) out["timings"] = timings_json(*timings);
     return out;
-}
-
-template <class T>
-Json opt_json(const std::optional<T>& v) {
-    return v.has_value() ? Json(*v) : Json();
-}
-
-Json stats_json(const LiveStats& s, const SchedulerStats& q) {
-    const GenerateStats& lr = s.last_request;
-    const telemetry::Snapshot tel = telemetry::sample();
-    const int prefilled = std::max(0, lr.prompt_tokens - lr.reused_tokens);
-    const double prefill_tok_s = lr.prefill_s > 0.0 ? static_cast<double>(prefilled) / lr.prefill_s : 0.0;
-    const double decode_tok_s =
-        (lr.decode_s > 0.0 && lr.generated_tokens > 1)
-            ? static_cast<double>(lr.generated_tokens - 1) / lr.decode_s
-            : 0.0;
-    const double spec_tpr =
-        lr.spec_rounds > 0
-            ? static_cast<double>(lr.spec_accepted_tokens + lr.spec_rounds) / static_cast<double>(lr.spec_rounds)
-            : 0.0;
-
-    return Json{
-        {"model", s.model_id},
-        {"gpu",
-         {{"name", s.gpu_name},
-          {"cc", s.gpu_cc},
-          {"sms", s.gpu_sms},
-          {"vram_used_bytes", s.vram_used_bytes},
-          {"vram_total_bytes", s.vram_total_bytes},
-          {"util_pct", opt_json(tel.gpu.util_pct)},
-          {"power_w", opt_json(tel.gpu.power_w)},
-          {"power_limit_w", opt_json(tel.gpu.power_limit_w)},
-          {"temp_c", opt_json(tel.gpu.temp_c)}}},
-        {"system",
-         {{"cpu_name", tel.system.cpu_name},
-          {"cpu_pct", opt_json(tel.system.cpu_pct)},
-          {"ram_used_bytes", tel.system.ram_used_bytes},
-          {"ram_total_bytes", tel.system.ram_total_bytes},
-          {"swap_used_bytes", tel.system.swap_used_bytes},
-          {"swap_total_bytes", tel.system.swap_total_bytes}}},
-        {"ready_s", s.ready_s},
-        {"precision", s.precision_name},
-        {"dense", s.dense_summary},
-        {"kv",
-         {{"format", std::string(kv::name_of(s.kv_format))},
-          {"bytes", s.kv_bytes},
-          {"used_tokens", s.used_ctx_tokens},
-          {"max_tokens", s.max_ctx_tokens}}},
-        {"prefill_chunk_tokens", s.prefill_chunk_tokens},
-        {"drafter",
-         {{"kind", std::string(draft::name_of(s.drafter))},
-          {"min_confidence", s.drafter_min_confidence}}},
-        {"edit", std::string(edit::name_of(s.edit_kind))},
-        {"has_vision", s.has_vision},
-        {"parking",
-         {{"host", tier_usage_json(s.parking.host)},
-          {"disk", tier_usage_json(s.parking.disk)}}},
-        {"queue",
-         {{"running", q.running},
-          {"waiting", q.waiting},
-          {"max_queue", q.max_queue}}},
-        {"last_request",
-         {{"prompt_tokens", lr.prompt_tokens},
-          {"reused_tokens", lr.reused_tokens},
-          {"generated_tokens", lr.generated_tokens},
-          {"prefill_s", lr.prefill_s},
-          {"decode_s", lr.decode_s},
-          {"ttft_s", lr.ttft_s},
-          {"prefill_tok_s", prefill_tok_s},
-          {"decode_tok_s", decode_tok_s},
-          {"spec_rounds", lr.spec_rounds},
-          {"spec_accepted_tokens", lr.spec_accepted_tokens},
-          {"spec_tokens_per_round", spec_tpr},
-          {"reuse", std::string(name_of(lr.reuse))},
-          {"finish", std::string(name_of(lr.finish))}}},
-    };
 }
 
 std::string dump(const Json& value) {

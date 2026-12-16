@@ -4,7 +4,8 @@
 #error "up_120a.cu requires sm_120a, sm_121a, or sm_120f"
 #endif
 
-#include "kernels/moe/moe_device.cuh"
+#define SEPPIA_MOE_KERNEL_NS sm120a
+#include "kernels/moe/up_fast.cuh"
 
 #include <cstdint>
 #include <type_traits>
@@ -23,10 +24,18 @@ void up_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
                                     std::decay_t<decltype(fmt_c)>::value,
                                     std::decay_t<decltype(soft_c)>::value>(
                     x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl,
-                    stream, delta_gu);
+                    stream, delta_gu, shape.swiglu_limit);
             });
         });
     });
+}
+
+void up_nvfp4_fp16tc_120a(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
+                          uint16_t* out_bf16, const Nvfp4Worklist* wl, const LaunchPolicy& policy,
+                          bool split, bool evict_first, bool enable_pdl, const Shape& shape,
+                          cudaStream_t stream, const float2* delta_gu) {
+    launch_up_nvfp4_fp16tc_impl(x_bf16, m, idx, expert, out_bf16, wl, policy, split, evict_first,
+                                enable_pdl, shape, stream, delta_gu);
 }
 
 }  // namespace seppia::kernels::moe::detail

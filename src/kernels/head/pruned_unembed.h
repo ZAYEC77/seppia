@@ -10,12 +10,11 @@
 
 namespace seppia::kernels::head::pruned {
 
-inline constexpr int k_hidden = 2304;
-inline constexpr int k_max_hidden = 2304;
+inline constexpr int k_min_hidden = 512;
+inline constexpr int k_max_hidden = 8192;
 inline constexpr int k_max_rows = 8;
+inline constexpr int k_max_batch_rows = 32;
 inline constexpr int k_max_top_k = 64;
-inline constexpr int k_words_per_plane = k_hidden / 32;
-inline constexpr int k_k_tiles = k_hidden / 256;
 inline constexpr int k_max_k_tiles = k_max_hidden / 256;
 inline constexpr int k_max_ctas = 512;
 inline constexpr std::size_t k_align_bytes = 256;
@@ -37,10 +36,110 @@ constexpr MmaMode default_mma_mode(int cc_major) noexcept {
     return cc_major >= 10 ? MmaMode::s8 : MmaMode::b1_xor;
 }
 
-static_assert(k_hidden == 2304 && (k_hidden % 256) == 0);
-static_assert(k_words_per_plane == 72 && k_k_tiles == 9);
+static_assert((k_min_hidden % 256) == 0 && (k_max_hidden % 256) == 0 &&
+              k_max_k_tiles == 32);
 
-constexpr bool is_supported_cols(int cols) noexcept { return cols == 2048 || cols == 2304; }
+constexpr bool is_supported_cols(int cols) noexcept {
+    return cols >= k_min_hidden && cols <= k_max_hidden && (cols % 256) == 0;
+}
+
+constexpr bool supports_format(
+    weights::DenseFormat fmt,
+    weights::DenseLayout layout = weights::DenseLayout::row_major) noexcept {
+    using F = weights::DenseFormat;
+    if (layout == weights::DenseLayout::s8tc_16x32) {
+        switch (fmt) {
+            case F::q4_0:
+            case F::q5_0:
+            case F::q8_0:
+            case F::q3_k:
+            case F::q4_k:
+            case F::q5_k:
+            case F::q6_k:
+            case F::iq4_nl:
+            case F::iq4_xs:
+                return true;
+            case F::bf16:
+            case F::fp8:
+            case F::int8:
+            case F::int4:
+            case F::q2_k:
+            case F::mxfp4:
+            case F::exl3:
+            case F::mxfp8:
+            case F::mxfp8_block32:
+            case F::nvfp4:
+            case F::fp8_block:
+            case F::q4_1:
+            case F::q5_1:
+            case F::q2_0:
+            case F::iq1_s:
+            case F::iq1_m:
+            case F::iq2_xxs:
+            case F::iq2_xs:
+            case F::iq2_s:
+            case F::iq3_xxs:
+            case F::iq3_s:
+                return false;
+        }
+        return false;
+    }
+    if (layout != weights::DenseLayout::row_major) return false;
+    switch (fmt) {
+        case F::bf16:
+        case F::fp8:
+        case F::int8:
+        case F::int4:
+        case F::q4_0:
+        case F::q5_0:
+        case F::q8_0:
+        case F::q2_k:
+        case F::q3_k:
+        case F::q4_k:
+        case F::q5_k:
+        case F::q6_k:
+        case F::iq4_nl:
+        case F::iq4_xs:
+        case F::mxfp4:
+        case F::nvfp4:
+            return true;
+        case F::exl3:
+        case F::mxfp8:
+        case F::mxfp8_block32:
+        case F::fp8_block:
+        case F::q4_1:
+        case F::q5_1:
+        case F::q2_0:
+        case F::iq1_s:
+        case F::iq1_m:
+        case F::iq2_xxs:
+        case F::iq2_xs:
+        case F::iq2_s:
+        case F::iq3_xxs:
+        case F::iq3_s:
+            return false;
+    }
+    return false;
+}
+
+constexpr bool supports_weights(const weights::Dense& w) noexcept {
+    if (w.data == nullptr || w.rows <= 0 || !is_supported_cols(w.cols) ||
+        w.row_map != nullptr || !supports_format(w.format, w.layout)) {
+        return false;
+    }
+    const weights::FormatSpec spec = weights::dense_spec(w.format);
+    if (w.format != weights::DenseFormat::nvfp4 && w.global_scale != 1.0f) return false;
+    if (w.layout == weights::DenseLayout::s8tc_16x32) {
+        return w.scales == nullptr;
+    }
+    if (w.format == weights::DenseFormat::int4) {
+        return w.scales != nullptr && w.group_elems == 128;
+    }
+    if (w.format == weights::DenseFormat::q8_0) {
+        return true;
+    }
+    return spec.needs_scales ? (w.scales != nullptr) : (w.scales == nullptr);
+}
 
 struct IndexBytes {
     std::size_t plane01_bytes = 0;
@@ -95,7 +194,7 @@ static_assert(std::is_trivially_copyable_v<Workspace>);
 static_assert(std::is_trivially_copyable_v<Handle>);
 static_assert(std::is_trivially_copyable_v<Stats>);
 
-constexpr IndexBytes index_bytes(int rows, int cols = k_hidden) noexcept {
+constexpr IndexBytes index_bytes(int rows, int cols = 2304) noexcept {
     if (rows <= 0 || !is_supported_cols(cols)) return IndexBytes{};
     const std::size_t v = static_cast<std::size_t>(rows);
     const std::size_t v16 = math::align_up(v, static_cast<std::size_t>(16));
@@ -116,34 +215,36 @@ constexpr IndexBytes index_bytes(int rows, int cols = k_hidden) noexcept {
 }
 
 inline constexpr std::size_t k_bplanes_bytes =
-    static_cast<std::size_t>(k_max_rows) * 2 * k_max_k_tiles * 32 * 2 * sizeof(uint32_t);
+    static_cast<std::size_t>(k_max_batch_rows) * 2 * k_max_k_tiles * 32 * 2 * sizeof(uint32_t);
 
 inline constexpr std::size_t k_header_bytes = math::align_up(
     k_bplanes_bytes +
-        sizeof(float) * (6 * k_max_rows + k_max_rows * k_max_ctas + k_max_rows * k_max_top_k) +
-        sizeof(uint64_t) * k_max_rows +
-        sizeof(int32_t) * (k_max_rows + k_max_rows * k_max_ctas + k_max_rows * k_max_top_k) +
+        sizeof(float) * (6 * k_max_batch_rows + k_max_batch_rows * k_max_ctas +
+                         k_max_batch_rows * k_max_top_k) +
+        sizeof(uint64_t) * k_max_batch_rows +
+        sizeof(int32_t) * (k_max_batch_rows + k_max_batch_rows * k_max_ctas +
+                           k_max_batch_rows * k_max_top_k) +
         sizeof(uint32_t) * 16,
     k_align_bytes);
 
 constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
-    if (max_m <= 0 || max_m > k_max_rows || rows <= 0) return 0;
+    if (max_m <= 0 || max_m > k_max_batch_rows || rows <= 0) return 0;
     const std::size_t v = static_cast<std::size_t>(rows);
     const std::size_t est =
         math::align_up(static_cast<std::size_t>(max_m) * v * sizeof(float), k_align_bytes);
     const std::size_t surv_rows = math::align_up(3 * v * sizeof(int32_t), k_align_bytes);
-    const std::size_t surv_masks = math::align_up(3 * v * sizeof(uint8_t), k_align_bytes);
+    const std::size_t surv_masks = math::align_up(3 * v * sizeof(uint32_t), k_align_bytes);
     const std::size_t topk_elems = static_cast<std::size_t>(max_m) * k_max_ctas * k_max_top_k;
     const std::size_t topk_vals = math::align_up(topk_elems * sizeof(float), k_align_bytes);
     const std::size_t topk_ids = math::align_up(topk_elems * sizeof(int32_t), k_align_bytes);
     return k_header_bytes + est + surv_rows + surv_masks + topk_vals + topk_ids;
 }
 
-constexpr std::size_t reserve_bytes(int rows, int cols = k_hidden) noexcept {
+constexpr std::size_t reserve_bytes(int rows, int cols = 2304) noexcept {
     return index_bytes(rows, cols).total_bytes + workspace_bytes(k_max_rows, rows);
 }
 
-inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = k_hidden, int sms = 0,
+inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = 2304, int sms = 0,
                         MmaMode mma_mode = MmaMode::auto_select) noexcept {
     const IndexBytes b = index_bytes(rows, cols);
     if (!base || b.total_bytes == 0 || bytes < b.total_bytes) return Index{};

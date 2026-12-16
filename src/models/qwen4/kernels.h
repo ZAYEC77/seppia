@@ -1,6 +1,8 @@
 #pragma once
 
+#include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
+#include "kernels/head/head.h"
 #include "models/qwen4/arch.h"
 #include "seppia/weights.h"
 
@@ -79,10 +81,6 @@ void scale_bf16_unpad(const __nv_bfloat16* src, int src_ld, __nv_bfloat16* dst, 
                       const float* row_scales, const float* col_scales, int rows, int cols,
                       cudaStream_t stream);
 
-void scale_i32_to_bf16_unpad(const int32_t* src, int src_ld, __nv_bfloat16* dst, int dst_ld,
-                             const float* row_scales, const float* col_scales, int rows, int cols,
-                             cudaStream_t stream);
-
 void ple_gate_value(const __nv_bfloat16* key_normed, const __nv_bfloat16* query_normed,
                     const __nv_bfloat16* value, __nv_bfloat16* gated_out, int tokens, int hc_count,
                     int hidden, cudaStream_t stream);
@@ -103,7 +101,7 @@ void ple_dilated_conv1d_silu_add_deferred(const __nv_bfloat16* x_norm,
 
 void ple_dilated_conv1d_commit(const __nv_bfloat16* conv_in_stash, float* state, int channels,
                                const kernels::TreeCommit* commit_dev, int linear_count,
-                               cudaStream_t stream);
+                               cudaStream_t stream, const int32_t* linear_count_dev = nullptr);
 
 struct PleDeviceParams {
     uint64_t multipliers[k_max_ple_ngram];
@@ -143,22 +141,6 @@ void compact_rows_u16(uint16_t* buf, int row_elems, const kernels::TreeCommit* c
 void compact_batch_rows_u16(uint16_t* const* bufs_dev, int num_bufs, int row_elems,
                             const kernels::TreeCommit* commit_dev, cudaStream_t stream);
 
-inline constexpr int k_rollback_cta_elems = 8192;
-
-struct RollbackRegion {
-    const void* snap_base = nullptr;
-    float* dst = nullptr;
-    std::size_t elems = 0;
-    uint32_t cta_begin = 0;
-    uint32_t cta_end = 0;
-    bool is_f16 = false;
-};
-static_assert(std::is_trivially_copyable_v<RollbackRegion>);
-static_assert(!std::is_polymorphic_v<RollbackRegion>);
-
-void rollback_recurrent_batched(const RollbackRegion* dev_regions, int num_regions, int total_ctas,
-                                int accepted_idx, cudaStream_t stream);
-
 void apply_imrope_neox_bf16(__nv_bfloat16* q, __nv_bfloat16* k, const int32_t* mrope_thw,
                             int tokens, int q_heads, int kv_heads, int head_dim, int rotary_dim,
                             float rope_theta, cudaStream_t stream);
@@ -170,5 +152,85 @@ void mtp_concat_eh_bf16(const __nv_bfloat16* e_norm, const __nv_bfloat16* h_norm
 void mtp_add_broadcast_bf16(const __nv_bfloat16* h_proj, const __nv_bfloat16* e_proj,
                             __nv_bfloat16* out, int tokens, int hidden, int hc_count,
                             cudaStream_t stream);
+
+void ple_dilated_conv1d_slots(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
+                              const float* conv_w, float* state_base,
+                              int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
+                              const kernels::SlotInput* slots_dev, int bucket_slots, int channels,
+                              int conv_k, int dilation, cudaStream_t stream);
+
+void ple_dilated_conv1d_deferred_slots(const __nv_bfloat16* x_norm, const __nv_bfloat16* gated_val,
+                                       const float* conv_w, const float* state_base,
+                                       int64_t state_slot_stride_elems, __nv_bfloat16* hc_state,
+                                       __nv_bfloat16* conv_in_stash,
+                                       const kernels::SlotInput* slots_dev, int bucket_slots,
+                                       int channels, int conv_k, int dilation, cudaStream_t stream);
+
+void ple_dilated_conv1d_commit_slots(const __nv_bfloat16* conv_in_stash, float* state_base,
+                                     int64_t state_slot_stride_elems, int channels,
+                                     const kernels::SlotInput* slots_dev,
+                                     const int32_t* slot_accepted_dev, int bucket_slots,
+                                     cudaStream_t stream);
+
+void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_dev,
+                                  const PleDeviceParams& params, const int32_t* tokens_dev,
+                                  const int32_t* slot_prev_tokens_dev, int prev_stride_elems,
+                                  const kernels::SlotInput* slots_dev, int bucket_slots,
+                                  int max_rows, __nv_bfloat16* out_bf16, cudaStream_t stream);
+
+void qsa_qkv_prep_slots_bf16(const __nv_bfloat16* qg, int qg_row_stride,
+                             const __nv_bfloat16* k_src, int k_row_stride,
+                             const __nv_bfloat16* v_src, int v_row_stride, const float* q_norm_w,
+                             const float* k_norm_w, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
+                             __nv_bfloat16* v_out, const kernels::SlotInput* slots_dev,
+                             int bucket_slots, int max_rows, int q_heads, int kv_heads,
+                             int head_dim, int rotary_dim, float eps, float rope_theta,
+                             bool apply_rope, cudaStream_t stream);
+
+void qsa_idx_prep_slots_bf16(const __nv_bfloat16* qk_src, int src_row_stride,
+                             const float* q_norm_w, __nv_bfloat16* q_out, __nv_bfloat16* k_out,
+                             const kernels::SlotInput* slots_dev, int bucket_slots, int max_rows,
+                             int idx_q_heads, int idx_kv_heads, int head_dim, int rotary_dim,
+                             float eps, float rope_theta, bool prepare_q, bool copy_k,
+                             cudaStream_t stream);
+
+void copy_strided_bf16(const __nv_bfloat16* src, int src_row_stride, __nv_bfloat16* dst,
+                       int dst_row_stride, int rows, int cols, cudaStream_t stream);
+
+void zero_inactive_rows_bf16(__nv_bfloat16* rows_bf16, const kernels::SlotInput* slots_dev,
+                             int bucket_slots, int batch_rows, int cols, cudaStream_t stream);
+
+struct SoloStepArgs {
+    int64_t verify_pos[2]{};
+    int64_t commit_pos0 = 0;
+    uint64_t rng_seed = 0;
+    uint64_t rng_counter = 0;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    float softcap = 0.0f;
+    int32_t ple_prev[k_max_ple_ngram]{};
+    int32_t ple_prev_count = 0;
+    int32_t pad = 0;
+};
+static_assert(std::is_trivially_copyable_v<SoloStepArgs>);
+static_assert(!std::is_polymorphic_v<SoloStepArgs>);
+
+struct SoloStepOut {
+    kernels::head::AcceptResult accept{};
+    int32_t emitted[k_max_decode_m]{};
+};
+static_assert(std::is_trivially_copyable_v<SoloStepOut>);
+static_assert(!std::is_polymorphic_v<SoloStepOut>);
+
+void apply_solo_step_args(const SoloStepArgs* args_dev, int64_t* dev_pos, int32_t* dev_ple_prev,
+                          int ple_prev_cap, cudaStream_t stream);
+
+void verify_accept_tree_topk_dev(const int32_t* topk_ids, const float* topk_vals, int top_k,
+                                 const kernels::TreeSpec* tree_spec_dev,
+                                 const SoloStepArgs* args_dev,
+                                 kernels::head::AcceptResult* accept_out,
+                                 kernels::TreeCommit* commit_out, int32_t* emitted_out,
+                                 cudaStream_t stream);
 
 }  // namespace seppia::models::qwen4::kernels_q4

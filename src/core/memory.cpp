@@ -81,8 +81,14 @@ bool reserve_pin_quota(std::size_t span, std::string* error_out) {
 
 }  // namespace
 
+bool has_driver() noexcept {
+    static const bool present = os::open_cuda_driver_library() != nullptr;
+    return present;
+}
+
 DeviceBuffer::DeviceBuffer(std::size_t bytes) : bytes_(bytes) {
     if (bytes == 0) return;
+    if (!has_driver()) throw std::runtime_error("cuda::DeviceBuffer: NVIDIA CUDA driver not found");
     void* ptr = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, bytes);
     if (err != cudaSuccess) {
@@ -200,12 +206,31 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
         os::trim_working_set(std::size_t{256} << 20);
     }
 
+    if (!has_driver()) {
+        g_pinned_bytes.fetch_sub(span, std::memory_order_acq_rel);
+        if (error_out) {
+            *error_out = "cudaHostRegister(" + detail::format_mib(span) +
+                         " MiB) failed: NVIDIA CUDA driver not found";
+        }
+        if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
+        return false;
+    }
+
     const cudaError_t err =
         cudaHostRegister(data_ + start, span, cudaHostRegisterPortable | cudaHostRegisterMapped);
     if (err == cudaSuccess) {
         pinned_base_ = data_ + start;
         pinned_bytes_ = span;
         is_pinned_ = true;
+        device_ptr_ = nullptr;
+        if (pinned_base_ == data_) {
+            void* dev = nullptr;
+            if (cudaHostGetDevicePointer(&dev, data_, 0) == cudaSuccess) {
+                device_ptr_ = dev;
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
         return true;
     }
     g_pinned_bytes.fetch_sub(span, std::memory_order_acq_rel);
@@ -224,6 +249,7 @@ void PinnedHost::unpin() noexcept {
         g_pinned_bytes.fetch_sub(pinned_bytes_, std::memory_order_acq_rel);
     }
     pinned_base_ = nullptr;
+    device_ptr_ = nullptr;
     pinned_bytes_ = 0;
     is_pinned_ = false;
 }
@@ -236,6 +262,7 @@ void* PinnedHost::device_ptr(std::string* error_out) const {
         if (error_out) *error_out = "cudaHostGetDevicePointer failed: buffer is not pinned";
         return nullptr;
     }
+    if (device_ptr_ != nullptr) return device_ptr_;
     void* dev = nullptr;
     const cudaError_t err = cudaHostGetDevicePointer(&dev, data_, 0);
     if (err != cudaSuccess) {
@@ -254,6 +281,7 @@ PinnedHost::~PinnedHost() noexcept { reset(); }
 PinnedHost::PinnedHost(PinnedHost&& other) noexcept
     : data_(std::exchange(other.data_, nullptr)),
       pinned_base_(std::exchange(other.pinned_base_, nullptr)),
+      device_ptr_(std::exchange(other.device_ptr_, nullptr)),
       bytes_(std::exchange(other.bytes_, 0)),
       mapped_bytes_(std::exchange(other.mapped_bytes_, 0)),
       pinned_bytes_(std::exchange(other.pinned_bytes_, 0)),
@@ -264,6 +292,7 @@ PinnedHost& PinnedHost::operator=(PinnedHost&& other) noexcept {
         reset();
         data_ = std::exchange(other.data_, nullptr);
         pinned_base_ = std::exchange(other.pinned_base_, nullptr);
+        device_ptr_ = std::exchange(other.device_ptr_, nullptr);
         bytes_ = std::exchange(other.bytes_, 0);
         mapped_bytes_ = std::exchange(other.mapped_bytes_, 0);
         pinned_bytes_ = std::exchange(other.pinned_bytes_, 0);
@@ -284,6 +313,7 @@ void PinnedHost::reset() noexcept {
 
 MappedHost::MappedHost(std::size_t bytes) {
     if (bytes == 0) throw std::invalid_argument("cuda::MappedHost: bytes must be nonzero");
+    if (!has_driver()) throw std::runtime_error("cuda::MappedHost: NVIDIA CUDA driver not found");
     const std::size_t reserved_bytes = align_page_checked(bytes);
     std::string quota_err;
     if (!reserve_pin_quota(reserved_bytes, &quota_err)) {
@@ -301,6 +331,7 @@ MappedHost::MappedHost(std::size_t bytes) {
     if (dev_err != cudaSuccess) {
         (void)cudaFreeHost(ptr);
         g_pinned_bytes.fetch_sub(reserved_bytes, std::memory_order_acq_rel);
+        (void)cudaGetLastError();
         CUDA_CHECK(dev_err);
     }
     std::memset(ptr, 0, bytes);
@@ -351,22 +382,22 @@ std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes,
         }
         return buf;
     } catch (const std::exception& e) {
-        (void)cudaGetLastError();
+        if (has_driver()) (void)cudaGetLastError();
         if (error_out && error_out->empty()) *error_out = e.what();
         return std::nullopt;
     } catch (...) {
-        (void)cudaGetLastError();
+        if (has_driver()) (void)cudaGetLastError();
         if (error_out && error_out->empty()) *error_out = "unknown host allocation failure";
         return std::nullopt;
     }
 }
 
 std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes) {
-    if (!can_reserve_pin(bytes, headroom_bytes, nullptr)) return std::nullopt;
+    if (!has_driver() || !can_reserve_pin(bytes, headroom_bytes, nullptr)) return std::nullopt;
     try {
         return MappedHost(bytes);
     } catch (...) {
-        (void)cudaGetLastError();
+        if (has_driver()) (void)cudaGetLastError();
         return std::nullopt;
     }
 }

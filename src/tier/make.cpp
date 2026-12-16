@@ -5,6 +5,7 @@
 #include "core/memory.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "seppia/vram.h"
 #include "tier/budget.h"
 #include "tier/internal.h"
 #include "tier/disk.h"
@@ -109,9 +110,10 @@ class CudaDisk final : public Store {
 
     Kind kind() const noexcept override { return inner_->kind(); }
 
-    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
-                                           int min_tokens) const override {
-        return inner_->find_prefix(prompt, min_tokens);
+    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens,
+                                           uint64_t tenant_ns = 0,
+                                           std::span<const ImageDigest> images = {}) const override {
+        return inner_->find_prefix(prompt, min_tokens, tenant_ns, images);
     }
 
     std::shared_ptr<const Meta> meta(uint64_t id) const override { return inner_->meta(id); }
@@ -179,8 +181,12 @@ class CudaDisk final : public Store {
     }
 
     void remove(uint64_t id) override { inner_->remove(id); }
-    void clear() override { inner_->clear(); }
+    void clear(TierMask mask = TierMask::all) override { inner_->clear(mask); }
     Stats stats() const override { return inner_->stats(); }
+    std::vector<std::shared_ptr<const Meta>> list_entries() const override {
+        return inner_->list_entries();
+    }
+    std::size_t flush_to_disk() override { return inner_->flush_to_disk(); }
 
   private:
     std::unique_ptr<Store> inner_;
@@ -207,15 +213,27 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
     if (settings.host_mode != HostMode::auto_size) return make_disk_tier();
 
     const std::size_t page_bytes = os::page_size_bytes();
-    const std::size_t initial_budget_bytes = detail::auto_host_bytes(detail::AutoHostInputs{
-        .ram_total_bytes = os::ram_total_bytes(),
-        .ram_available_bytes = os::ram_available_bytes(),
-        .pin_limit_bytes = os::host_pin_limit_bytes(),
-        .pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
-        .full_snapshot_bytes = full_snapshot_bytes,
-        .page_bytes = page_bytes,
-    });
-    if (initial_budget_bytes == 0) return make_disk_tier();
+    const std::size_t initial_budget_bytes = detail::resolve_auto_host_budget(
+        detail::AutoHostBudgetInput{
+            .mem = os::host_mem_info(),
+            .currently_pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
+            .pin_limit_bytes = os::host_pin_limit_bytes(),
+            .pin_headroom_bytes =
+                std::max(os::host_pin_headroom_bytes(), cuda::k_default_pin_headroom_bytes),
+            .page_bytes = page_bytes,
+            .full_snapshot_bytes = full_snapshot_bytes,
+            .planned_budget_bytes = settings.planned_host_budget_bytes,
+            .has_pin_limit_override = os::has_host_pin_limit_override(),
+            .is_windows = os::k_is_windows,
+        });
+    if (initial_budget_bytes == 0) {
+        perf::state().note_engine("tier_host_disabled",
+                                  settings.planned_host_budget_bytes.has_value() &&
+                                          *settings.planned_host_budget_bytes == 0
+                                      ? "planned host KV budget is 0; host tier skipped"
+                                      : "safe host pin budget is 0; host tier skipped");
+        return make_disk_tier();
+    }
 
     std::size_t chosen_budget_bytes = 0;
     std::string last_error;
@@ -238,7 +256,7 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
         "auto host KV parking disabled (" +
         (last_error.empty() ? std::string("unable to allocate RAM") : last_error) + ")";
     log::warn(reason);
-    perf::state().note("tier_host_disabled", reason.c_str());
+    perf::state().note_engine("tier_host_disabled", reason.c_str());
     return make_disk_tier();
 }
 

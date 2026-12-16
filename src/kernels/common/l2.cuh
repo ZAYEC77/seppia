@@ -316,6 +316,18 @@ __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, int src
 }
 
 template <Evict E>
+__device__ __forceinline__ void cp_async16_slice(void* smem, uint8_t* off_out,
+                                                 std::uintptr_t addr, int total_bytes, int vec_idx,
+                                                 uint64_t pol) {
+    const int slack = static_cast<int>(addr & 15u);
+    const auto* aligned = reinterpret_cast<const uint8_t*>(addr & ~std::uintptr_t(15u));
+    const int rem = slack + total_bytes - vec_idx * 16;
+    const int sz = (rem >= 16) ? 16 : (rem > 0 ? rem : 0);
+    cp_async16<E>(smem, aligned + vec_idx * 16, sz, pol);
+    if (off_out != nullptr && vec_idx == 0) *off_out = static_cast<uint8_t>(slack);
+}
+
+template <Evict E>
 __device__ __forceinline__ void st16(void* ptr, uint4 v, uint64_t pol) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (k_hinted<E>) {
@@ -426,4 +438,38 @@ __device__ __forceinline__ void store_u32_cs(void* p, uint32_t v) {
 #endif
 }
 
+__device__ __forceinline__ int32_t ld_ro_weight_i32(const int32_t* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint32_t ld_ro_weight_u32(const uint32_t* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint8_t ld_ro_weight_u8(const uint8_t* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint16_t ld_ro_weight_u16(const uint16_t* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ float ld_ro_weight_f32(const float* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ float4 ld_ro_weight_f32x4(const float4* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint2 ld_ro_weight_u32x2(const uint2* ptr) { return __ldg(ptr); }
+
+__device__ __forceinline__ uint4 ld_ro_weight_u128(const void* ptr) {
+    return __ldg(static_cast<const uint4*>(ptr));
+}
+
+template <Evict E>
+__device__ __forceinline__ uint4 ld_ro_weight_u128(const void* ptr, uint64_t pol) {
+    return ld_stream<E>(ptr, pol);
+}
+
 }  // namespace seppia::kernels::l2
+
+namespace seppia::kernels {
+using l2::ld_ro_weight_f32;
+using l2::ld_ro_weight_f32x4;
+using l2::ld_ro_weight_i32;
+using l2::ld_ro_weight_u128;
+using l2::ld_ro_weight_u16;
+using l2::ld_ro_weight_u8;
+using l2::ld_ro_weight_u32;
+using l2::ld_ro_weight_u32x2;
+}  // namespace seppia::kernels

@@ -11,15 +11,15 @@ Dependencies flow strictly downward:
 ```text
 src/
 ├── core/              # OS (os.h + os/{fs,mem,proc,term}.cpp), Bump, layout, math, GGUF, Safetensors, Perf, CUDA RAII (cuda_check.h, stream.h, Arena, Heap, Graph, Uploader)
-├── weights/           # Dense and expert weight policies and storage descriptors
+├── weights/           # Dense and expert weight policies, storage descriptors, and host s8tc MoE repacking (policy.cpp, repack_moe.{h,cpp})
 ├── gpu/               # Hardware facts and runtime precision/path selection (profile.cpp, device.cpp, cluster_probe.cu)
-├── kernels/           # Hand-tuned CUDA/PTX kernels (common, attn, blas, control, dense, gdn, head, moe, norm, rope)
+├── kernels/           # Hand-tuned CUDA/PTX kernels (common w/ s8tc_moe_layout.h, attn, blas, control, dense, gdn, head, moe w/ repack.cu & s8tc.cu, norm, rope)
 ├── lora/              # Model-agnostic LoRA/DoRA/Kronecker/LoHa parsing, stacking, and GPU folding (lora.h, keys.cpp, stack.cpp, fold.cu)
 ├── edit/              # Model-agnostic activation ablation/steering parser and uploader (edit.h, parse.cpp, upload.cpp)
 ├── nn/                # Composable primitives: one primitive per file pair (tensor.h, ctx.h, norm, linear, mlp, embedding, attn, moe, head)
 ├── models/
-│   ├── common/        # 100% model-agnostic runtime (model.h, registry, graph.h, stage.h, vision, dflash2, logprob_{capture,math}, qcache, nvfp4_reorder, suffix)
-│   └── <family>/      # Self-contained model family folder (inkling2/, qwen4/) + family-only kernels/
+│   ├── common/        # 100% model-agnostic runtime (model.h, registry, graph.h, stage.h, pruned_head.h, vision, dflash2, logprob_{capture,math}, qcache, nvfp4_reorder, suffix)
+│   └── <family>/      # Self-contained model family folder (inkling2/, qwen4/, deepseek/) + family-only kernels/
 ├── tier/              # KV and weight residency tiers (slab, disk, host_ram, make)
 ├── engine/            # Session lifecycle, scheduler, options, validate, fake, live
 ├── text/              # Tokenizer, Jinja chat templates, streaming UTF-8, XGrammar
@@ -37,7 +37,7 @@ Rules of thumb:
 
 ## Adding a New LLM Family
 
-1. **Create `src/models/<family>/`** with explicit headers and sources for model probe/config, prompt format, weights, forward execution, and any family-only kernels under `src/models/<family>/kernels/`.
+1. **Create `src/models/<family>/`** following the **[Canonical `src/models/<family>/` File Map](CODING_STYLE.md#2-architecture--layer-boundaries)** (`enforced by perf_lint.py` `family-kernel-dir` and `style_scan.py` `canonical_filename`): `<family>.{h,cpp}`, `arch.h`, `internal.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, `load.{h,cpp}` (+ optional CPU-only `load_host.{h,cpp}`), `state.{h,cpp}`, `forward.{h,cpp}` (or `decode.cpp` + `prefill.cpp`), optional `batch.cpp`/`spec.cpp`/`vision.{h,cpp}`, and **all** family `.cu`/`.cuh` files inside `src/models/<family>/kernels/`.
 2. **Use `nn::Ctx` for single-source-of-truth scratch sizing and execution.** Run the exact same forward function once with `nn::Ctx::measure()` to compute peak bytes, allocate once in a `cuda::Arena`, and execute with `nn::Ctx::over(ptr, bytes, stream)`:
 
 ```cpp
@@ -92,5 +92,5 @@ ctest --test-dir build/dev --output-on-failure -L l1
 
 # 5. Law 4 zero-spill audit & multi-warp CUDA sanitizer
 python3 scripts/check_spills.py build/dev --strict-hot
-bash scripts/racecheck.sh build/dev
+python3 scripts/check_cuda_sanitizers.py build/dev
 ```

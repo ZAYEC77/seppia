@@ -5,12 +5,12 @@
 #include "core/convert.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "seppia/vram.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -26,27 +26,6 @@ namespace {
 constexpr float k_fp8_max = 448.0f;
 constexpr float k_int8_max = 127.0f;
 constexpr float k_int4_levels = 15.0f;
-
-uint8_t f32_to_e4m3_host(float x) noexcept {
-    const uint32_t u = std::bit_cast<uint32_t>(x);
-    const uint8_t sign = static_cast<uint8_t>((u >> 24) & 0x80u);
-    const uint32_t abs_u = u & 0x7FFFFFFFu;
-    if (abs_u >= 0x43E00000u) return static_cast<uint8_t>(sign | 0x7Eu);
-    if (abs_u < 0x3C800000u) {
-        const float ax = std::bit_cast<float>(abs_u);
-        const int sub = static_cast<int>(std::lrintf(ax * 512.0f));
-        return static_cast<uint8_t>(sign | std::clamp(sub, 0, 8));
-    }
-    const uint32_t exp = abs_u >> 23;
-    const uint32_t mant = abs_u & 0x007FFFFFu;
-    const uint32_t rounded = mant + 0x0007FFFFu + ((mant >> 20) & 1u);
-    const uint32_t e_fp8 = exp - 120u + (rounded >> 23);
-    const uint32_t m_fp8 = (rounded >> 20) & 7u;
-    if (e_fp8 > 15u || (e_fp8 == 15u && m_fp8 >= 7u)) {
-        return static_cast<uint8_t>(sign | 0x7Eu);
-    }
-    return static_cast<uint8_t>(sign | (e_fp8 << 3) | m_fp8);
-}
 
 }
 
@@ -66,10 +45,13 @@ std::byte* WeightStorage::alloc_host(std::size_t bytes, const char* note_reason,
 }
 
 bool WeightStorage::try_promote_resident(Stream stream, std::size_t headroom_bytes) {
-    std::size_t free_bytes = 0;
-    std::size_t total_vram = 0;
-    if (cudaMemGetInfo(&free_bytes, &total_vram) != cudaSuccess ||
-        free_bytes <= total_bytes + headroom_bytes) {
+    std::size_t usable_vram = 0;
+    try {
+        usable_vram = vram::usable_bytes(-1, 0, 0);
+    } catch (...) {
+        return false;
+    }
+    if (usable_vram <= total_bytes + headroom_bytes) {
         return false;
     }
     cuda::DeviceBuffer dev(total_bytes);
@@ -86,7 +68,8 @@ bool WeightStorage::try_promote_resident(Stream stream, std::size_t headroom_byt
 LayerStreamer::LayerStreamer()
     : copy_stream_(cuda::OwnedStream::create()),
       h2d_done_{cuda::Event::create(), cuda::Event::create()},
-      compute_done_{cuda::Event::create(), cuda::Event::create()} {}
+      compute_done_{cuda::Event::create(), cuda::Event::create()},
+      epilogue_done_(cuda::Event::create()) {}
 
 void LayerStreamer::begin_prologue_and_layer0(const WeightStorage& st, std::byte* slot_pro,
                                               std::byte* slot_l0, std::size_t pro_off,
@@ -94,6 +77,10 @@ void LayerStreamer::begin_prologue_and_layer0(const WeightStorage& st, std::byte
                                               std::size_t layer_stride_bytes,
                                               Stream compute_stream) {
     if (st.is_resident()) return;
+    if (epilogue_recorded_) {
+        epilogue_done_.wait(copy_stream_.get());
+        epilogue_recorded_ = false;
+    }
     CUDA_CHECK(cudaMemcpyAsync(slot_pro, st.host_base() + pro_off, pro_bytes,
                                cudaMemcpyHostToDevice, copy_stream_.get()));
     h2d_done_[1].record(copy_stream_.get());
@@ -142,6 +129,12 @@ const std::byte* LayerStreamer::acquire_epilogue(const WeightStorage& st, int nu
     h2d_done_[0].record(copy_stream_.get());
     h2d_done_[0].wait(compute_stream);
     return stage_base;
+}
+
+void LayerStreamer::finish_epilogue(const WeightStorage& st, Stream compute_stream) {
+    if (st.is_resident()) return;
+    epilogue_done_.record(compute_stream);
+    epilogue_recorded_ = true;
 }
 
 std::size_t matrix_bytes(std::size_t rows, std::size_t cols, gpu::VisionFormat fmt) noexcept {
@@ -209,7 +202,7 @@ void quantize_row_8bit(const float* src, std::size_t cols, gpu::VisionFormat fmt
             out_scales[g] = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
             const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
             uint8_t* d = dst + g * k_g;
-            for (std::size_t c = 0; c < k_g; ++c) d[c] = f32_to_e4m3_host(x[c] * inv);
+            for (std::size_t c = 0; c < k_g; ++c) d[c] = f32_to_fp8_e4m3(x[c] * inv);
         } else {
             out_scales[g] = amax > 0.0f ? (amax / k_int8_max) : 1.0f;
             const float inv = amax > 0.0f ? (k_int8_max / amax) : 0.0f;

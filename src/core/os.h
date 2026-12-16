@@ -1,5 +1,7 @@
 #pragma once
 
+#include "seppia/types.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -18,19 +20,96 @@
 
 namespace seppia::os {
 
+#ifdef _WIN32
+inline constexpr bool k_is_windows = true;
+#else
+inline constexpr bool k_is_windows = false;
+#endif
+
 using FileHandle = std::intptr_t;
 inline constexpr FileHandle k_invalid_file = -1;
 
-struct HostMemInfo {
-    std::size_t total_bytes = 0;
-    std::size_t available_bytes = 0;
-    std::size_t commit_available_bytes = 0;
-    std::size_t reclaimable_ws_bytes = 0;
+using seppia::HostMemInfo;
 
-    std::size_t effective_available_bytes() const noexcept {
-        return total_bytes > 0 ? std::min(available_bytes, commit_available_bytes) : 0;
-    }
+using SocketHandle = std::intptr_t;
+inline constexpr SocketHandle k_invalid_socket = -1;
+
+enum class NetEventMask : uint8_t {
+    none = 0,
+    readable = 1,
+    writable = 2,
+    hangup = 4,
+    error = 8,
 };
+
+constexpr NetEventMask operator|(NetEventMask a, NetEventMask b) noexcept {
+    return static_cast<NetEventMask>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+}
+
+constexpr NetEventMask operator&(NetEventMask a, NetEventMask b) noexcept {
+    return static_cast<NetEventMask>(static_cast<uint8_t>(a) & static_cast<uint8_t>(b));
+}
+
+constexpr bool has_mask(NetEventMask value, NetEventMask bit) noexcept {
+    return (static_cast<uint8_t>(value) & static_cast<uint8_t>(bit)) != 0;
+}
+
+struct NetEvent {
+    SocketHandle fd = k_invalid_socket;
+    uint64_t tag = 0;
+    NetEventMask mask = NetEventMask::none;
+};
+
+SocketHandle listen_tcp(std::string_view host, int port, int backlog, int& bound_port_out);
+SocketHandle accept_nonblock(SocketHandle listen_fd);
+int64_t recv_nonblock(SocketHandle fd, std::span<std::byte> dst, bool& would_block);
+int64_t send_nonblock(SocketHandle fd, std::span<const std::byte> src, bool& would_block);
+void close_socket(SocketHandle fd) noexcept;
+void set_tcp_options(SocketHandle fd, int keepalive_idle_s = 10, int keepalive_interval_s = 3,
+                     int keepalive_probes = 3, int user_timeout_ms = 15000) noexcept;
+int recommended_reactor_shards() noexcept;
+
+class NetReactor {
+  public:
+    NetReactor();
+    ~NetReactor() noexcept;
+
+    NetReactor(const NetReactor&) = delete;
+    NetReactor& operator=(const NetReactor&) = delete;
+    NetReactor(NetReactor&& other) noexcept;
+    NetReactor& operator=(NetReactor&& other) noexcept;
+
+    bool add(SocketHandle fd, uint64_t tag, NetEventMask mask);
+    bool modify(SocketHandle fd, uint64_t tag, NetEventMask mask);
+    void remove(SocketHandle fd) noexcept;
+    int wait(std::span<NetEvent> out, int timeout_ms);
+    void wake() noexcept;
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+class SignalWaiter {
+  public:
+    SignalWaiter();
+    ~SignalWaiter() noexcept;
+
+    SignalWaiter(const SignalWaiter&) = delete;
+    SignalWaiter& operator=(const SignalWaiter&) = delete;
+    SignalWaiter(SignalWaiter&& other) noexcept;
+    SignalWaiter& operator=(SignalWaiter&& other) noexcept;
+
+    bool wait(int timeout_ms) noexcept;
+    bool is_signaled() const noexcept;
+    void trigger() noexcept;
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+bool supports_vmm_ram_parking() noexcept;
 
 struct DirectReadOp {
     std::size_t aligned_offset_bytes = 0;
@@ -101,6 +180,7 @@ class DirectWriter {
 
     void write_at(std::size_t aligned_offset, const void* src, std::size_t bytes);
     void flush_range(std::size_t aligned_offset, std::size_t aligned_bytes) noexcept;
+    void truncate_and_close(std::size_t exact_bytes);
     void close() noexcept;
     bool is_direct() const noexcept { return is_direct_.load(std::memory_order_acquire); }
 
@@ -156,8 +236,37 @@ void pread_all(FileHandle handle, uint64_t offset_bytes, std::size_t size_bytes,
 void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path,
                     bool accept_existing_on_race = false);
 
+class DirLock {
+  public:
+    DirLock() noexcept = default;
+    ~DirLock() noexcept;
+
+    DirLock(const DirLock&) = delete;
+    DirLock& operator=(const DirLock&) = delete;
+    DirLock(DirLock&& other) noexcept;
+    DirLock& operator=(DirLock&& other) noexcept;
+
+    static DirLock lock_exclusive(const std::filesystem::path& dir);
+    static std::optional<DirLock> try_lock_exclusive(const std::filesystem::path& dir);
+
+    void unlock() noexcept;
+    bool is_locked() const noexcept;
+
+  private:
+#ifdef _WIN32
+    explicit DirLock(void* handle) noexcept : handle_(handle) {}
+    void* handle_ = nullptr;
+#else
+    explicit DirLock(int fd) noexcept : fd_(fd) {}
+    int fd_ = -1;
+#endif
+    static std::optional<DirLock> acquire(const std::filesystem::path& dir, bool blocking);
+};
+
 void* open_library(std::initializer_list<const char*> names) noexcept;
 void* library_symbol(void* lib, const char* symbol) noexcept;
+void* open_cuda_driver_library() noexcept;
+void* load_nvml_library() noexcept;
 
 void* alloc_aligned(std::size_t bytes, std::size_t align_bytes = 64);
 void free_aligned(void* ptr) noexcept;
@@ -176,6 +285,7 @@ std::size_t page_size_bytes() noexcept;
 
 HostMemInfo host_mem_info() noexcept;
 std::size_t host_pin_limit_bytes() noexcept;
+bool has_host_pin_limit_override() noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 
@@ -210,6 +320,32 @@ std::size_t pagefile_growth_bytes(std::span<const Pagefile> files) noexcept;
 bool within_pin_limit(std::size_t bytes) noexcept;
 bool has_ram_headroom(std::size_t bytes, std::size_t headroom_bytes) noexcept;
 
+inline constexpr std::size_t k_max_checkpoint_shards = 4096;
+
+struct FdLimitInfo {
+    uint64_t soft_limit = 0;
+    uint64_t open_fds = 0;
+    uint64_t max_map_count = 0;
+    uint64_t current_map_count = 0;
+
+    uint64_t fd_headroom() const noexcept {
+        return (soft_limit > open_fds) ? (soft_limit - open_fds) : 0;
+    }
+    uint64_t map_headroom() const noexcept {
+        return (max_map_count > current_map_count) ? (max_map_count - current_map_count) : 0;
+    }
+};
+
+enum class HeadroomStatus : uint8_t { ok = 0, low_warning = 1, insufficient = 2 };
+
+struct HeadroomCheck {
+    HeadroomStatus status = HeadroomStatus::ok;
+    std::string message;
+};
+
+FdLimitInfo fd_limit_info() noexcept;
+HeadroomCheck check_fd_vma_headroom(std::size_t shard_count, const FdLimitInfo& info) noexcept;
+
 struct CpuTicks {
     uint64_t total = 0;
     uint64_t idle = 0;
@@ -242,6 +378,7 @@ void unset_env(const char* name);
 uint64_t process_id() noexcept;
 std::string hex_u64(uint64_t value);
 std::string local_time_hms_ms();
+std::string utc_time_iso8601_ms();
 std::filesystem::path unique_temp_path(const std::filesystem::path& target);
 
 inline std::string path_utf8(const std::filesystem::path& p) {

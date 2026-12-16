@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "core/math.h"
 #include "kernels/common/attr_cache.h"
 
 #include <cuda_runtime.h>
@@ -17,6 +18,26 @@ namespace detail {
 
 static_assert(k_carveout_default == static_cast<int>(cudaSharedmemCarveoutDefault));
 
+struct StreamCaptureModeGuard {
+    cudaStreamCaptureMode prev = cudaStreamCaptureModeGlobal;
+    bool active = false;
+
+    explicit StreamCaptureModeGuard(cudaStreamCaptureMode mode) noexcept {
+        prev = mode;
+        active = (cudaThreadExchangeStreamCaptureMode(&prev) == cudaSuccess);
+    }
+
+    ~StreamCaptureModeGuard() noexcept {
+        if (active) {
+            cudaStreamCaptureMode cur = prev;
+            (void)cudaThreadExchangeStreamCaptureMode(&cur);
+        }
+    }
+
+    StreamCaptureModeGuard(const StreamCaptureModeGuard&) = delete;
+    StreamCaptureModeGuard& operator=(const StreamCaptureModeGuard&) = delete;
+};
+
 inline void apply_cuda_kernel_attr(int, const void* kernel, KernelAttrKind kind, int value) {
     cudaFuncAttribute attr = cudaFuncAttributeMaxDynamicSharedMemorySize;
     switch (kind) {
@@ -30,6 +51,7 @@ inline void apply_cuda_kernel_attr(int, const void* kernel, KernelAttrKind kind,
             attr = cudaFuncAttributeNonPortableClusterSizeAllowed;
             break;
     }
+    StreamCaptureModeGuard guard(cudaStreamCaptureModeRelaxed);
     CUDA_CHECK(cudaFuncSetAttribute(kernel, attr, value));
 }
 
@@ -66,6 +88,12 @@ inline void bool_pack_step(Fn&& fn, std::tuple<Cs...>, bool b, Rest... rest) {
 }
 
 }  // namespace detail
+
+inline unsigned blocks_for(std::size_t items, int per_block) {
+    const std::size_t n = math::ceil_div(items, static_cast<std::size_t>(per_block));
+    SEPPIA_CHECK(n <= std::numeric_limits<unsigned>::max(), "kernels: grid size exceeds UINT_MAX");
+    return static_cast<unsigned>(n);
+}
 
 template <class Fn>
 inline void dispatch_bool(bool flag, Fn&& fn) {

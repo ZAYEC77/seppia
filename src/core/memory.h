@@ -14,6 +14,8 @@ namespace seppia::cuda {
 
 inline constexpr std::size_t k_default_pin_headroom_bytes = std::size_t{512} << 20;
 
+bool has_driver() noexcept;
+
 class DeviceBuffer {
   public:
     DeviceBuffer() noexcept = default;
@@ -74,6 +76,7 @@ class PinnedHost {
 
     std::byte* data_ = nullptr;
     std::byte* pinned_base_ = nullptr;
+    void* device_ptr_ = nullptr;
     std::size_t bytes_ = 0;
     std::size_t mapped_bytes_ = 0;
     std::size_t pinned_bytes_ = 0;

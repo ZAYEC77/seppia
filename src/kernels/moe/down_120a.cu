@@ -4,7 +4,8 @@
 #error "down_120a.cu requires sm_120a, sm_121a, or sm_120f"
 #endif
 
-#include "kernels/moe/moe_device.cuh"
+#define SEPPIA_MOE_KERNEL_NS sm120a
+#include "kernels/moe/down_fast_mma.cuh"
 
 #include <cstdint>
 #include <type_traits>
@@ -29,6 +30,14 @@ void down_120a(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
             });
         });
     });
+}
+
+void down_nvfp4_fp16tc_slots_120a(const uint16_t* act_bf16, int m, const Nvfp4Worklist* wl,
+                                  const float* wts, const Expert& expert, float* slots_f32,
+                                  const LaunchPolicy& policy, bool evict_first, bool enable_pdl,
+                                  const Shape& shape, cudaStream_t stream) {
+    launch_down_nvfp4_fp16tc_slots_impl(act_bf16, m, wl, wts, expert, slots_f32, policy,
+                                        evict_first, enable_pdl, shape, stream);
 }
 
 }  // namespace seppia::kernels::moe::detail

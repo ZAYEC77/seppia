@@ -1,8 +1,9 @@
-#include "models/inkling2/runtime_internal.h"
+#include "models/inkling2/internal.h"
 
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "models/inkling2/kernels/draft/draft.h"
@@ -14,6 +15,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <span>
 #include <vector>
@@ -132,7 +134,7 @@ void Inkling2Runtime::emit_greedy_verify_branch(Stream cs, int m,
                                                 MappedControlBlock* dev_blk) {
     const DecodeOut& out = scratch_->out(m);
     if (pruned_unembed_.ready && !is_forced) {
-        head::pruned::argmax(out.xf, m, pruned_unembed_.unpadded_weights, pruned_unembed_.index,
+        head::pruned::argmax(out.xf, m, pruned_unembed_.weights, pruned_unembed_.index,
                              argmax_dst, pruned_unembed_.ws, cs);
         head::verify_accept_greedy(argmax_dst, m, branch_prop, scratch_->accept_result_dev, cs);
     } else {
@@ -205,7 +207,7 @@ void Inkling2Runtime::prepare_spec_graphs(bool use_greedy_switch, bool use_tree_
                         cs);
                 } else {
                     if (pruned_unembed_.ready) {
-                        head::pruned::argmax(out.xf, bm, pruned_unembed_.unpadded_weights,
+                        head::pruned::argmax(out.xf, bm, pruned_unembed_.weights,
                                              pruned_unembed_.index, tree_spec_.argmax_dev(),
                                              pruned_unembed_.ws, cs);
                     } else {
@@ -293,7 +295,7 @@ void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spe
                    tree_spec_dev->depth, !use_pruned);
         if (is_greedy) {
             if (use_pruned) {
-                head::pruned::argmax(out8.xf, k_m, pruned_unembed_.unpadded_weights,
+                head::pruned::argmax(out8.xf, k_m, pruned_unembed_.weights,
                                      pruned_unembed_.index, dflash_tree_.argmax_dev,
                                      pruned_unembed_.ws, s);
             } else {
@@ -308,7 +310,7 @@ void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spe
                                            sizeof(DFlashTreeOut), cudaMemcpyDeviceToHost, s));
             }
         } else {
-            head::pruned::topk(out8.xf, k_m, sp.top_k, pruned_unembed_.unpadded_weights,
+            head::pruned::topk(out8.xf, k_m, sp.top_k, pruned_unembed_.weights,
                                pruned_unembed_.index, dflash_tree_.topk_ids_dev,
                                dflash_tree_.topk_vals_dev, pruned_unembed_.ws, s, nullptr, true);
         }
@@ -327,6 +329,8 @@ void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spe
         };
         const model::GraphCaptureResult res =
             model::capture_or_replay(dflash_tree_.graphs, key, s, emit);
+        model::record_graph_result(perf::state().spec_graph, res,
+                                   "dflash2 tree graph capture failed");
         if (res.status == model::GraphReplay::fallback) {
             perf::state().note("dflash_tree_graph_fallback",
                                res.error ? res.error : "dflash2 tree graph capture failed");
@@ -483,11 +487,11 @@ void Inkling2Runtime::verify_wide_round(std::span<const int32_t> batch_tokens, i
             const int slice_m = std::min(8, m - off);
             const uint16_t* const xf_slice = wide_.xf_dev + static_cast<std::size_t>(off) * k_hidden;
             if (fast_greedy) {
-                head::pruned::argmax(xf_slice, slice_m, pruned_unembed_.unpadded_weights,
+                head::pruned::argmax(xf_slice, slice_m, pruned_unembed_.weights,
                                      pruned_unembed_.index, wide_.argmax_dev + off,
                                      pruned_unembed_.ws, s);
             } else {
-                head::pruned::topk(xf_slice, slice_m, sp.top_k, pruned_unembed_.unpadded_weights,
+                head::pruned::topk(xf_slice, slice_m, sp.top_k, pruned_unembed_.weights,
                                    pruned_unembed_.index, wide_.topk_ids_dev, wide_.topk_vals_dev,
                                    pruned_unembed_.ws, s, nullptr, true);
                 head::SamplerRng slice_rng{rng.seed, rng_start + static_cast<uint64_t>(off)};
@@ -686,13 +690,14 @@ void Inkling2Runtime::verify_linear_round(
         topk_ids_dev = ids.data;
         topk_vals_dev = vals.data;
         head::pruned::topk(scratch_->out(width).xf, width, sp.top_k,
-                           pruned_unembed_.unpadded_weights, pruned_unembed_.index, topk_ids_dev,
+                           pruned_unembed_.weights, pruned_unembed_.index, topk_ids_dev,
                            topk_vals_dev, pruned_unembed_.ws, s, nullptr, true);
         used_pruned_topk = true;
     };
 
     if (can_switch) {
         verify_switch_graph_.launch(s);
+        perf::state().spec_graph.record_replay();
         chain_done_[0].record(s);
         cuda::sync_download(chain_done_[0]);
         m = static_cast<const volatile int32_t&>(host_blk->selected_width);
@@ -745,7 +750,7 @@ void Inkling2Runtime::verify_linear_round(
 
         if (want_pruned_greedy && !cfg_.use_cuda_graphs) {
             run_eager_no_head(m);
-            head::pruned::argmax(scratch_->out(m).xf, m, pruned_unembed_.unpadded_weights,
+            head::pruned::argmax(scratch_->out(m).xf, m, pruned_unembed_.weights,
                                  pruned_unembed_.index, scratch_->sampled_dev, pruned_unembed_.ws,
                                  s);
             used_pruned = true;
@@ -840,14 +845,11 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids, draft::Drafter& drafter,
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-    std::span<const int32_t> prompt_ids) {
+    std::span<const int32_t> prompt_ids, const SpecRoundHook* hook) {
     SEPPIA_CHECK(first_logits_dev != nullptr, "inkling2::run_spec_decode: null logits");
     if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
-
-    if (!cfg_.enable_spec || verify_widths_.empty()) {
-        return run_plain_decode(first_logits_dev, start_pos, max_new_tokens, sampling, stop_ids,
-                                on_tokens, cancel, prompt_ids);
-    }
+    SEPPIA_CHECK(cfg_.enable_spec && !verify_widths_.empty(),
+                 "inkling2::run_spec_decode: speculation not enabled");
 
     SpecStats stats{};
     if (max_new_tokens <= 0) {
@@ -904,20 +906,12 @@ SpecStats Inkling2Runtime::run_spec_decode(
 
     ++stats.generated_tokens;
     const bool go_initial = !on_tokens || on_tokens(std::span<const int32_t>(&anchor, 1));
-    if (!go_initial || cancel.is_requested()) {
-        stats.finish = FinishReason::cancelled;
-        return stats;
-    }
-    if (is_stop_token(anchor, stop_ids)) {
-        stats.finish = FinishReason::stop;
-        return stats;
-    }
-    if (stats.generated_tokens >= max_new_tokens) {
-        stats.finish = FinishReason::length;
-        return stats;
-    }
-    if (start_pos >= cfg_.max_ctx_tokens) {
-        stats.finish = FinishReason::ctx_limit;
+    const bool hit_stop0 = is_stop_token(anchor, stop_ids);
+    const bool hit_len0 = stats.generated_tokens >= max_new_tokens;
+    const bool hit_ctx0 = start_pos >= cfg_.max_ctx_tokens;
+    const bool hit_cancel0 = !go_initial || cancel.is_requested();
+    if (hit_stop0 || hit_len0 || hit_ctx0 || hit_cancel0) {
+        stats.finish = finish_reason_of(hit_cancel0, hit_stop0, hit_len0, hit_ctx0);
         return stats;
     }
 
@@ -972,7 +966,18 @@ SpecStats Inkling2Runtime::run_spec_decode(
         bool* pending;
         ~PendingTreeCommitGuard() noexcept {
             if (*pending && rt->join_event) {
-                (void)cudaStreamWaitEvent(main_s, rt->join_event.get(), 0);
+                const cudaError_t err = cudaStreamWaitEvent(main_s, rt->join_event.get(), 0);
+                if (err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    char msg[192];
+                    std::snprintf(msg, sizeof(msg),
+                                  "inkling2: PendingTreeCommitGuard cudaStreamWaitEvent failed: %s",
+                                  cudaGetErrorString(err));
+                    try {
+                        log::warn(msg);
+                    } catch (...) {
+                    }
+                }
             }
             *pending = false;
         }
@@ -986,6 +991,11 @@ SpecStats Inkling2Runtime::run_spec_decode(
         const int rem_ctx = cfg_.max_ctx_tokens - pos;
         if (rem_ctx <= 0) {
             stats.finish = FinishReason::ctx_limit;
+            break;
+        }
+        if (hook != nullptr && hook->before_round &&
+            !hook->before_round(pos, draft::k_suffix_wide_max_tokens + 1)) {
+            stats.finish = FinishReason::cancelled;
             break;
         }
         const int rem_gen = max_new_tokens - stats.generated_tokens;
@@ -1088,6 +1098,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
             } else if (can_switch && round_tree_active) {
                 tree_spec_.verify_graph.launch(s);
                 tree_spec_.accept_graph.launch(s);
+                perf::state().spec_graph.record_replay();
                 chain_done_[0].record(s);
                 if (overlap) prop = drafter.advance_device(pos, s);
                 cuda::sync_download(chain_done_[0]);
@@ -1106,6 +1117,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
             } else if (can_switch && use_greedy_switch) {
                 verify_switch_graph_.launch(s);
                 scratch_->greedy_accept_graph.launch(s);
+                perf::state().spec_graph.record_replay();
                 chain_done_[0].record(s);
                 if (overlap) prop = drafter.advance_device(pos, s);
                 cuda::sync_download(chain_done_[0]);
@@ -1157,19 +1169,17 @@ SpecStats Inkling2Runtime::run_spec_decode(
             }
         }
 
-        const bool keep_going =
-            !on_tokens ||
-            on_tokens(std::span<const int32_t>(round_tokens.data(),
-                                               static_cast<std::size_t>(emit_n)));
-        const bool hit_cancel = !keep_going || cancel.is_requested();
+        const std::span<const int32_t> emit_span(round_tokens.data(),
+                                                 static_cast<std::size_t>(emit_n));
+        const bool pre_cancel = cancel.is_requested();
         const bool hit_ctx = (pos + emit_n >= cfg_.max_ctx_tokens);
-        const bool terminal = hit_stop || hit_len || hit_cancel || hit_ctx;
+        const bool pre_terminal = hit_stop || hit_len || pre_cancel || hit_ctx;
 
         uint16_t* taps_m = drafter.has_taps()
                                ? (is_wide ? wide_.taps_dev : scratch_->out(m).taps)
                                : nullptr;
 
-        if (terminal) {
+        if (pre_terminal) {
             const int keep_acc = emit_n - 1;
             commit_round_state(pos, m, acc, keep_acc + 1, is_wide, round_is_tree,
                                round_is_dflash_tree, false, taps_m, round_path, tree_commit_pending,
@@ -1188,7 +1198,11 @@ SpecStats Inkling2Runtime::run_spec_decode(
                     dev_acc, taps_m, pos + 1, s);
             }
             state_->length = pos + keep_acc + 1;
-            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len);
+            bool hit_cancel = pre_cancel;
+            if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+                hit_cancel = true;
+            }
+            stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
             break;
         }
 
@@ -1220,6 +1234,22 @@ SpecStats Inkling2Runtime::run_spec_decode(
         pos = next_pos;
         state_->length = pos;
         anchor = round_tokens[static_cast<std::size_t>(round_len - 1)];
+
+        if (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) {
+            stats.drafter_synced = false;
+            stats.finish = FinishReason::cancelled;
+            break;
+        }
+        if (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_span)) {
+            stats.drafter_synced = false;
+            stats.finish = FinishReason::cancelled;
+            break;
+        }
+    }
+
+    if (tree_commit_pending && dflash_tree_.join_event) {
+        dflash_tree_.join_event.wait(s);
+        tree_commit_pending = false;
     }
 
     return stats;

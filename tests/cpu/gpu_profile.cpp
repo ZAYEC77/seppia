@@ -1,4 +1,5 @@
 #include "seppia/gpu.h"
+#include "seppia/memory_plan.h"
 #include "test_support.h"
 
 #include <cstdio>
@@ -14,6 +15,8 @@ seppia::gpu::Facts make_3090() {
     f.cc_minor = 6;
     f.sms = 82;
     f.l2_bytes = 6ULL << 20;
+    f.persisting_l2_max_bytes = 3ULL << 20;
+    f.access_policy_max_window_bytes = 128ULL << 20;
     f.vram_bytes = 24ULL << 30;
     f.cuda_runtime_version = 12080;
     f.cuda_driver_version = 12080;
@@ -33,6 +36,8 @@ seppia::gpu::Facts make_4090() {
     f.cc_minor = 9;
     f.sms = 128;
     f.l2_bytes = 72ULL << 20;
+    f.persisting_l2_max_bytes = 48ULL << 20;
+    f.access_policy_max_window_bytes = 128ULL << 20;
     f.vram_bytes = 24ULL << 30;
     f.cuda_runtime_version = 12080;
     f.cuda_driver_version = 12080;
@@ -52,6 +57,8 @@ seppia::gpu::Facts make_5090(bool sm120a) {
     f.cc_minor = 0;
     f.sms = 170;
     f.l2_bytes = 96ULL << 20;
+    f.persisting_l2_max_bytes = 60ULL << 20;
+    f.access_policy_max_window_bytes = 128ULL << 20;
     f.vram_bytes = 32ULL << 30;
     f.cuda_runtime_version = 12080;
     f.cuda_driver_version = 12080;
@@ -90,8 +97,9 @@ int main() {
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 2048);
         SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
         SEPPIA_TEST_CHECK(p.is_embed_host);
-        SEPPIA_TEST_CHECK(!p.has_vision);
+        SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::off);
         SEPPIA_TEST_CHECK(p.precision.paths.l2_hints == L2HintMode::evict_first);
+        SEPPIA_TEST_CHECK(p.precision.paths.l2_persist == L2PersistMode::off);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, f3090));
     }
@@ -105,10 +113,11 @@ int main() {
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 2048);
         SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
         SEPPIA_TEST_CHECK(p.is_embed_host);
-        SEPPIA_TEST_CHECK(!p.has_vision);
+        SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::off);
         SEPPIA_TEST_CHECK(p.precision.paths.sliding_prefill == SlidingPrefillPath::split_1024_l2);
         SEPPIA_TEST_CHECK(p.precision.paths.prefill_gemm == PrefillGemmPath::pinned_algo);
         SEPPIA_TEST_CHECK(p.precision.paths.l2_hints == L2HintMode::evict_first);
+        SEPPIA_TEST_CHECK(p.precision.paths.l2_persist == L2PersistMode::active_state);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, f4090));
     }
@@ -119,18 +128,28 @@ int main() {
         SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::fp8);
         SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::fp8);
         SEPPIA_TEST_CHECK(p.ctx == (CtxLimit{CtxMode::fixed, 262144}));
-        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 3072);
+        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 4096);
         SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
         SEPPIA_TEST_CHECK(!p.is_embed_host);
-        SEPPIA_TEST_CHECK(p.has_vision);
+        SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::resident);
         SEPPIA_TEST_CHECK(p.precision.paths.moe_mma == MoeMmaPath::block_scaled_120a);
+        SEPPIA_TEST_CHECK(p.precision.paths.dense_mma == DenseMmaPath::block_scaled_120a);
+        SEPPIA_TEST_CHECK(p.precision.paths.dense_m1 == DenseM1Path::auto_pick);
+        SEPPIA_TEST_CHECK(p.precision.paths.prefill_gemm == PrefillGemmPath::heuristic);
         SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);
         SEPPIA_TEST_CHECK(p.precision.paths.l2_hints == L2HintMode::evict_first);
+        SEPPIA_TEST_CHECK(p.precision.paths.l2_persist == L2PersistMode::active_state);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, f5090));
 
+        Overrides keep_int8{};
+        keep_int8.dense = weights::DenseFormat::int8;
+        const Profile p_int8 = pick(f5090, Preset::auto_pick, keep_int8);
+        SEPPIA_TEST_CHECK(p_int8.precision.dense == weights::DenseFormat::int8);
+
         const Profile p_no120a = pick(f5090_no120a, Preset::auto_pick);
         SEPPIA_TEST_CHECK(p_no120a.precision.paths.moe_mma == MoeMmaPath::bf16_dequant);
+        SEPPIA_TEST_CHECK(p_no120a.precision.paths.dense_mma == DenseMmaPath::bf16_dequant);
     }
 
     {
@@ -138,11 +157,11 @@ int main() {
         SEPPIA_TEST_CHECK(p3090_none.precision.dense == weights::DenseFormat::bf16);
         SEPPIA_TEST_CHECK(p3090_none.precision.kv == kv::Format::int8);
         SEPPIA_TEST_CHECK(p3090_none.ctx == (CtxLimit{CtxMode::fixed, 65536}));
-        SEPPIA_TEST_CHECK(p3090_none.has_vision);
+        SEPPIA_TEST_CHECK(p3090_none.vision_mode == VisionMode::resident);
 
         const Profile p4090_none = pick(f4090, Preset::none);
         SEPPIA_TEST_CHECK(p4090_none.precision.kv == kv::Format::fp8);
-        SEPPIA_TEST_CHECK(p4090_none.has_vision);
+        SEPPIA_TEST_CHECK(p4090_none.vision_mode == VisionMode::resident);
     }
 
     {
@@ -165,6 +184,8 @@ int main() {
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);
         SEPPIA_TEST_CHECK(p.precision.paths.moe_mma == MoeMmaPath::block_scaled_120a);
+        SEPPIA_TEST_CHECK(p.precision.paths.dense_mma == DenseMmaPath::block_scaled_120a);
+        SEPPIA_TEST_CHECK(p.precision.paths.dense_m1 == DenseM1Path::auto_pick);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, gb10));
 
         Overrides bad_cluster{};
@@ -196,6 +217,8 @@ int main() {
         rtx_pro_6000.cc_minor = 0;
         rtx_pro_6000.sms = 188;
         rtx_pro_6000.l2_bytes = 128ULL << 20;
+        rtx_pro_6000.persisting_l2_max_bytes = 60ULL << 20;
+        rtx_pro_6000.access_policy_max_window_bytes = 128ULL << 20;
         rtx_pro_6000.vram_bytes = 96ULL << 30;
         rtx_pro_6000.cuda_runtime_version = 13040;
         rtx_pro_6000.cuda_driver_version = 13040;
@@ -207,17 +230,29 @@ int main() {
         rtx_pro_6000.has_graph_conditionals = true;
         rtx_pro_6000.has_block_scaled_mma = true;
         const Profile p = pick(rtx_pro_6000, Preset::auto_pick);
-        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 4096);
+        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 8192);
+        SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::fp8);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
         SEPPIA_TEST_CHECK(p.precision.paths.attn == AttnPath::cluster_reduce);
+        SEPPIA_TEST_CHECK(p.precision.paths.prefill_gemm == PrefillGemmPath::heuristic);
         SEPPIA_TEST_CHECK(p.precision.paths.pdl == PdlMode::on);
+        SEPPIA_TEST_CHECK(p.precision.paths.l2_persist == L2PersistMode::active_state);
         SEPPIA_TEST_CHECK(is_supported(p.precision.paths, rtx_pro_6000));
+
+        Facts small_persist = rtx_pro_6000;
+        small_persist.persisting_l2_max_bytes = 8ULL << 20;
+        const Profile p_small = pick(small_persist, Preset::auto_pick);
+        SEPPIA_TEST_CHECK(p_small.precision.paths.l2_persist == L2PersistMode::off);
     }
 
     {
         Overrides bad_pdl{};
         bad_pdl.paths.pdl = PdlMode::on;
         SEPPIA_TEST_THROWS((void)pick(f3090, Preset::rtx_3090, bad_pdl);, std::invalid_argument);
+
+        Paths bad_l2_persist = pick(f3090, Preset::rtx_3090).precision.paths;
+        bad_l2_persist.l2_persist = L2PersistMode::active_state;
+        SEPPIA_TEST_CHECK(!is_supported(bad_l2_persist, f3090));
 
         Overrides bad_cluster{};
         bad_cluster.paths.attn = AttnPath::cluster_reduce;
@@ -226,15 +261,22 @@ int main() {
         Overrides bad_mma{};
         bad_mma.paths.moe_mma = MoeMmaPath::block_scaled_120a;
         SEPPIA_TEST_THROWS((void)pick(f4090, Preset::rtx_4090, bad_mma);, std::invalid_argument);
+
+        Overrides bad_dense_mma{};
+        bad_dense_mma.paths.dense_mma = DenseMmaPath::block_scaled_120a;
+        SEPPIA_TEST_THROWS((void)pick(f4090, Preset::rtx_4090, bad_dense_mma);, std::invalid_argument);
     }
 
     {
         const std::size_t one_block = kv::total_bytes(kv::Format::k8v4, 16);
-        SEPPIA_TEST_CHECK(fit_ctx(one_block * 10 + 1024, 1024, kv::Format::k8v4, 512000) == 160);
-        SEPPIA_TEST_CHECK(fit_ctx(one_block * 10 + 1024, 1024, kv::Format::k8v4, 159) == 159);
-        SEPPIA_TEST_CHECK(fit_ctx(one_block * 10 + 1024, 1024, kv::Format::k8v4, 161) == 160);
-        SEPPIA_TEST_CHECK(fit_ctx(1024, 2048, kv::Format::k8v4, 512000) == 0);
-        const int fitted = fit_ctx(6ULL << 30, 512ULL << 20, kv::Format::k8v4, 512000);
+        const KvFormatFootprint ink_k8v4{.page_tokens = 16, .bytes_per_page = one_block,
+                                         .fixed_bytes = kv::fixed_bytes(kv::Format::k8v4)};
+        SEPPIA_TEST_EQ(largest_context(one_block * 10, ink_k8v4, 512000), 160);
+        SEPPIA_TEST_EQ(largest_context(one_block * 10, ink_k8v4, 159), 159);
+        SEPPIA_TEST_EQ(largest_context(one_block * 10, ink_k8v4, 161), 160);
+        SEPPIA_TEST_EQ(largest_context(0, ink_k8v4, 512000), 0);
+        const int fitted =
+            largest_context((6ULL << 30) - (512ULL << 20), ink_k8v4, 512000);
         SEPPIA_TEST_CHECK(fitted > 0 && fitted <= 512000);
         SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::k8v4, fitted) <= (6ULL << 30) - (512ULL << 20));
 
@@ -245,7 +287,9 @@ int main() {
         llama32.head_dim = 128;
         const std::size_t llama_block = kv::total_bytes(kv::Format::k8v4, 16, llama32);
         SEPPIA_TEST_CHECK(llama_block == one_block * 4);
-        SEPPIA_TEST_CHECK(fit_ctx(llama_block * 5 + 1024, 1024, kv::Format::k8v4, 512000, llama32) == 80);
+        const KvFormatFootprint llama_k8v4{.page_tokens = 16, .bytes_per_page = llama_block,
+                                           .fixed_bytes = kv::fixed_bytes(kv::Format::k8v4)};
+        SEPPIA_TEST_EQ(largest_context(llama_block * 5, llama_k8v4, 512000), 80);
     }
 
     {

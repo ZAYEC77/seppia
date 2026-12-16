@@ -1,4 +1,5 @@
 #include "core/memory.h"
+#include "seppia/vram.h"
 #include "tier/budget.h"
 #include "tier/disk.h"
 #include "tier/slab.h"
@@ -27,14 +28,19 @@ void test_auto_host_budget_and_retry() {
     constexpr std::size_t k_pinned_bytes = std::size_t{2898176} * k_page_bytes;
     constexpr std::size_t k_one_full_bytes = std::size_t{2850} << 20;
 
-    const std::size_t auto_budget_bytes = auto_host_bytes(AutoHostInputs{
-        .ram_total_bytes = k_win_total_bytes,
-        .ram_available_bytes = std::size_t{20} << 30,
-        .pin_limit_bytes = k_win_half_bytes,
-        .pinned_bytes = k_pinned_bytes,
-        .full_snapshot_bytes = k_one_full_bytes,
-        .page_bytes = k_page_bytes,
-    });
+    const seppia::HostMemInfo win_mem{
+        k_win_total_bytes,
+        std::size_t{20} << 30,
+        std::size_t{20} << 30,
+        0,
+    };
+    const std::size_t pin_cap_bytes = seppia::vram::probe_host_budget(
+        win_mem, k_pinned_bytes, k_win_half_bytes, std::size_t{2} << 30, false, true, false);
+    const std::size_t auto_budget_bytes =
+        align_down_pages(std::min(pin_cap_bytes, std::max(k_one_full_bytes * 2,
+                                                          std::min(k_win_total_bytes / 4,
+                                                                   std::size_t{32} << 30))),
+                         k_page_bytes);
     SEPPIA_TEST_EQ(auto_budget_bytes % k_page_bytes, std::size_t{0});
     SEPPIA_TEST_CHECK(auto_budget_bytes < k_win_half_bytes - k_pinned_bytes);
     SEPPIA_TEST_CHECK(seppia::cuda::detail::fits_pin_quota(auto_budget_bytes, k_pinned_bytes,
@@ -117,6 +123,77 @@ void test_auto_host_budget_and_retry() {
     }
 
     SEPPIA_TEST_EQ(step_auto_host_bytes(k_page_bytes, 0, k_page_bytes), std::size_t{0});
+
+    {
+        constexpr std::size_t k_gib = std::size_t{1} << 30;
+        const seppia::HostMemInfo linux_mem{
+            .total_bytes = 64 * k_gib,
+            .available_bytes = 40 * k_gib,
+            .commit_available_bytes = 40 * k_gib,
+            .reclaimable_ws_bytes = 0,
+        };
+        constexpr std::size_t k_pin_limit = 32 * k_gib;
+        constexpr std::size_t k_embed_pinned = 4 * k_gib;
+        constexpr std::size_t k_stale_planned = 30 * k_gib;
+
+        const std::size_t resolved = resolve_auto_host_budget(AutoHostBudgetInput{
+            .mem = linux_mem,
+            .currently_pinned_bytes = k_embed_pinned,
+            .pin_limit_bytes = k_pin_limit,
+            .pin_headroom_bytes = std::size_t{512} << 20,
+            .page_bytes = k_page_bytes,
+            .full_snapshot_bytes = 2 * k_gib,
+            .planned_budget_bytes = k_stale_planned,
+            .has_pin_limit_override = false,
+            .is_windows = false,
+        });
+        SEPPIA_TEST_EQ(resolved, k_pin_limit - k_embed_pinned);
+        SEPPIA_TEST_CHECK(seppia::cuda::detail::fits_pin_quota(resolved, k_embed_pinned,
+                                                               k_pin_limit, k_page_bytes));
+
+        std::vector<std::size_t> attempts;
+        std::size_t chosen_bytes = 0;
+        auto picked = retry_auto_host(
+            resolved, 2 * k_gib, k_page_bytes,
+            [&](std::size_t b) -> std::optional<std::size_t> {
+                attempts.push_back(b);
+                if (!seppia::cuda::detail::fits_pin_quota(b, k_embed_pinned, k_pin_limit,
+                                                          k_page_bytes)) {
+                    throw std::runtime_error("exceeds host pin limit");
+                }
+                return b;
+            },
+            &chosen_bytes);
+        SEPPIA_TEST_CHECK(picked.has_value());
+        SEPPIA_TEST_EQ(attempts.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(chosen_bytes, resolved);
+
+        const std::size_t zero_planned = resolve_auto_host_budget(AutoHostBudgetInput{
+            .mem = linux_mem,
+            .currently_pinned_bytes = k_embed_pinned,
+            .pin_limit_bytes = k_pin_limit,
+            .pin_headroom_bytes = std::size_t{512} << 20,
+            .page_bytes = k_page_bytes,
+            .full_snapshot_bytes = 2 * k_gib,
+            .planned_budget_bytes = std::size_t{0},
+            .has_pin_limit_override = false,
+            .is_windows = false,
+        });
+        SEPPIA_TEST_EQ(zero_planned, std::size_t{0});
+
+        const std::size_t exhausted = resolve_auto_host_budget(AutoHostBudgetInput{
+            .mem = linux_mem,
+            .currently_pinned_bytes = k_pin_limit,
+            .pin_limit_bytes = k_pin_limit,
+            .pin_headroom_bytes = std::size_t{512} << 20,
+            .page_bytes = k_page_bytes,
+            .full_snapshot_bytes = 2 * k_gib,
+            .planned_budget_bytes = k_stale_planned,
+            .has_pin_limit_override = false,
+            .is_windows = false,
+        });
+        SEPPIA_TEST_EQ(exhausted, std::size_t{0});
+    }
 }
 
 }  // namespace
@@ -260,7 +337,46 @@ int main() {
     SEPPIA_TEST_CHECK(slab.usage().slots_used == 0);
     SEPPIA_TEST_CHECK(slab.usage().used_bytes == 0);
 
+    {
+        Slab tenant_slab(1024, 256);
+        Entry t1 = make_entry({10, 20, 30, 40});
+        t1.tenant_ns = 111;
+        Entry t2 = make_entry({10, 20, 30, 40});
+        t2.tenant_ns = 222;
+        const auto a1 = tenant_slab.alloc(t1, 256);
+        const auto a2 = tenant_slab.alloc(t2, 256);
+        SEPPIA_TEST_CHECK(a1.has_value() && a2.has_value());
+        const std::vector<int32_t> q{10, 20, 30, 40, 50};
+        const auto m1 = tenant_slab.find_prefix(q, 2, 111);
+        const auto m2 = tenant_slab.find_prefix(q, 2, 222);
+        const auto m0 = tenant_slab.find_prefix(q, 2, 0);
+        SEPPIA_TEST_CHECK(m1.has_value() && m1->id == a1->id);
+        SEPPIA_TEST_CHECK(m2.has_value() && m2->id == a2->id);
+        SEPPIA_TEST_CHECK(!m0.has_value());
+    }
+
     test_auto_host_budget_and_retry();
+
+    {
+        SEPPIA_TEST_EQ(seppia::tier::parse_tier_mask("l1_vram"), seppia::tier::TierMask::l1_vram);
+        SEPPIA_TEST_EQ(seppia::tier::parse_tier_mask("l2_ram"), seppia::tier::TierMask::l2_ram);
+        SEPPIA_TEST_EQ(seppia::tier::parse_tier_mask("l3_disk"), seppia::tier::TierMask::l3_disk);
+        SEPPIA_TEST_EQ(seppia::tier::parse_tier_mask("all"), seppia::tier::TierMask::all);
+        SEPPIA_TEST_CHECK(!seppia::tier::parse_tier_mask("bogus").has_value());
+
+        const auto tmp = std::filesystem::temp_directory_path() / "seppia_tier_mask_test";
+        std::filesystem::remove_all(tmp);
+        auto disk = seppia::tier::disk::open(tmp, std::size_t{4} << 20, seppia::tier::Fingerprint{});
+        const std::vector<std::byte> payload(4096, std::byte{0x42});
+        const auto id = disk->park_bytes(make_entry({1, 2, 3, 4}), payload, 0);
+        SEPPIA_TEST_CHECK(id.has_value());
+        disk->clear(seppia::tier::TierMask::l2_ram);
+        SEPPIA_TEST_CHECK(disk->stats().disk.has_value());
+        SEPPIA_TEST_EQ(disk->stats().disk->slots_used, 1);
+        disk->clear(seppia::tier::TierMask::l3_disk);
+        SEPPIA_TEST_EQ(disk->stats().disk->slots_used, 0);
+        std::filesystem::remove_all(tmp);
+    }
 
     });
 }

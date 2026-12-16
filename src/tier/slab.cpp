@@ -74,7 +74,7 @@ std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_byte
     for (std::size_t i = slots_.size(); i > 0; --i) {
         const std::size_t idx = i - 1;
         if (slots_[idx].id == protected_id) continue;
-        if (is_superseded_by(slots_[idx].meta->entry.tokens, entry.tokens)) {
+        if (is_superseded_by(slots_[idx].meta->entry, entry)) {
             SlabEvicted ev = erase_at(idx, true);
             if (evicted_out) evicted_out->push_back(std::move(ev));
         }
@@ -137,9 +137,11 @@ std::vector<SlabEvicted> Slab::clear() {
     return out;
 }
 
-std::optional<PrefixMatch> Slab::find_prefix(std::span<const int32_t> prompt,
-                                             int min_tokens) const {
-    return find_longest_prefix(slots_, prompt, min_tokens, Location::host_ram, true);
+std::optional<PrefixMatch> Slab::find_prefix(std::span<const int32_t> prompt, int min_tokens,
+                                             uint64_t tenant_ns,
+                                             std::span<const ImageDigest> images) const {
+    return find_longest_prefix(slots_, prompt, min_tokens, Location::host_ram, true, tenant_ns,
+                               images);
 }
 
 std::optional<SlabAllocation> Slab::lookup(uint64_t id) const {
@@ -155,6 +157,27 @@ std::optional<SlabAllocation> Slab::lookup(uint64_t id) const {
         }
     }
     return std::nullopt;
+}
+
+std::vector<SlabAllocation> Slab::list_mru() const {
+    std::vector<const Slot*> ordered;
+    ordered.reserve(slots_.size());
+    for (const Slot& s : slots_) ordered.push_back(&s);
+    std::sort(ordered.begin(), ordered.end(), [](const Slot* a, const Slot* b) noexcept {
+        return a->last_used_tick > b->last_used_tick;
+    });
+    std::vector<SlabAllocation> out;
+    out.reserve(ordered.size());
+    for (const Slot* s : ordered) {
+        out.push_back(SlabAllocation{
+            s->id,
+            s->offset_bytes,
+            s->meta ? s->meta->payload_bytes : 0,
+            s->aligned_bytes,
+            s->meta,
+        });
+    }
+    return out;
 }
 
 std::shared_ptr<const Meta> Slab::meta(uint64_t id) const {

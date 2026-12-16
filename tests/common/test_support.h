@@ -35,9 +35,18 @@ struct Failure : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+struct Skip : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 [[noreturn]] inline void fail_at(const char* file, int line, const std::string& msg) {
     std::fprintf(stderr, "%s:%d: FAIL: %s\n", file, line, msg.c_str());
     throw Failure(msg);
+}
+
+[[noreturn]] inline void skip_at(const char* file, int line, const std::string& msg) {
+    std::fprintf(stderr, "%s:%d: SKIP: %s\n", file, line, msg.c_str());
+    throw Skip(msg);
 }
 
 template <class T>
@@ -53,6 +62,10 @@ std::string format_value(const T& val) {
         oss << "<unprintable>";
     }
     return oss.str();
+}
+
+inline void check_true(bool ok, const char* expr, const char* file, int line) {
+    if (!ok) fail_at(file, line, expr);
 }
 
 template <class A, class B>
@@ -156,14 +169,28 @@ inline std::size_t perf_note_count(const char* key) {
     auto& st = perf::state();
     std::lock_guard lock(st.notes_mu);
     const auto it = st.notes.find(key);
-    return it == st.notes.end() ? std::size_t{0} : it->second.first;
+    return it == st.notes.end() ? std::size_t{0} : it->second.count;
 }
 
 inline std::string perf_note_reason(const char* key) {
     auto& st = perf::state();
     std::lock_guard lock(st.notes_mu);
     const auto it = st.notes.find(key);
-    return it == st.notes.end() ? std::string{} : it->second.second;
+    return it == st.notes.end() ? std::string{} : it->second.reason;
+}
+
+inline std::size_t perf_engine_note_count(const char* key) {
+    auto& st = perf::state();
+    std::lock_guard lock(st.notes_mu);
+    const auto it = st.notes.find(key);
+    return (it == st.notes.end() || !it->second.persist) ? std::size_t{0} : it->second.count;
+}
+
+inline std::string perf_engine_note_reason(const char* key) {
+    auto& st = perf::state();
+    std::lock_guard lock(st.notes_mu);
+    const auto it = st.notes.find(key);
+    return (it == st.notes.end() || !it->second.persist) ? std::string{} : it->second.reason;
 }
 
 template <class Fn>
@@ -173,6 +200,8 @@ int run(const char* suite_name, Fn&& fn) {
         fn();
         std::printf("%s: PASS (%.2f ms)\n", suite_name, t.elapsed_ms());
         return EXIT_SUCCESS;
+    } catch (const Skip&) {
+        return k_skip_code;
     } catch (const Failure&) {
         return EXIT_FAILURE;
     } catch (const std::exception& e) {
@@ -183,10 +212,10 @@ int run(const char* suite_name, Fn&& fn) {
 
 }  // namespace seppia::test
 
+#define SEPPIA_TEST_SKIP(msg) ::seppia::test::skip_at(__FILE__, __LINE__, (msg))
+
 #define SEPPIA_TEST_CHECK(...)                                                                \
-    do {                                                                                      \
-        if (!(__VA_ARGS__)) ::seppia::test::fail_at(__FILE__, __LINE__, #__VA_ARGS__);        \
-    } while (false)
+    ::seppia::test::check_true(static_cast<bool>(__VA_ARGS__), #__VA_ARGS__, __FILE__, __LINE__)
 
 #define SEPPIA_TEST_EQ(lhs, rhs)                                                              \
     ::seppia::test::check_eq((lhs), (rhs), #lhs, #rhs, __FILE__, __LINE__)

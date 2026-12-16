@@ -1,11 +1,14 @@
 #include "text/grammar.h"
 
 #include "core/check.h"
+#include "core/math.h"
+#include "core/perf.h"
 
 #include <dlpack/dlpack.h>
 #include <xgrammar/xgrammar.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -20,9 +23,20 @@ namespace seppia::text {
 namespace {
 
 constexpr int64_t k_grammar_cache_max_bytes = int64_t{256} << 20;
-constexpr int k_grammar_compiler_threads = 4;
+constexpr int k_compiler_shards = 4;
+constexpr int k_grammar_compiler_threads = 2;
 constexpr const char* k_json_object_schema = R"({"type":"object"})";
 constexpr const char* k_leading_ws_regex = R"([ \n\r\t]{0,4})";
+constexpr int k_thinking_loop_window_tokens = 2048;
+
+uint64_t hash_ngram(const int32_t* tokens, int count) noexcept {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int i = 0; i < count; ++i) {
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(tokens[i])) + 0x9e3779b97f4a7c15ull;
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
 
 bool contains_token(std::span<const int32_t> ids, int32_t target) noexcept {
     return std::find(ids.begin(), ids.end(), target) != ids.end();
@@ -77,12 +91,44 @@ std::vector<ToolEntry> select_allowed_tools(const ToolChoice& choice,
     return out;
 }
 
-std::string build_xml_tool_ebnf(const std::vector<ToolEntry>& tools, bool wrap_tags) {
+std::string escape_ebnf_char_class(char ch) {
+    if (ch == '\\' || ch == ']' || ch == '^' || ch == '-') return std::string{'\\', ch};
+    if (ch == '\n') return "\\n";
+    if (ch == '\r') return "\\r";
+    if (ch == '\t') return "\\t";
+    return std::string{ch};
+}
+
+std::string build_not_containing_rule(std::string_view stop) {
+    if (stop.empty()) return "[^\\x00]*";
+    const std::size_t depth = std::min<std::size_t>(stop.size(), 4);
+    std::string out = "(";
+    for (std::size_t i = 0; i < depth; ++i) {
+        if (i > 0) out += " | ";
+        if (i > 0) out += escape_ebnf_literal(stop.substr(0, i)) + " ";
+        out += "[^" + escape_ebnf_char_class(stop[i]) + "]";
+    }
+    out += ")*";
+    return out;
+}
+
+std::string build_tag_tool_ebnf(const std::vector<ToolEntry>& tools,
+                                const ChatFormat::GrammarSpec& spec, bool wrap_tags) {
+    const TagToolSpec& ts = spec.tag_tools;
+    if (!ts.active()) {
+        throw GrammarError("inline tag tool_choice requires active TagToolSpec on ChatDialect");
+    }
     std::string ebnf;
     if (wrap_tags) {
-        ebnf += "root ::= ws \"<tool_call>\" ws \"<function=\" fn_name \">\\n\" param* \"</function>\" ws \"</tool_call>\"\n";
+        ebnf += "root ::= ws " + escape_ebnf_literal(spec.tool_open) + " ws " +
+                escape_ebnf_literal(ts.invoke_open) + " fn_name " +
+                escape_ebnf_literal(ts.invoke_name_close) + " \"\\n\" param* " +
+                escape_ebnf_literal(ts.invoke_close) + " ws " +
+                escape_ebnf_literal(spec.tool_close) + "\n";
     } else {
-        ebnf += "root ::= ws \"<function=\" fn_name \">\\n\" param* \"</function>\" ws\n";
+        ebnf += "root ::= ws " + escape_ebnf_literal(ts.invoke_open) + " fn_name " +
+                escape_ebnf_literal(ts.invoke_name_close) + " \"\\n\" param* " +
+                escape_ebnf_literal(ts.invoke_close) + " ws\n";
     }
     ebnf += "fn_name ::= ";
     for (std::size_t i = 0; i < tools.size(); ++i) {
@@ -90,9 +136,27 @@ std::string build_xml_tool_ebnf(const std::vector<ToolEntry>& tools, bool wrap_t
         ebnf += escape_ebnf_literal(tools[i].name);
     }
     ebnf += "\n";
-    ebnf += "param ::= \"<parameter=\" param_name \">\\n\" param_val \"\\n</parameter>\\n\"\n";
+    const bool has_typed_attrs =
+        !ts.param_string_true_attr.empty() || !ts.param_string_false_attr.empty();
+    if (has_typed_attrs) {
+        ebnf += "param ::= " + escape_ebnf_literal(ts.param_open) + " param_name param_attr " +
+                escape_ebnf_literal(ts.param_name_close) + " \"\\n\" param_val \"\\n\" " +
+                escape_ebnf_literal(ts.param_close) + " \"\\n\"\n";
+        ebnf += "param_attr ::= \"\"";
+        if (!ts.param_string_true_attr.empty()) {
+            ebnf += " | " + escape_ebnf_literal(ts.param_string_true_attr);
+        }
+        if (!ts.param_string_false_attr.empty()) {
+            ebnf += " | " + escape_ebnf_literal(ts.param_string_false_attr);
+        }
+        ebnf += "\n";
+    } else {
+        ebnf += "param ::= " + escape_ebnf_literal(ts.param_open) + " param_name " +
+                escape_ebnf_literal(ts.param_name_close) + " \"\\n\" param_val \"\\n\" " +
+                escape_ebnf_literal(ts.param_close) + " \"\\n\"\n";
+    }
     ebnf += "param_name ::= [A-Za-z0-9_.-]+\n";
-    ebnf += "param_val ::= ([^<] | \"<\" [^/] | \"</\" [^p] | \"</p\" [^a])*\n";
+    ebnf += "param_val ::= " + build_not_containing_rule(ts.param_close) + "\n";
     ebnf += "ws ::= [ \\n\\r\\t]{0,4}\n";
     return ebnf;
 }
@@ -161,6 +225,10 @@ class GrammarConstraint final : public TokenConstraint {
         return phase_ == Phase::choose_turn_open || phase_ == Phase::choose_turn_channel ||
                phase_ == Phase::forcing_prefix || phase_ == Phase::active ||
                phase_ == Phase::forcing_stop;
+    }
+
+    bool may_activate_mid_round() const noexcept override {
+        return phase_ == Phase::dormant;
     }
 
     bool fill_bitmask(uint32_t* dst_words, int word_count) override {
@@ -327,25 +395,41 @@ class GrammarConstraint final : public TokenConstraint {
 
 class ThinkingBudgetConstraint final : public TokenConstraint {
   public:
-    ThinkingBudgetConstraint(int budget_tokens, std::optional<int32_t> think_open_token,
-                             int32_t think_close_token, bool start_in_thinking,
+    ThinkingBudgetConstraint(int budget_tokens, int loop_ngram_tokens, int max_new_tokens,
+                             int32_t think_open_token, int32_t think_close_token,
+                             std::vector<int32_t> budget_force_sequence,
+                             std::vector<int32_t> loop_force_sequence, bool start_in_thinking,
                              std::shared_ptr<TokenConstraint> inner)
         : budget_tokens_(budget_tokens),
+          loop_ngram_tokens_(loop_ngram_tokens),
+          max_new_tokens_(max_new_tokens),
           think_open_token_(think_open_token),
           think_close_token_(think_close_token),
+          budget_force_sequence_(std::move(budget_force_sequence)),
+          loop_force_sequence_(std::move(loop_force_sequence)),
           inner_(std::move(inner)),
-          phase_(start_in_thinking ? Phase::thinking : Phase::waiting_open) {}
+          phase_(start_in_thinking ? Phase::thinking : Phase::waiting_open) {
+        SEPPIA_CHECK(!budget_force_sequence_.empty() &&
+                         budget_force_sequence_.back() == think_close_token_ &&
+                         !loop_force_sequence_.empty() &&
+                         loop_force_sequence_.back() == think_close_token_,
+                     "thinking_guard: invalid force sequence");
+    }
 
     bool is_active() const noexcept override {
         if (phase_ == Phase::forcing_close) return true;
         return inner_ != nullptr && inner_->is_active();
     }
 
+    bool may_activate_mid_round() const noexcept override {
+        return inner_ != nullptr && inner_->may_activate_mid_round();
+    }
+
     bool fill_bitmask(uint32_t* dst_words, int word_count) override {
         SEPPIA_CHECK(dst_words != nullptr && word_count > 0,
-                     "thinking_budget: invalid bitmask buffer");
+                     "thinking_guard: invalid bitmask buffer");
         if (phase_ == Phase::forcing_close) {
-            const int32_t allowed[1] = {think_close_token_};
+            const int32_t allowed[1] = {active_force_sequence()[force_pos_]};
             set_allowed_tokens(dst_words, word_count, allowed);
             return true;
         }
@@ -358,16 +442,18 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
     bool try_accept(int32_t token) override {
         const int inner_mark = inner_ != nullptr ? inner_->checkpoint() : 0;
         if (phase_ == Phase::forcing_close) {
-            if (token != think_close_token_) return false;
+            const std::vector<int32_t>& seq = active_force_sequence();
+            if (token != seq[force_pos_]) return false;
             if (inner_ != nullptr && !inner_->try_accept(token)) return false;
-            history_.push_back(Step{phase_, think_tokens_, inner_mark});
-            phase_ = Phase::done;
+            history_.push_back(Step{phase_, think_tokens_, force_pos_, inner_mark, is_loop_cut_});
+            ++force_pos_;
+            if (force_pos_ >= seq.size()) phase_ = Phase::done;
             return true;
         }
         if (inner_ != nullptr && !inner_->try_accept(token)) return false;
-        history_.push_back(Step{phase_, think_tokens_, inner_mark});
+        history_.push_back(Step{phase_, think_tokens_, force_pos_, inner_mark, is_loop_cut_});
         if (phase_ == Phase::waiting_open) {
-            if (think_open_token_.has_value() && token == *think_open_token_) {
+            if (token == think_open_token_) {
                 phase_ = Phase::thinking;
                 think_tokens_ = 0;
             }
@@ -376,7 +462,19 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
                 phase_ = Phase::done;
             } else {
                 ++think_tokens_;
-                if (think_tokens_ >= budget_tokens_) phase_ = Phase::forcing_close;
+                const bool hit_budget = budget_tokens_ > 0 && think_tokens_ >= budget_tokens_;
+                const bool hit_loop = loop_ngram_tokens_ > 0 && record_and_detect_loop(token);
+                if (hit_loop) is_loop_cut_ = true;
+                if (hit_budget || hit_loop) {
+                    phase_ = Phase::forcing_close;
+                    const std::vector<int32_t>& seq = active_force_sequence();
+                    const int remaining_tokens =
+                        max_new_tokens_ - static_cast<int>(history_.size());
+                    const bool fits_note =
+                        max_new_tokens_ <= 0 ||
+                        remaining_tokens >= static_cast<int>(seq.size());
+                    force_pos_ = fits_note ? 0 : seq.size() - 1;
+                }
             }
         }
         return true;
@@ -384,20 +482,41 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
 
     void accept(int32_t token) override {
         const bool ok = try_accept(token);
-        SEPPIA_CHECK(ok, "thinking_budget: accepted token violates active constraint");
+        SEPPIA_CHECK(ok, "thinking_guard: accepted token violates active constraint");
     }
 
     int checkpoint() const override { return static_cast<int>(history_.size()); }
 
     void rollback_to(int mark) override {
         const int cur = static_cast<int>(history_.size());
-        SEPPIA_CHECK(mark >= 0 && mark <= cur, "thinking_budget: rollback mark out of range");
+        SEPPIA_CHECK(mark >= 0 && mark <= cur, "thinking_guard: rollback mark out of range");
+        if (loop_ngram_tokens_ > 0) {
+            SEPPIA_CHECK(ngram_hashes_.size() == think_tokens_buf_.size(),
+                         "thinking_guard: hash buffer size mismatch");
+        }
         if (mark == cur) return;
         const Step& s = history_[static_cast<std::size_t>(mark)];
         phase_ = s.prev_phase;
         think_tokens_ = s.prev_think_tokens;
+        force_pos_ = s.prev_force_pos;
+        is_loop_cut_ = s.prev_is_loop_cut;
+        if (loop_ngram_tokens_ > 0) {
+            const std::size_t target_size = static_cast<std::size_t>(think_tokens_);
+            SEPPIA_CHECK(target_size <= think_tokens_buf_.size(),
+                         "thinking_guard: rollback buffer size out of range");
+            think_tokens_buf_.resize(target_size);
+            ngram_hashes_.resize(target_size);
+        }
         if (inner_ != nullptr) inner_->rollback_to(s.inner_mark);
         history_.resize(static_cast<std::size_t>(mark));
+    }
+
+    void commit() override {
+        if (is_loop_cut_ && !is_loop_cut_noted_) {
+            is_loop_cut_noted_ = true;
+            perf::state().note("thinking_loop_cut", "repeated thinking n-gram forced close");
+        }
+        if (inner_ != nullptr) inner_->commit();
     }
 
   private:
@@ -411,100 +530,155 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
     struct Step {
         Phase prev_phase = Phase::waiting_open;
         int prev_think_tokens = 0;
+        std::size_t prev_force_pos = 0;
         int inner_mark = 0;
+        bool prev_is_loop_cut = false;
     };
 
+    bool record_and_detect_loop(int32_t token) {
+        think_tokens_buf_.push_back(token);
+        const int n = loop_ngram_tokens_;
+        const int total = static_cast<int>(think_tokens_buf_.size());
+        if (total < n) {
+            ngram_hashes_.push_back(uint64_t{0});
+            return false;
+        }
+        const int cur_start = total - n;
+        const uint64_t cur_hash = hash_ngram(think_tokens_buf_.data() + cur_start, n);
+        ngram_hashes_.push_back(cur_hash);
+        const int min_start = std::max(0, cur_start - k_thinking_loop_window_tokens);
+        for (int p = min_start; p < cur_start; ++p) {
+            if (ngram_hashes_[static_cast<std::size_t>(p + n - 1)] != cur_hash) continue;
+            if (std::equal(think_tokens_buf_.begin() + cur_start,
+                           think_tokens_buf_.begin() + total,
+                           think_tokens_buf_.begin() + p)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const std::vector<int32_t>& active_force_sequence() const noexcept {
+        return is_loop_cut_ ? loop_force_sequence_ : budget_force_sequence_;
+    }
+
     int budget_tokens_ = 0;
-    std::optional<int32_t> think_open_token_;
+    int loop_ngram_tokens_ = 0;
+    int max_new_tokens_ = 0;
+    int32_t think_open_token_ = -1;
     int32_t think_close_token_ = -1;
+    std::vector<int32_t> budget_force_sequence_;
+    std::vector<int32_t> loop_force_sequence_;
     std::shared_ptr<TokenConstraint> inner_;
     Phase phase_ = Phase::waiting_open;
     int think_tokens_ = 0;
+    std::size_t force_pos_ = 0;
+    bool is_loop_cut_ = false;
+    bool is_loop_cut_noted_ = false;
+    std::vector<int32_t> think_tokens_buf_;
+    std::vector<uint64_t> ngram_hashes_;
     std::vector<Step> history_;
 };
 
 }  // namespace
 
 struct GrammarEngine::Impl {
-    std::mutex mu;
-    bool is_initialized = false;
+    struct CompilerShard {
+        std::mutex mu;
+        std::optional<xgrammar::GrammarCompiler> compiler;
+    };
+
+    std::once_flag init_once;
     int vocab_size = 0;
     ChatFormat::GrammarSpec spec{};
     std::optional<xgrammar::TokenizerInfo> tokenizer_info;
-    std::optional<xgrammar::GrammarCompiler> compiler;
     std::optional<xgrammar::Grammar> leading_ws;
+    std::array<CompilerShard, k_compiler_shards> shards;
 };
 
-GrammarEngine::GrammarEngine(const ChatFormat& fmt)
-    : fmt_(fmt), impl_(std::make_unique<Impl>()) {}
+GrammarEngine::GrammarEngine(ChatFormat fmt)
+    : fmt_(std::move(fmt)), impl_(std::make_unique<Impl>()) {}
 
 GrammarEngine::~GrammarEngine() = default;
+GrammarEngine::GrammarEngine(GrammarEngine&&) noexcept = default;
+GrammarEngine& GrammarEngine::operator=(GrammarEngine&&) noexcept = default;
 
 void GrammarEngine::ensure_initialized() {
-    if (impl_->is_initialized) return;
+    std::call_once(impl_->init_once, [this] {
+        const Tokenizer& tok = fmt_.tokenizer();
+        const int vocab_size = static_cast<int>(tok.vocab_size());
+        SEPPIA_CHECK(vocab_size > 0, "grammar: empty tokenizer vocabulary");
 
-    const Tokenizer& tok = fmt_.tokenizer();
-    const int vocab_size = static_cast<int>(tok.vocab_size());
-    SEPPIA_CHECK(vocab_size > 0, "grammar: empty tokenizer vocabulary");
-
-    impl_->spec = fmt_.grammar_spec();
-    std::vector<int32_t> xgrammar_stops = impl_->spec.hard_stop_ids;
-    if (impl_->spec.soft_stop_token.has_value() &&
-        !contains_token(xgrammar_stops, *impl_->spec.soft_stop_token)) {
-        xgrammar_stops.push_back(*impl_->spec.soft_stop_token);
-    }
-    if (impl_->spec.tool_close_token.has_value() &&
-        !contains_token(xgrammar_stops, *impl_->spec.tool_close_token)) {
-        xgrammar_stops.push_back(*impl_->spec.tool_close_token);
-    }
-    std::sort(xgrammar_stops.begin(), xgrammar_stops.end());
-
-    std::vector<std::string> encoded_vocab;
-    encoded_vocab.reserve(static_cast<std::size_t>(vocab_size));
-    for (int32_t id = 0; id < vocab_size; ++id) {
-        if ((tok.is_special(id) || tok.is_added(id)) && !contains_token(xgrammar_stops, id)) {
-            encoded_vocab.emplace_back();
-        } else {
-            const std::string_view bytes = tok.token_bytes_view(id);
-            encoded_vocab.emplace_back(bytes.data(), bytes.size());
+        ChatFormat::GrammarSpec spec = fmt_.grammar_spec();
+        std::vector<int32_t> xgrammar_stops = spec.hard_stop_ids;
+        if (spec.soft_stop_token.has_value() &&
+            !contains_token(xgrammar_stops, *spec.soft_stop_token)) {
+            xgrammar_stops.push_back(*spec.soft_stop_token);
         }
-    }
+        if (spec.tool_close_token.has_value() &&
+            !contains_token(xgrammar_stops, *spec.tool_close_token)) {
+            xgrammar_stops.push_back(*spec.tool_close_token);
+        }
+        std::sort(xgrammar_stops.begin(), xgrammar_stops.end());
 
-    impl_->vocab_size = vocab_size;
-    impl_->tokenizer_info.emplace(encoded_vocab, xgrammar::VocabType::RAW, vocab_size,
-                                  xgrammar_stops, false);
-    impl_->compiler.emplace(*impl_->tokenizer_info, k_grammar_compiler_threads, true,
-                            k_grammar_cache_max_bytes, true);
-    impl_->leading_ws.emplace(xgrammar::Grammar::FromRegex(k_leading_ws_regex));
-    impl_->is_initialized = true;
+        std::vector<std::string> encoded_vocab;
+        encoded_vocab.reserve(static_cast<std::size_t>(vocab_size));
+        for (int32_t id = 0; id < vocab_size; ++id) {
+            if ((tok.is_special(id) || tok.is_added(id)) && !contains_token(xgrammar_stops, id)) {
+                encoded_vocab.emplace_back();
+            } else {
+                const std::string_view bytes = tok.token_bytes_view(id);
+                encoded_vocab.emplace_back(bytes.data(), bytes.size());
+            }
+        }
+
+        xgrammar::TokenizerInfo local_tok(encoded_vocab, xgrammar::VocabType::RAW, vocab_size,
+                                          xgrammar_stops, false);
+        xgrammar::Grammar local_ws = xgrammar::Grammar::FromRegex(k_leading_ws_regex);
+        constexpr int64_t k_shard_cache_bytes = k_grammar_cache_max_bytes / k_compiler_shards;
+        std::array<std::optional<xgrammar::GrammarCompiler>, k_compiler_shards> local_compilers;
+        for (int s = 0; s < k_compiler_shards; ++s) {
+            local_compilers[static_cast<std::size_t>(s)].emplace(
+                local_tok, k_grammar_compiler_threads, true, k_shard_cache_bytes, true);
+        }
+
+        impl_->vocab_size = vocab_size;
+        impl_->spec = std::move(spec);
+        impl_->tokenizer_info.emplace(std::move(local_tok));
+        impl_->leading_ws.emplace(std::move(local_ws));
+        for (int s = 0; s < k_compiler_shards; ++s) {
+            impl_->shards[static_cast<std::size_t>(s)].compiler =
+                std::move(local_compilers[static_cast<std::size_t>(s)]);
+        }
+    });
 }
 
 std::shared_ptr<TokenConstraint> GrammarEngine::create_constraint(
     const ResponseFormat& format, std::span<const int32_t> prefill_ids) {
     if (!format.is_constrained()) return nullptr;
+    ensure_initialized();
+
+    const int vocab_size = impl_->vocab_size;
+    const ChatFormat::GrammarSpec& spec = impl_->spec;
+    const std::string schema_str =
+        format.kind == ResponseFormatKind::json_object ? std::string(k_json_object_schema)
+                                                       : format.schema_json;
+    const bool strict =
+        format.kind == ResponseFormatKind::json_object ? false : format.is_strict;
+    const std::size_t shard_idx =
+        static_cast<std::size_t>(math::fnv1a64(schema_str.data(), schema_str.size()) %
+                                 static_cast<uint64_t>(k_compiler_shards));
 
     xgrammar::CompiledGrammar compiled{xgrammar::NullObj{}};
-    int vocab_size = 0;
-    ChatFormat::GrammarSpec spec{};
-    {
-        std::lock_guard<std::mutex> lock(impl_->mu);
-        ensure_initialized();
-        vocab_size = impl_->vocab_size;
-        spec = impl_->spec;
-
-        try {
-            const std::string schema_str =
-                format.kind == ResponseFormatKind::json_object ? std::string(k_json_object_schema)
-                                                               : format.schema_json;
-            const bool strict =
-                format.kind == ResponseFormatKind::json_object ? false : format.is_strict;
-            xgrammar::Grammar schema_grammar = xgrammar::Grammar::FromJSONSchema(
-                schema_str, true, std::nullopt, std::nullopt, strict);
-            xgrammar::Grammar full = xgrammar::Grammar::Concat({*impl_->leading_ws, schema_grammar});
-            compiled = impl_->compiler->CompileGrammar(full);
-        } catch (const std::exception& e) {
-            throw GrammarError(std::string("invalid response_format json_schema: ") + e.what());
-        }
+    try {
+        xgrammar::Grammar schema_grammar = xgrammar::Grammar::FromJSONSchema(
+            schema_str, true, std::nullopt, std::nullopt, strict);
+        xgrammar::Grammar full = xgrammar::Grammar::Concat({*impl_->leading_ws, schema_grammar});
+        auto& shard = impl_->shards[shard_idx];
+        std::lock_guard<std::mutex> lock(shard.mu);
+        compiled = shard.compiler->CompileGrammar(full);
+    } catch (const std::exception& e) {
+        throw GrammarError(std::string("invalid response_format json_schema: ") + e.what());
     }
 
     std::vector<int> stops;
@@ -535,43 +709,50 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
         throw GrammarError("tool_choice requires at least one matching function in tools");
     }
 
-    xgrammar::CompiledGrammar compiled{xgrammar::NullObj{}};
-    int vocab_size = 0;
-    ChatFormat::GrammarSpec spec{};
-    {
-        std::lock_guard<std::mutex> lock(impl_->mu);
-        ensure_initialized();
-        vocab_size = impl_->vocab_size;
-        spec = impl_->spec;
+    ensure_initialized();
+    const int vocab_size = impl_->vocab_size;
+    const ChatFormat::GrammarSpec& spec = impl_->spec;
 
-        try {
-            if (spec.is_inline_tags) {
-                const bool has_special_tags =
-                    spec.tool_open_token.has_value() && spec.tool_close_token.has_value();
-                const std::string ebnf = build_xml_tool_ebnf(allowed, !has_special_tags);
-                compiled = impl_->compiler->CompileGrammar(xgrammar::Grammar::FromEBNF(ebnf));
-            } else {
-                if (!spec.turn_open_token.has_value() || !spec.tool_json_channel_token.has_value() ||
-                    !spec.soft_stop_token.has_value()) {
-                    throw GrammarError("tool_choice enforcement is not supported by this chat dialect");
-                }
-                std::vector<xgrammar::Grammar> branches;
-                branches.reserve(allowed.size());
-                for (const ToolEntry& entry : allowed) {
-                    const std::string schema = build_json_tool_schema(entry);
-                    branches.push_back(xgrammar::Grammar::FromJSONSchema(
-                        schema, true, std::nullopt, std::nullopt, false));
-                }
-                xgrammar::Grammar combined =
-                    branches.size() == 1 ? std::move(branches[0])
-                                         : xgrammar::Grammar::Union(branches);
-                compiled = impl_->compiler->CompileGrammar(combined);
+    xgrammar::CompiledGrammar compiled{xgrammar::NullObj{}};
+    try {
+        if (spec.is_inline_tags) {
+            const bool has_special_tags =
+                spec.tool_open_token.has_value() && spec.tool_close_token.has_value();
+            const std::string ebnf = build_tag_tool_ebnf(allowed, spec, !has_special_tags);
+            const std::size_t shard_idx =
+                static_cast<std::size_t>(math::fnv1a64(ebnf.data(), ebnf.size()) %
+                                         static_cast<uint64_t>(k_compiler_shards));
+            xgrammar::Grammar g = xgrammar::Grammar::FromEBNF(ebnf);
+            auto& shard = impl_->shards[shard_idx];
+            std::lock_guard<std::mutex> lock(shard.mu);
+            compiled = shard.compiler->CompileGrammar(g);
+        } else {
+            if (!spec.turn_open_token.has_value() || !spec.tool_json_channel_token.has_value() ||
+                !spec.soft_stop_token.has_value()) {
+                throw GrammarError("tool_choice enforcement is not supported by this chat dialect");
             }
-        } catch (const GrammarError&) {
-            throw;
-        } catch (const std::exception& e) {
-            throw GrammarError(std::string("failed to compile tool_choice grammar: ") + e.what());
+            uint64_t key_hash = 0;
+            std::vector<xgrammar::Grammar> branches;
+            branches.reserve(allowed.size());
+            for (const ToolEntry& entry : allowed) {
+                const std::string schema = build_json_tool_schema(entry);
+                key_hash = math::hash_combine(key_hash, math::fnv1a64(schema.data(), schema.size()));
+                branches.push_back(xgrammar::Grammar::FromJSONSchema(
+                    schema, true, std::nullopt, std::nullopt, false));
+            }
+            xgrammar::Grammar combined =
+                branches.size() == 1 ? std::move(branches[0])
+                                     : xgrammar::Grammar::Union(branches);
+            const std::size_t shard_idx =
+                static_cast<std::size_t>(key_hash % static_cast<uint64_t>(k_compiler_shards));
+            auto& shard = impl_->shards[shard_idx];
+            std::lock_guard<std::mutex> lock(shard.mu);
+            compiled = shard.compiler->CompileGrammar(combined);
         }
+    } catch (const GrammarError&) {
+        throw;
+    } catch (const std::exception& e) {
+        throw GrammarError(std::string("failed to compile tool_choice grammar: ") + e.what());
     }
 
     ConstraintConfig cfg{};
@@ -611,29 +792,45 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
     return std::make_shared<GrammarConstraint>(compiled, std::move(cfg));
 }
 
-std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_budget(
-    int budget_tokens, std::span<const int32_t> prefill_ids,
+std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_guard(
+    const ThinkingGuardOptions& options, std::span<const int32_t> prefill_ids,
     std::shared_ptr<TokenConstraint> inner) {
-    if (budget_tokens <= 0) return inner;
+    const int budget_tokens = options.budget_tokens > 0 ? options.budget_tokens : 0;
+    const int loop_ngram_tokens = options.loop_ngram_tokens > 0 ? options.loop_ngram_tokens : 0;
+    SEPPIA_CHECK(loop_ngram_tokens == 0 ||
+                     (loop_ngram_tokens >= k_min_thinking_loop_ngram_tokens &&
+                      loop_ngram_tokens <= k_max_thinking_loop_ngram_tokens),
+                 "thinking_guard: loop_ngram_tokens must be <= 0 or in [8, 128]");
+    if (budget_tokens == 0 && loop_ngram_tokens == 0) return inner;
 
-    ChatFormat::GrammarSpec spec = fmt_.grammar_spec();
-    if (!spec.think_close_token.has_value()) return inner;
-
-    if (spec.is_inline_tags) {
-        if (contains_token(prefill_ids, *spec.think_close_token)) return inner;
-        const bool start_in_thinking = spec.think_open_token.has_value() &&
-                                       contains_token(prefill_ids, *spec.think_open_token);
-        return std::make_shared<ThinkingBudgetConstraint>(
-            budget_tokens, spec.think_open_token, *spec.think_close_token, start_in_thinking,
-            std::move(inner));
-    }
-
-    if (!spec.think_open_token.has_value() ||
-        (spec.trigger_token.has_value() && contains_token(prefill_ids, *spec.trigger_token))) {
+    const ChatFormat::GrammarSpec spec = fmt_.grammar_spec();
+    if (!spec.think_open_token.has_value() || !spec.think_close_token.has_value()) return inner;
+    if (spec.trigger_token.has_value() && contains_token(prefill_ids, *spec.trigger_token)) {
         return inner;
     }
+    const int max_new_tokens = options.max_new_tokens > 0 ? options.max_new_tokens : 0;
+    const bool start_in_thinking = contains_token(prefill_ids, *spec.think_open_token) &&
+                                   !contains_token(prefill_ids, *spec.think_close_token);
+    const auto build_force_sequence = [&](std::string_view note) {
+        std::vector<int32_t> seq;
+        if (!note.empty()) {
+            std::vector<int32_t> note_ids =
+                fmt_.tokenizer().encode("\n\n" + std::string(note), false);
+            if (!contains_token(note_ids, *spec.think_close_token)) {
+                seq = std::move(note_ids);
+            }
+        }
+        seq.push_back(*spec.think_close_token);
+        return seq;
+    };
+    std::vector<int32_t> budget_force_seq = build_force_sequence(options.close_note);
+    std::vector<int32_t> loop_force_seq =
+        options.loop_note == options.close_note ? budget_force_seq
+                                                : build_force_sequence(options.loop_note);
     return std::make_shared<ThinkingBudgetConstraint>(
-        budget_tokens, spec.think_open_token, *spec.think_close_token, false, std::move(inner));
+        budget_tokens, loop_ngram_tokens, max_new_tokens, *spec.think_open_token,
+        *spec.think_close_token, std::move(budget_force_seq), std::move(loop_force_seq),
+        start_in_thinking, std::move(inner));
 }
 
 }  // namespace seppia::text

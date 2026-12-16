@@ -5,7 +5,8 @@
 #include "core/check.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
-#include "models/inkling2/runtime_internal.h"
+#include "models/inkling2/dspark.h"
+#include "models/inkling2/internal.h"
 #include "models/inkling2/kernels/draft/draft.h"
 #include "nn/head.h"
 
@@ -51,11 +52,12 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     stream_ = cuda::OwnedStream::create();
     capture_stream_ = cuda::OwnedStream::create();
 
-    weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get(), cfg_.loras);
+    weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get(), cfg_.loras,
+                            cfg_.extra_weights, cfg_.verify_pack);
     resolved_policy_ = weights_->resolved_policy;
     model_hash_ = weights_->model_hash;
 
-    if (!cfg_.vision_disabled && (cfg_.profile.has_vision || cfg_.vision_path.has_value())) {
+    if (cfg_.vision_mode != gpu::VisionMode::off) {
         if (cfg_.vision_path.has_value()) {
             vision_ = std::make_unique<VisionEncoder>(*cfg_.vision_path, cfg_.facts,
                                                       cfg_.profile.precision.paths,
@@ -99,10 +101,19 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     ps.decode_graph.hit(cfg_.use_cuda_graphs, "disabled by config", false);
     const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
     ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    ps.prefill_gemm_pin.hit(paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo,
-                            "heuristic cuBLASLt", false);
+    if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
+        ps.prefill_gemm_pin.hit(true);
+    } else if (cfg_.facts.cc() == 89) {
+        ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
+    }
     ps.sliding_l2_split.hit(false, "whole chunk", false);
-    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a, "bf16 dequant MMA", false);
+    const bool has_s8tc_moe = std::any_of(
+        weights_->layers.begin(), weights_->layers.end(), [](const Layer& lw) noexcept {
+            return lw.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
+                   lw.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
+        });
+    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
+                   "bf16 dequant MMA", false);
 
     cuda::sync_setup(stream_.get());
 }
@@ -112,8 +123,9 @@ Inkling2Runtime::~Inkling2Runtime() {
     cuda::drain_teardown(capture_stream_.get());
     verify_switch_graph_.reset();
     greedy_step1_graph_.reset();
-    topk_step1_graphs_.clear();
-    dflash_tree_.graphs.clear();
+    topk_step1_graphs_.clear(stream_.get());
+    batch_graphs_.clear(stream_.get());
+    dflash_tree_.graphs.clear(stream_.get());
     for (cuda::Graph& g : step_graphs_) g.reset();
     tree_spec_.reset_graphs();
     if (scratch_ != nullptr) scratch_->greedy_accept_graph.reset();
@@ -136,17 +148,21 @@ draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {
         sw.embed_norm_dev = weights_->embed_norm;
         sw.unembed = weights_->unembed;
         sw.valid_vocab_size = k_vocab_unpadded;
+        sw.image_placeholder_token_id = k_image_placeholder_token_id;
     }
     return sw;
 }
 
+std::unique_ptr<draft::Drafter> Inkling2Runtime::make_native_drafter(
+    draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) {
+    const draft::SharedWeights sw = shared_drafter_weights();
+    if (sw.embed.data == nullptr) return nullptr;
+    return draft::make_inkling2_drafter(kind, settings, cfg_.facts, cfg_.use_cuda_graphs,
+                                        cfg_.model_path, sw, max_ctx_tokens, stream_.get());
+}
+
 kernels::head::pruned::Handle Inkling2Runtime::pruned_unembed() const noexcept {
-    return kernels::head::pruned::Handle{
-        pruned_unembed_.index,
-        pruned_unembed_.ws,
-        pruned_unembed_.unpadded_weights,
-        pruned_unembed_.ready,
-    };
+    return pruned_unembed_.handle();
 }
 
 void Inkling2Runtime::bind_drafter(draft::Drafter* drafter) {
@@ -157,22 +173,18 @@ void Inkling2Runtime::bind_drafter(draft::Drafter* drafter) {
 }
 
 bool Inkling2Runtime::can_use_pruned_unembed() const noexcept {
-    return cfg_.use_pruned_unembed && weights_ != nullptr && weights_->unembed.data != nullptr &&
-           weights_->unembed.row_map == nullptr &&
-           weights_->unembed.cols == head::pruned::k_hidden &&
-           (weights_->unembed.format == weights::DenseFormat::int8 ||
-            weights_->unembed.format == weights::DenseFormat::fp8 ||
-            weights_->unembed.format == weights::DenseFormat::bf16);
+    return cfg_.use_pruned_unembed && weights_ != nullptr &&
+           model::PrunedHead::supports(weights_->unembed);
 }
 
 std::size_t Inkling2Runtime::finalize_reserve_bytes() const noexcept {
-    if (!can_use_pruned_unembed() || pruned_unembed_.ready) return 0;
-    return head::pruned::reserve_bytes(std::min(weights_->unembed.rows, k_vocab_unpadded), k_hidden);
+    if (!can_use_pruned_unembed()) return 0;
+    return pruned_unembed_.reserve_bytes(weights_->unembed, k_vocab_unpadded);
 }
 
-void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
+void Inkling2Runtime::finalize_single_stream_graphs(int fitted_ctx_tokens) {
     SEPPIA_CHECK(fitted_ctx_tokens >= 16 && fitted_ctx_tokens <= cfg_.cap_ctx_tokens,
-                 "Inkling2Runtime::finalize_ctx_and_graphs: fitted_ctx_tokens out of range");
+                 "Inkling2Runtime::finalize_single_stream_graphs: fitted_ctx_tokens out of range");
     cfg_.max_ctx_tokens = fitted_ctx_tokens;
     if (pruned_unembed_.ready && fitted_ctx_tokens > state_->max_ctx_tokens) {
         pruned_unembed_.reset();
@@ -181,38 +193,19 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     scratch_->reset_counters(stream_.get());
     state_->reset(stream_.get());
 
-    if (can_use_pruned_unembed() && !pruned_unembed_.ready) {
-        const int rows = std::min(weights_->unembed.rows, k_vocab_unpadded);
-        const std::size_t idx_bytes = head::pruned::index_bytes(rows, k_hidden).total_bytes;
-        const std::size_t ws_bytes = head::pruned::workspace_bytes(head::pruned::k_max_rows, rows);
+    if (can_use_pruned_unembed()) {
         constexpr std::size_t k_pruned_headroom_bytes = std::size_t{128} << 20;
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        if (idx_bytes > 0 && ws_bytes > 0 &&
-            free_bytes >= idx_bytes + ws_bytes + k_pruned_headroom_bytes) {
-            pruned_unembed_.index_buf = cuda::DeviceBuffer(idx_bytes);
-            pruned_unembed_.ws_buf = cuda::DeviceBuffer(ws_bytes);
-            pruned_unembed_.index = head::pruned::bind_index(
-                pruned_unembed_.index_buf.data(), idx_bytes, rows, k_hidden, cfg_.facts.sms,
-                head::pruned::default_mma_mode(cfg_.facts.cc_major));
-            pruned_unembed_.ws = head::pruned::Workspace{pruned_unembed_.ws_buf.data(), ws_bytes};
-            pruned_unembed_.unpadded_weights = weights_->unembed;
-            pruned_unembed_.unpadded_weights.rows = rows;
-            head::pruned::build(pruned_unembed_.unpadded_weights, pruned_unembed_.index,
-                                stream_.get());
-            pruned_unembed_.ready = true;
-        } else {
-            perf::state().note("pruned_unembed_oom",
-                               "inkling2: insufficient free VRAM for pruned unembed index");
-        }
+        pruned_unembed_.init(weights_->unembed, k_vocab_unpadded, cfg_.facts, stream_.get(),
+                             k_pruned_headroom_bytes,
+                             "inkling2: insufficient free VRAM for pruned unembed index");
     }
 
     verify_switch_graph_.reset();
     has_verify_switch_ = false;
     greedy_step1_graph_.reset();
-    topk_step1_graphs_.clear();
-    dflash_tree_.graphs.clear();
+    topk_step1_graphs_.clear(stream_.get());
+    batch_graphs_.clear(stream_.get());
+    dflash_tree_.graphs.clear(stream_.get());
     dflash_tree_.warmed = false;
     scratch_->greedy_accept_graph.reset();
     scratch_->has_greedy_accept_graph = false;
@@ -242,7 +235,7 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
             run_decode(m, scratch_->pos_dev, hist, record_taps, stream_.get());
         }
         if (pruned_unembed_.ready) {
-            head::pruned::argmax(out.xf, m, pruned_unembed_.unpadded_weights, pruned_unembed_.index,
+            head::pruned::argmax(out.xf, m, pruned_unembed_.weights, pruned_unembed_.index,
                                  scratch_->sampled_dev, pruned_unembed_.ws, stream_.get());
         }
         if (slot == 0 && (pruned_unembed_.ready ||
@@ -264,7 +257,7 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
             greedy_step1_graph_.capture(stream_.get(), [&] {
                 run_decode(1, scratch_->pos_dev, hist, record_taps, stream_.get(), nullptr, nullptr,
                            false);
-                head::pruned::argmax(out.xf, 1, pruned_unembed_.unpadded_weights,
+                head::pruned::argmax(out.xf, 1, pruned_unembed_.weights,
                                      pruned_unembed_.index, scratch_->sampled_dev,
                                      pruned_unembed_.ws, stream_.get());
             });
@@ -373,46 +366,6 @@ void Inkling2Runtime::set_inputs(std::span<const int32_t> tokens, int position) 
     SEPPIA_CHECK(has_width(m), "Inkling2Runtime::set_inputs: width not enabled");
     ctrl::set_step_inputs(tokens.data(), m, position, scratch_->token_dev, scratch_->pos_dev,
                           stream_.get());
-}
-
-std::size_t Inkling2Runtime::checkpoint_bytes() const noexcept {
-    if (state_ == nullptr) return 0;
-    return state_->checkpoint_bytes() + static_cast<std::size_t>(k_logits_stride) * sizeof(float);
-}
-
-std::size_t Inkling2Runtime::full_rows_bytes(int tokens) const noexcept {
-    if (state_ == nullptr || tokens < 0 || tokens > state_->max_ctx_tokens) return 0;
-    return kv::total_bytes(state_->kv_format, tokens);
-}
-
-void Inkling2Runtime::save_device_checkpoint() {
-    state_->save_checkpoint(scratch_->checkpoint_ptr, stream_.get());
-}
-
-void Inkling2Runtime::restore_device_checkpoint() {
-    state_->restore_checkpoint(scratch_->checkpoint_ptr, stream_.get());
-}
-
-std::vector<ConstDeviceSpan> Inkling2Runtime::park_read_spans(int tokens) const {
-    SEPPIA_CHECK(scratch_->checkpoint_logits_dev != nullptr,
-                 "Inkling2Runtime::park_read_spans: null checkpoint_logits_dev");
-    std::vector<ConstDeviceSpan> spans = state_->park_read_spans(scratch_->checkpoint_ptr, tokens);
-    spans.emplace_back(scratch_->checkpoint_logits_dev,
-                       static_cast<std::size_t>(k_logits_stride) * sizeof(float), 0, 1);
-    return spans;
-}
-
-std::vector<DeviceSpan> Inkling2Runtime::park_write_spans(int tokens) {
-    SEPPIA_CHECK(scratch_->checkpoint_logits_dev != nullptr,
-                 "Inkling2Runtime::park_write_spans: null checkpoint_logits_dev");
-    std::vector<DeviceSpan> spans = state_->park_write_spans(scratch_->checkpoint_ptr, tokens);
-    spans.emplace_back(scratch_->checkpoint_logits_dev,
-                       static_cast<std::size_t>(k_logits_stride) * sizeof(float), 0, 1);
-    return spans;
-}
-
-const float* Inkling2Runtime::checkpoint_logits_dev() const noexcept {
-    return scratch_ != nullptr ? scratch_->checkpoint_logits_dev : nullptr;
 }
 
 void Inkling2Runtime::copy_logits_to_host(const float* logits_dev,

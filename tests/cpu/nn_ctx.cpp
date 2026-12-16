@@ -3,6 +3,7 @@
 #include "nn/embedding.h"
 #include "nn/head.h"
 #include "nn/linear.h"
+#include "nn/mla.h"
 #include "nn/mlp.h"
 #include "nn/moe.h"
 #include "nn/norm.h"
@@ -65,6 +66,10 @@ static_assert(std::is_trivially_copyable_v<nn::KvView>);
 static_assert(!std::is_polymorphic_v<nn::KvView>);
 static_assert(std::is_trivially_copyable_v<nn::Attention>);
 static_assert(!std::is_polymorphic_v<nn::Attention>);
+static_assert(std::is_trivially_copyable_v<nn::DualLatentCacheView>);
+static_assert(!std::is_polymorphic_v<nn::DualLatentCacheView>);
+static_assert(std::is_trivially_copyable_v<nn::DualLatentAttention>);
+static_assert(!std::is_polymorphic_v<nn::DualLatentAttention>);
 static_assert(std::is_trivially_copyable_v<nn::MoE>);
 static_assert(!std::is_polymorphic_v<nn::MoE>);
 static_assert(std::is_trivially_copyable_v<nn::LmHead>);
@@ -127,16 +132,25 @@ void test_tensor_views_and_slices() {
 void test_coded_tensor() {
     alignas(16) std::byte codes[64]{};
     alignas(16) std::byte scales[16]{};
+    alignas(16) std::byte zeros[16]{};
     const std::int32_t row_map[2]{0, 1};
+    const std::int32_t strip_map[2]{2, 3};
     const weights::Dense dense{
           .data = codes,
           .scales = scales,
-          .zeros = nullptr,
+          .zeros = zeros,
           .row_map = row_map,
-          .rows = 2,
-          .cols = 32,
+          .rows = 128,
+          .cols = 128,
           .group_elems = 32,
-          .format = weights::DenseFormat::int4,
+          .format = weights::DenseFormat::nvfp4,
+          .exl3_bits = 4,
+          .exl3_codebook = 1,
+          .exl3_flags = weights::k_exl3_flag_strips,
+          .layout = weights::DenseLayout::s8tc_16x32,
+          .strip_map = strip_map,
+          .map_strips = 2,
+          .global_scale = 0.25f,
     };
     const nn::CodedTensor coded = nn::CodedTensor::from(dense);
     SEPPIA_TEST_CHECK(!coded.empty());
@@ -150,6 +164,13 @@ void test_coded_tensor() {
     SEPPIA_TEST_EQ(roundtrip.cols, dense.cols);
     SEPPIA_TEST_EQ(roundtrip.group_elems, dense.group_elems);
     SEPPIA_TEST_EQ(roundtrip.format, dense.format);
+    SEPPIA_TEST_EQ(roundtrip.exl3_bits, dense.exl3_bits);
+    SEPPIA_TEST_EQ(roundtrip.exl3_codebook, dense.exl3_codebook);
+    SEPPIA_TEST_EQ(roundtrip.exl3_flags, dense.exl3_flags);
+    SEPPIA_TEST_EQ(roundtrip.layout, dense.layout);
+    SEPPIA_TEST_CHECK(roundtrip.strip_map == dense.strip_map);
+    SEPPIA_TEST_EQ(roundtrip.map_strips, dense.map_strips);
+    SEPPIA_TEST_EQ(roundtrip.global_scale, dense.global_scale);
 }
 
 void test_ctx_measure_and_scope_peak() {
@@ -423,6 +444,111 @@ void test_measure_embedding_attn_moe_head() {
     }
 }
 
+void test_pruned_unembed_eligibility() {
+    using F = weights::DenseFormat;
+    using L = weights::DenseLayout;
+    const uint8_t dummy_data = 0;
+    const float dummy_scale = 1.0f;
+    const std::int32_t dummy_map = 0;
+
+    for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::q4_0, F::q5_0, F::q8_0, F::q2_k, F::q3_k,
+                  F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs, F::mxfp4, F::nvfp4}) {
+        SEPPIA_TEST_CHECK(kernels::head::pruned::supports_format(fmt, L::row_major));
+    }
+    for (F fmt : {F::exl3, F::mxfp8, F::mxfp8_block32, F::fp8_block, F::q4_1, F::q5_1, F::q2_0,
+                  F::iq1_s, F::iq1_m, F::iq2_xxs, F::iq2_xs, F::iq2_s, F::iq3_xxs, F::iq3_s}) {
+        SEPPIA_TEST_CHECK(!kernels::head::pruned::supports_format(fmt, L::row_major));
+    }
+
+    for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q3_k, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs}) {
+        SEPPIA_TEST_CHECK(kernels::head::pruned::supports_format(fmt, L::s8tc_16x32));
+    }
+    for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::q2_k, F::mxfp4, F::exl3, F::mxfp8,
+                  F::mxfp8_block32, F::nvfp4, F::fp8_block, F::q4_1, F::q5_1, F::q2_0, F::iq1_s,
+                  F::iq1_m, F::iq2_xxs, F::iq2_xs, F::iq2_s, F::iq3_xxs, F::iq3_s}) {
+        SEPPIA_TEST_CHECK(!kernels::head::pruned::supports_format(fmt, L::s8tc_16x32));
+    }
+
+    auto check_head = [&](weights::Dense w, bool expect) {
+        nn::LmHead head{};
+        head.w = w;
+        SEPPIA_TEST_EQ(head.supports_pruned(), expect);
+        SEPPIA_TEST_EQ(kernels::head::pruned::supports_weights(w), expect);
+    };
+
+    for (int cols : {2048, 2304}) {
+        for (F fmt : {F::bf16, F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl,
+                      F::iq4_xs, F::mxfp4}) {
+            weights::Dense w{};
+            w.data = &dummy_data;
+            w.rows = 1024;
+            w.cols = cols;
+            w.format = fmt;
+            check_head(w, true);
+            w.scales = &dummy_scale;
+            check_head(w, fmt == F::q8_0);
+        }
+        for (F fmt : {F::fp8, F::int8}) {
+            weights::Dense w{};
+            w.data = &dummy_data;
+            w.rows = 1024;
+            w.cols = cols;
+            w.format = fmt;
+            check_head(w, false);
+            w.scales = &dummy_scale;
+            check_head(w, true);
+        }
+        {
+            weights::Dense w{};
+            w.data = &dummy_data;
+            w.scales = &dummy_scale;
+            w.rows = 1024;
+            w.cols = cols;
+            w.format = F::int4;
+            w.group_elems = 128;
+            check_head(w, true);
+            w.group_elems = 64;
+            check_head(w, false);
+            w.group_elems = 128;
+            w.scales = nullptr;
+            check_head(w, false);
+        }
+        for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs}) {
+            weights::Dense w{};
+            w.data = &dummy_data;
+            w.rows = 1024;
+            w.cols = cols;
+            w.format = fmt;
+            w.layout = L::s8tc_16x32;
+            check_head(w, true);
+            w.scales = &dummy_scale;
+            check_head(w, false);
+        }
+    }
+
+    weights::Dense bad{};
+    bad.data = &dummy_data;
+    bad.rows = 1024;
+    bad.cols = 2048;
+    bad.format = F::exl3;
+    check_head(bad, false);
+    bad.format = F::bf16;
+    bad.row_map = &dummy_map;
+    check_head(bad, false);
+    bad.row_map = nullptr;
+    for (int ok_cols : {512, 1536, 8192}) {
+        bad.cols = ok_cols;
+        check_head(bad, true);
+    }
+    for (int bad_cols : {256, 1664, 8448}) {
+        bad.cols = bad_cols;
+        check_head(bad, false);
+    }
+    bad.cols = 2048;
+    bad.data = nullptr;
+    check_head(bad, false);
+}
+
 }
 
 int main() {
@@ -434,5 +560,6 @@ int main() {
         test_tap_and_measuring_ops();
         test_measure_linear_and_mlp();
         test_measure_embedding_attn_moe_head();
+        test_pruned_unembed_eligibility();
     });
 }

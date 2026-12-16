@@ -1,0 +1,377 @@
+#include "models/qwen4/internal.h"
+
+#include "core/check.h"
+#include "core/cuda_check.h"
+#include "core/perf.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <optional>
+#include <vector>
+
+namespace seppia::models::qwen4 {
+namespace {
+
+StepHeadKind head_kind_from_sampler(const SamplerGraphKey& sk) noexcept {
+    if (sk.head_path == models::HeadPath::pruned_argmax) return StepHeadKind::pruned_argmax;
+    if (sk.head_path == models::HeadPath::pruned_topk) return StepHeadKind::pruned_topk;
+    if (sk.head_path == models::HeadPath::s8tc_q6k_topk) {
+        return sk.pruned_top_k == 1 ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk;
+    }
+    return StepHeadKind::dense_logits;
+}
+
+}  // namespace
+
+void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
+                                     std::span<const int> verify_row_buckets,
+                                     std::size_t vram_floor_bytes) {
+    if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
+    const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+    if (state_->has_ple && !use_uva_ple) return;
+
+    constexpr std::size_t k_graph_warm_min_free_bytes = std::size_t{256} << 20;
+    const std::size_t stop_floor_bytes = std::max(vram_floor_bytes, k_graph_warm_min_free_bytes);
+    auto has_warm_headroom = [&]() -> bool {
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (free_bytes < stop_floor_bytes) {
+            perf::state().note("graph_warm_clamped",
+                               "qwen4: stopped boot batch graph pre-warm at VRAM floor");
+            return false;
+        }
+        return true;
+    };
+
+    std::vector<uint8_t> row_buckets;
+    auto push_bucket = [&](int raw_rows) {
+        if (raw_rows <= 0) return;
+        const uint8_t b = pick_step_row_bucket(raw_rows, cfg_.facts.vram_bytes);
+        if (static_cast<int>(b) > state_->batch_logits_rows) return;
+        if (std::find(row_buckets.begin(), row_buckets.end(), b) == row_buckets.end()) {
+            row_buckets.push_back(b);
+        }
+    };
+    for (int s : slot_buckets) push_bucket(s);
+    for (int r : verify_row_buckets) push_bucket(r);
+    if (row_buckets.empty()) {
+        for (uint8_t b : k_step_row_buckets_24g) push_bucket(static_cast<int>(b));
+    }
+
+    const uint8_t flags = current_step_flags(true);
+    const bool has_fast_head =
+        state_->pruned_unembed.ready ||
+        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
+    const std::array<StepHeadKind, 3> heads = {
+        StepHeadKind::pruned_argmax,
+        StepHeadKind::pruned_topk,
+        StepHeadKind::dense_logits,
+    };
+
+    Stream stream = stream_.get();
+    for (uint8_t bucket_rows : row_buckets) {
+        for (StepHeadKind hk : heads) {
+            if (hk != StepHeadKind::dense_logits && !has_fast_head) continue;
+            if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return;
+            const StepGraphKey key{bucket_rows, hk, StepKind::batch_verify, flags};
+            if (step_graphs_.contains(key)) continue;
+            if (!has_warm_headroom()) return;
+            const auto replay = model::capture_only(step_graphs_, key, stream, [&] {
+                nn::Ctx ctx = nn::Ctx::over(state_->decode_scratch.data(),
+                                            state_->decode_scratch.capacity_bytes(), stream);
+                emit_step(ctx, key, nullptr);
+            });
+            if (replay.status == model::GraphReplay::fallback) {
+                perf::state().note("graph_warm_capture_failed",
+                                   replay.error ? replay.error
+                                                : "qwen4: boot step graph capture fallback");
+            }
+        }
+    }
+}
+
+BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
+    SEPPIA_CHECK(state_->batch_pool_initialized, "qwen4::step_batch: init_batch_pool not called");
+    sync_pending_draft_prompt();
+
+    const int req_rows =
+        req.verify_bucket_rows > 0
+            ? req.verify_bucket_rows
+            : std::max({req.total_rows, req.active_slots, req.bucket_slots, 1});
+    const uint8_t bucket_rows = pick_step_row_bucket(req_rows, cfg_.facts.vram_bytes);
+    const int exec_rows = static_cast<int>(bucket_rows);
+    const int capture_slots = std::min(state_->max_slots, exec_rows);
+    SEPPIA_CHECK(req.active_slots >= 0 && req.active_slots <= capture_slots &&
+                     capture_slots >= 1 && exec_rows <= state_->batch_logits_rows,
+                 "qwen4::step_batch: bucket dimensions out of range");
+
+    BatchRequest effective_req = req;
+    effective_req.bucket_slots = capture_slots;
+    effective_req.verify_bucket_rows = exec_rows;
+
+    Stream stream = stream_.get();
+    if (state_->pending_gdn.solo_active) {
+        flush_pending_gdn_if_needed(stream);
+    }
+    if (state_->pending_gdn.batch_active) {
+        bool can_fold = true;
+        for (int pi = 0; can_fold && pi < state_->pending_gdn.batch_bucket_slots; ++pi) {
+            const int32_t sid =
+                state_->pending_gdn.batch_slots[static_cast<std::size_t>(pi)].slot_id;
+            const int32_t acc = state_->pending_gdn.batch_accepted[static_cast<std::size_t>(pi)];
+            if (sid < 0 || acc <= 0) continue;
+            bool found = false;
+            for (int bi = 0; bi < req.active_slots; ++bi) {
+                if (req.slots[static_cast<std::size_t>(bi)].slot_id == sid) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) can_fold = false;
+        }
+        if (can_fold && state_->pending_gdn.cur_bank == 1) {
+            for (int bi = 0; can_fold && bi < req.active_slots; ++bi) {
+                const int32_t sid = req.slots[static_cast<std::size_t>(bi)].slot_id;
+                if (sid < 0) continue;
+                bool was_present = false;
+                for (int pi = 0; pi < state_->pending_gdn.batch_bucket_slots; ++pi) {
+                    if (state_->pending_gdn.batch_slots[static_cast<std::size_t>(pi)].slot_id ==
+                        sid) {
+                        was_present = true;
+                        break;
+                    }
+                }
+                if (!was_present) can_fold = false;
+            }
+        }
+        if (!can_fold) {
+            flush_pending_gdn_if_needed(stream);
+        }
+    }
+
+    const int next_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
+    wait_step_in_consumed();
+    StepInDev& in = *state_->step_io.in_host();
+    in = {};
+    in.cur_gdn_bank = next_gdn_bank;
+    in.active_rows = req.total_rows > 0 ? req.total_rows : exec_rows;
+    in.active_slots = req.active_slots;
+    if (state_->pending_gdn.batch_active) {
+        for (int pi = 0; pi < state_->pending_gdn.batch_bucket_slots; ++pi) {
+            const kernels::SlotInput& ps =
+                state_->pending_gdn.batch_slots[static_cast<std::size_t>(pi)];
+            const int32_t acc = state_->pending_gdn.batch_accepted[static_cast<std::size_t>(pi)];
+            if (ps.slot_id >= 0 && ps.slot_id < k_max_active_slots && acc > 0) {
+                in.prev_slot_offsets[ps.slot_id] = ps.offset_rows;
+                in.prev_slot_accepted[ps.slot_id] = acc;
+            }
+        }
+    }
+
+    const std::size_t per_slot_gdn_bytes =
+        (static_cast<std::size_t>(state_->gdn_rec_slot_stride) +
+         static_cast<std::size_t>(state_->num_gdn) *
+             static_cast<std::size_t>(state_->gdn_conv_slot_stride)) *
+        sizeof(float);
+    const bool suspend_l2 =
+        state_->l2_persist_window_bytes > 0 && capture_slots > 1 &&
+        static_cast<std::size_t>(capture_slots) * per_slot_gdn_bytes * 10u >
+            cfg_.facts.l2_bytes * 9u;
+    std::optional<Qwen4L2SuspendGuard> l2_suspend;
+    if (suspend_l2) {
+        l2_suspend.emplace(stream, state_->aux_stream ? state_->aux_stream.get() : nullptr,
+                           state_->bg_stream ? state_->bg_stream.get() : nullptr);
+    }
+
+    state_->batch_sampler.stage_request(effective_req, stream);
+
+    std::memset(state_->host_batch_tokens_pinned, 0,
+                static_cast<std::size_t>(exec_rows) * sizeof(int32_t));
+    for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
+        const SlotInput& slot_input = req.slots[static_cast<std::size_t>(slot_idx)];
+        if (slot_input.slot_id < 0) continue;
+        state_->host_batch_tokens_pinned[slot_input.offset_rows] = slot_input.token_id;
+        const int draft_base = slot_input.offset_rows - slot_idx;
+        for (int draft_idx = 0; draft_idx < slot_input.draft_tokens; ++draft_idx) {
+            state_->host_batch_tokens_pinned[slot_input.offset_rows + 1 + draft_idx] =
+                req.draft_token_ids[static_cast<std::size_t>(draft_base + draft_idx)];
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(state_->dev_batch_tokens, state_->host_batch_tokens_pinned,
+                               static_cast<std::size_t>(exec_rows) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream));
+
+    if (weights_->embed_on_host && state_->dev_batch_embed_stage != nullptr) {
+        const std::size_t embed_row_bytes =
+            static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+        const auto* embed_base = static_cast<const std::byte*>(weights_->embed.data);
+        if (state_->host_batch_embed_stage_pinned != nullptr) {
+            auto* stage_dst = reinterpret_cast<std::byte*>(state_->host_batch_embed_stage_pinned);
+            for (int row = 0; row < exec_rows; ++row) {
+                const int32_t token_id = std::clamp(state_->host_batch_tokens_pinned[row], 0,
+                                                    model_.vocab_size - 1);
+                std::memcpy(stage_dst + static_cast<std::size_t>(row) * embed_row_bytes,
+                            embed_base + static_cast<std::size_t>(token_id) * embed_row_bytes,
+                            embed_row_bytes);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(
+                state_->dev_batch_embed_stage, state_->host_batch_embed_stage_pinned,
+                static_cast<std::size_t>(exec_rows) * embed_row_bytes, cudaMemcpyHostToDevice,
+                stream));
+        } else {
+            for (int row = 0; row < exec_rows; ++row) {
+                const int32_t token_id = std::clamp(state_->host_batch_tokens_pinned[row], 0,
+                                                    model_.vocab_size - 1);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    state_->dev_batch_embed_stage + static_cast<std::size_t>(row) * model_.hidden,
+                    embed_base + static_cast<std::size_t>(token_id) * embed_row_bytes,
+                    embed_row_bytes, cudaMemcpyHostToDevice, stream));
+            }
+        }
+    }
+
+    const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
+    if (use_uva_ple) {
+        const int prev_token_count = std::min(
+            k_max_ple_ngram - 1, std::max(0, weights_->ple_table.params().ngram_size - 1));
+        for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
+            const SlotInput& slot_input = req.slots[static_cast<std::size_t>(slot_idx)];
+            if (slot_input.slot_id < 0) continue;
+            int32_t* dst = state_->host_slot_ple_prev_pinned +
+                           static_cast<std::size_t>(slot_input.slot_id) * k_max_ple_ngram;
+            const auto& src =
+                state_->host_slot_ple_prev[static_cast<std::size_t>(slot_input.slot_id)];
+            for (int i = 0; i < prev_token_count; ++i) dst[i] = src[static_cast<std::size_t>(i)];
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            state_->dev_slot_ple_prev, state_->host_slot_ple_prev_pinned,
+            static_cast<std::size_t>(state_->max_slots) * k_max_ple_ngram * sizeof(int32_t),
+            cudaMemcpyHostToDevice, stream));
+    } else if (state_->has_ple) {
+        const PleParams& pp = weights_->ple_table.params();
+        const int prev_token_count = std::min(k_max_ple_ngram - 1, std::max(0, pp.ngram_size - 1));
+        std::vector<int32_t> row_ids(
+            static_cast<std::size_t>(exec_rows) * static_cast<std::size_t>(pp.n_heads), 0);
+        for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
+            const SlotInput& slot_input = req.slots[static_cast<std::size_t>(slot_idx)];
+            if (slot_input.slot_id < 0) continue;
+            const int slot_rows = 1 + slot_input.draft_tokens;
+            const auto& prev =
+                state_->host_slot_ple_prev[static_cast<std::size_t>(slot_input.slot_id)];
+            hash_tokens(
+                pp,
+                std::span<const int32_t>(state_->host_batch_tokens_pinned + slot_input.offset_rows,
+                                         static_cast<std::size_t>(slot_rows)),
+                std::span<const int32_t>(prev.data(), static_cast<std::size_t>(prev_token_count)),
+                std::span<int32_t>(
+                    row_ids.data() + static_cast<std::size_t>(slot_input.offset_rows) * pp.n_heads,
+                    static_cast<std::size_t>(slot_rows) * pp.n_heads));
+        }
+        if (state_->ple_host_in_flight[0]) {
+            cuda::sync_stage(state_->ple_host_done[0]);
+            state_->ple_host_in_flight[0] = false;
+        }
+        weights_->ple_table.gather_rows_raw(row_ids, state_->ple_host_ring[0].data());
+        state_->ple_dev_raw[0].copy_from_host_async(
+            state_->ple_host_ring[0].data(), row_ids.size() * state_->ple_row_bytes, stream);
+        state_->ple_active_slot = 0;
+    }
+
+    const bool supports_s8tc_q6k =
+        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, exec_rows, 1);
+    const SamplerGraphKey sk = state_->batch_sampler.select_graph_key(
+        effective_req, state_->pruned_unembed.ready, supports_s8tc_q6k);
+    const StepHeadKind head_kind = head_kind_from_sampler(sk);
+    const StepGraphKey key{bucket_rows, head_kind, StepKind::batch_verify,
+                           current_step_flags(true)};
+    const bool has_dynamic_dense_ops = (head_kind == StepHeadKind::dense_logits) &&
+                                       (sk.has_modifiers || sk.has_bitmask);
+    const bool allow_graph =
+        effective_req.allow_graph && (!state_->has_ple || use_uva_ple) && !has_dynamic_dense_ops;
+    if (effective_req.allow_graph && graphs_enabled_ && state_->has_ple && !use_uva_ple) {
+        perf::state().note("batch_graph_bypass", "PLE without UVA");
+    }
+
+    const model::GraphCaptureResult replay = run_step_graph(key, allow_graph, &effective_req);
+
+    const float* const logits_for_logprobs =
+        (head_kind == StepHeadKind::dense_logits) ? state_->dev_batch_logits : nullptr;
+    BatchResult result = state_->batch_sampler.download_and_commit(
+        effective_req, stream, logits_for_logprobs, model_.vocab_size);
+    result.was_graph_capture = (replay.status == model::GraphReplay::captured);
+    if (req.record_taps && num_taps_ > 0 && state_->dev_batch_taps != nullptr) {
+        result.verified_taps_bf16_dev = state_->dev_batch_taps;
+        result.tap_row_stride_elems = num_taps_ * model_.hidden;
+    }
+
+    for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
+        const SlotInput& slot_input = req.slots[static_cast<std::size_t>(slot_idx)];
+        if (slot_input.slot_id >= 0 && slot_input.new_page_id >= 0 &&
+            slot_input.new_logical_page >= 0 &&
+            slot_input.new_logical_page < state_->max_pages_per_slot) {
+            auto& pages = state_->host_slot_pages[static_cast<std::size_t>(slot_input.slot_id)];
+            if (static_cast<int>(pages.size()) <= slot_input.new_logical_page) {
+                pages.resize(static_cast<std::size_t>(slot_input.new_logical_page + 1), -1);
+            }
+            pages[static_cast<std::size_t>(slot_input.new_logical_page)] = slot_input.new_page_id;
+        }
+    }
+
+    if (state_->num_gdn > 0) {
+        PendingGdnState next_pending{};
+        next_pending.cur_bank = next_gdn_bank;
+        next_pending.batch_bucket_slots = capture_slots;
+        next_pending.batch_active_count = req.active_slots;
+        next_pending.head_map = first_gdn_head_map(*weights_);
+        bool any_accepted = false;
+        for (int b = 0; b < capture_slots; ++b) {
+            const auto bu = static_cast<std::size_t>(b);
+            if (b < req.active_slots) {
+                next_pending.batch_slots[bu] = req.slots[bu];
+                const int32_t acc =
+                    b < static_cast<int>(result.slot_accepted_tokens.size())
+                        ? result.slot_accepted_tokens[bu]
+                        : 0;
+                next_pending.batch_accepted[bu] = acc;
+                if (next_pending.batch_slots[bu].slot_id >= 0 && acc > 0) any_accepted = true;
+            } else {
+                next_pending.batch_slots[bu] = SlotInput{};
+                next_pending.batch_slots[bu].slot_id = -1;
+                next_pending.batch_accepted[bu] = 0;
+            }
+        }
+        if (any_accepted) {
+            next_pending.batch_active = true;
+            state_->pending_gdn = next_pending;
+        } else {
+            state_->pending_gdn = {};
+        }
+    }
+
+    for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
+        const SlotInput& slot_input = req.slots[static_cast<std::size_t>(slot_idx)];
+        const int accepted_tokens =
+            slot_idx < static_cast<int>(result.slot_accepted_tokens.size())
+                ? result.slot_accepted_tokens[static_cast<std::size_t>(slot_idx)]
+                : 0;
+        if (slot_input.slot_id < 0 || accepted_tokens <= 0) continue;
+        if (state_->has_ple) {
+            shift_slot_ple_prev(
+                slot_input.slot_id,
+                std::span<const int32_t>(state_->host_batch_tokens_pinned + slot_input.offset_rows,
+                                         static_cast<std::size_t>(accepted_tokens)));
+        }
+        state_->host_slot_pos[static_cast<std::size_t>(slot_input.slot_id)] =
+            slot_input.seq_tokens + accepted_tokens;
+    }
+    return result;
+}
+
+}  // namespace seppia::models::qwen4

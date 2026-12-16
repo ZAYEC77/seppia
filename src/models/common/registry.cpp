@@ -1,9 +1,13 @@
 #include "core/os.h"
 #include "models/common/registry.h"
 
+#include "core/check.h"
+#include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/parse.h"
+#include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
+#include "models/deepseek/probe.h"
 #include "models/inkling2/probe.h"
 #include "models/qwen4/probe.h"
 #include "text/chat.h"
@@ -13,30 +17,12 @@
 #include <array>
 #include <fstream>
 #include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace seppia::models {
 namespace {
-
-bool has_extension_ci(const std::filesystem::path& p, std::string_view ext) {
-    return parse::ascii_lower(os::path_utf8(p.extension())) == ext;
-}
-
-std::optional<std::filesystem::path> find_single_gguf(const std::filesystem::path& dir) {
-    if (!std::filesystem::is_directory(dir)) return std::nullopt;
-    std::optional<std::filesystem::path> found;
-    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
-        if (!entry.is_regular_file()) continue;
-        if (!has_extension_ci(entry.path(), ".gguf")) continue;
-        if (!found || os::path_utf8(entry.path().filename()) < os::path_utf8(found->filename())) {
-            found = entry.path();
-        }
-    }
-    return found;
-}
 
 void standard_transformer_json(const JsonProbeView& view, ModelConfig& cfg) {
     finalize_standard_transformer(&view, cfg);
@@ -85,8 +71,7 @@ void parse_json_config(const nlohmann::json& root, DetectedModel& out) {
     out.config = cfg;
 }
 
-void parse_gguf_config(const std::filesystem::path& gguf_path, DetectedModel& out) {
-    const gguf::File file(gguf_path);
+void parse_gguf_config(const gguf::File& file, DetectedModel& out) {
     const std::string arch(file.kv_string("general.architecture").value_or(""));
     out.arch_name = arch;
     const Family* fam = probe_family(arch);
@@ -117,8 +102,9 @@ std::vector<text::ChatDialect> registered_dialects(ArchFamily preferred) {
 
 struct RegistryState {
     std::mutex mu;
-    std::array<RuntimeFactory, 8> factories{};
+    std::array<RuntimeFactory, k_arch_family_names.size()> factories{};
 };
+static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::deepseek));
 
 RegistryState& registry_state() {
     static RegistryState state;
@@ -155,14 +141,7 @@ std::span<const Family> families() noexcept {
             .parse_json = &standard_transformer_json,
             .parse_gguf = &standard_transformer_gguf,
         },
-        Family{
-            .id = ArchFamily::deepseek,
-            .name = "deepseek",
-            .matches_arch = +[](std::string_view s) noexcept { return s.find("deepseek") != std::string_view::npos; },
-            .default_config = nullptr,
-            .parse_json = &standard_transformer_json,
-            .parse_gguf = &standard_transformer_gguf,
-        },
+        deepseek::family(),
     };
     return k_families;
 }
@@ -194,24 +173,15 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
         throw std::invalid_argument("models::detect_model: empty model_path");
     }
 
-    if (std::filesystem::is_regular_file(model_path) && has_extension_ci(model_path, ".gguf")) {
-        parse_gguf_config(model_path, out);
+    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
+    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
+        parse_gguf_config(*pg, out);
         return out;
     }
 
-    const std::filesystem::path dir =
-        std::filesystem::is_directory(model_path) ? model_path : model_path.parent_path();
-    const std::filesystem::path cfg_path = dir / "config.json";
-    if (std::filesystem::is_regular_file(cfg_path)) {
-        std::ifstream f(cfg_path);
-        if (!f) throw std::runtime_error("models::detect_model: cannot open " + os::path_utf8(cfg_path));
-        nlohmann::json j = nlohmann::json::parse(f);
+    if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
+        nlohmann::json j = nlohmann::json::parse(*cfg_text);
         parse_json_config(j, out);
-        return out;
-    }
-
-    if (auto gguf = find_single_gguf(dir)) {
-        parse_gguf_config(*gguf, out);
         return out;
     }
 
@@ -223,21 +193,34 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
     return out;
 }
 
+gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in) {
+    FootprintProbeInput eff = in;
+    if (eff.config.hidden == 0) eff.config = detected.config;
+    if (const Family* fam = find_family(detected.family);
+        fam != nullptr && fam->probe_footprint != nullptr) {
+        return fam->probe_footprint(eff);
+    }
+    return probe_standard_footprint(eff.model_path, eff.config, eff.profile, eff.loras,
+                                    eff.vision_path, eff.ple_path);
+}
+
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {
+    const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
     ArchFamily preferred = ArchFamily::unknown;
     try {
-        preferred = detect_model(model_path).family;
+        preferred = detect_model(resolved).family;
     } catch (...) {
     }
     const std::vector<text::ChatDialect> dialects = registered_dialects(preferred);
-    return text::ChatFormat::load(model_path, dialects);
+    return text::ChatFormat::load(resolved, dialects);
 }
 
 void register_factory(ArchFamily family, RuntimeFactory factory) {
     const auto idx = static_cast<std::size_t>(family);
     auto& st = registry_state();
+    SEPPIA_CHECK(idx < st.factories.size(), "models::register_factory: family index out of range");
     std::lock_guard lock(st.mu);
-    if (idx < st.factories.size()) st.factories[idx] = factory;
+    st.factories[idx] = factory;
 }
 
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
