@@ -613,6 +613,27 @@ void test_anthropic_messages_and_openai_responses() {
     SEPPIA_TEST_EQ(codex_tools_ok.at("tools").size(), std::size_t{1});
     SEPPIA_TEST_EQ(codex_tools_ok.at("tools").at(0).at("function").at("name").get<std::string>(), "exec_command");
 
+    const Json codex_goal_req = {
+        {"model", "qwen4-test"}, {"max_output_tokens", 128},
+        {"input", Json::array({
+            {{"type", "message"}, {"role", "user"}, {"content", "Earlier conversation"}},
+            {{"type", "function_call_output"}, {"name", "goal_objective"},
+             {"namespace", "agent"}, {"output", "Finish the report"}},
+            {{"type", "message"}, {"role", "user"}, {"content", "Continue the current goal."}},
+        })},
+    };
+    const Json codex_goal_messages = serve::responses_to_chat_body(codex_goal_req).at("messages");
+    SEPPIA_TEST_EQ(codex_goal_messages.size(), std::size_t{3});
+    const Json goal_context = {{"role", "tool"}, {"name", "goal_objective"},
+                               {"content", "goal_objective:\nFinish the report"}};
+    SEPPIA_TEST_CHECK(codex_goal_messages.at(1) == goal_context);
+    SEPPIA_TEST_EQ(codex_goal_messages.at(2).at("content").get<std::string>(), "Continue the current goal.");
+    const Json goal_response = post_json(ts.cli, "/v1/responses", codex_goal_req);
+    SEPPIA_TEST_EQ(goal_response.at("status").get<std::string>(), "completed");
+    const std::string goal_prompt = fmt.tokenizer().decode(ts.engine.calls().back().prompt_ids);
+    SEPPIA_TEST_CHECK(goal_prompt.find("<|im_start|>tool\ngoal_objective:\nFinish the report") !=
+                      std::string::npos);
+
     const Json resp_img_tool = serve::responses_to_chat_body(Json{
         {"input", Json::array({
             {{"type", "function_call"}, {"call_id", "c1"}, {"name", "snap"}, {"arguments", "{}"}},
@@ -658,6 +679,10 @@ void test_anthropic_messages_and_openai_responses() {
              {"/v1/responses", R"({"model":"qwen4-test","input":[{"type":"unknown_item","foo":"bar"}]})"},
              {"/v1/messages", R"({"model":"qwen4-test","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"unknown_block"}]}]})"},
              {"/v1/responses", R"({"model":"qwen4-test","input":[{"type":"function_call_output","call_id":"c1","output":123}]})"},
+             {"/v1/responses", R"({"input":[{"type":"function_call_output","name":"other","namespace":"agent","output":"text"}]})"},
+             {"/v1/responses", R"({"input":[{"type":"function_call_output","name":"goal_objective","output":"text"}]})"},
+             {"/v1/responses", R"({"input":[{"type":"function_call_output","name":"goal_objective","namespace":"agent","call_id":null,"output":"text"}]})"},
+             {"/v1/responses", R"({"input":[{"type":"function_call_output","name":"goal_objective","namespace":"agent","output":123}]})"},
          }) {
         (void)post_raw(ts.cli, bad.first, bad.second, 400);
     }

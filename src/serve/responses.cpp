@@ -391,7 +391,23 @@ Json responses_to_chat_body(const Json& body) {
             } else if (type && *type == "function_call_output") {
                 flush_pending_assistant(pending_calls, messages);
                 const std::string* call_id = str_at(item, "call_id");
-                if (!call_id) throw BadRequest("function_call_output requires 'call_id'", "input");
+                if (!call_id) {
+                    const std::string* name = str_at(item, "name");
+                    const std::string* tool_namespace = str_at(item, "namespace");
+                    if (item.contains("call_id") || !name || *name != "goal_objective" ||
+                        !tool_namespace || *tool_namespace != "agent") {
+                        throw BadRequest("function_call_output requires 'call_id'", "input");
+                    }
+                    const std::string* objective = str_at(item, "output");
+                    if (!objective) {
+                        throw BadRequest("goal_objective requires a string 'output'", "input");
+                    }
+                    flush_tool_images();
+                    messages.push_back(Json{{"role", "tool"},
+                                            {"name", *name},
+                                            {"content", *name + ":\n" + *objective}});
+                    continue;
+                }
                 const auto out_it = item.find("output");
                 const std::string text = out_it == item.end() || out_it->is_null()
                                              ? std::string{}
