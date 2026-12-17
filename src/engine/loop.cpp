@@ -797,7 +797,7 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
     if (!keep_going) {
         for (std::size_t i = 0; i < active_.size(); ++i) {
             if (active_[i].get() == &active_req) {
-                finish_active(i, reason, true);
+                finish_active(i, reason, reason != FinishReason::cancelled);
                 return;
             }
         }

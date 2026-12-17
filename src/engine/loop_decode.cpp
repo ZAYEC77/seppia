@@ -378,7 +378,7 @@ bool Loop::commit_tokens(ActiveReq& active_req, std::span<const int32_t> tokens,
         if (!valid_logprobs.empty() && active_req.req->on_token_logprobs) {
             active_req.req->on_token_logprobs(valid_logprobs);
         }
-        if (active_req.req->on_tokens && !active_req.req->on_tokens(valid_tokens)) {
+        if (active_req.req->on_tokens && !active_req.req->on_tokens(valid_tokens) && keep_going) {
             out_reason = FinishReason::cancelled;
             keep_going = false;
         }
@@ -772,7 +772,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
                 if (!emit.logprobs.empty() && active_req.req->on_token_logprobs) {
                     active_req.req->on_token_logprobs(emit.logprobs);
                 }
-                if (active_req.req->on_tokens && !active_req.req->on_tokens(emit.tokens)) {
+                if (active_req.req->on_tokens && !active_req.req->on_tokens(emit.tokens) && emit.keep_going) {
                     emit.reason = FinishReason::cancelled;
                     emit.keep_going = false;
                 }

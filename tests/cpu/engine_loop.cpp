@@ -971,6 +971,68 @@ void test_loop_dormant_constraint_and_idle_slot0_extend() {
     SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
 }
 
+void test_callback_terminal_reason_and_idle_extend() {
+    struct Case {
+        int limit;
+        int callback_limit;
+        int stop_after;
+        FinishReason expected;
+    };
+    const std::array cases = {
+        Case{8, 1, 1, FinishReason::stop},
+        Case{1, 1, 0, FinishReason::length},
+        Case{8, 3, 3, FinishReason::stop},
+        Case{3, 3, 0, FinishReason::length},
+        Case{8, 1, 0, FinishReason::cancelled},
+        Case{8, 3, 0, FinishReason::cancelled},
+    };
+    for (const auto& tc : cases) {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 4,
+                                     .recommended_max_slots = 4,
+                                     .max_kv_pages = 128,
+                                     .mapped_kv_pages = 128,
+                                     .checkpoint_slots = 2};
+        FakeBatchRuntime runtime(spec);
+        runtime.init_batch_pool({4, 128, 128, 2, 16});
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 64;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+        const std::vector<int32_t> prompt(64, 7);
+        std::vector<int32_t> stop_ids;
+        if (tc.stop_after > 0) {
+            stop_ids.push_back((7 * 10 + static_cast<int>(prompt.size()) + tc.stop_after - 1) % 900 + 1);
+        }
+        std::vector<int32_t> output;
+        const GenerateStats first = loop.generate(
+            Prompt{.ids = prompt}, tc.limit, Sampling{.temperature = 0.0f}, stop_ids,
+            [&](std::span<const int32_t> tokens) {
+                output.insert(output.end(), tokens.begin(), tokens.end());
+                return static_cast<int>(output.size()) < tc.callback_limit;
+            });
+        SEPPIA_TEST_EQ(first.finish, tc.expected);
+        SEPPIA_TEST_EQ(first.generated_tokens, tc.callback_limit);
+        SEPPIA_TEST_EQ(output.size(), static_cast<std::size_t>(tc.callback_limit));
+
+        std::vector<int32_t> replay = prompt;
+        replay.insert(replay.end(), output.begin(), output.end());
+        replay.push_back(901);
+        const GenerateStats next = loop.generate(
+            Prompt{.ids = replay}, 1, Sampling{.temperature = 0.0f}, {},
+            [](std::span<const int32_t>) { return true; });
+        if (tc.expected == FinishReason::cancelled) {
+            SEPPIA_TEST_CHECK(next.reuse != ReuseMode::extend);
+            SEPPIA_TEST_CHECK(next.reused_tokens <= static_cast<int>(prompt.size()));
+        } else {
+            SEPPIA_TEST_EQ(next.reuse, ReuseMode::extend);
+            SEPPIA_TEST_EQ(next.reused_tokens, static_cast<int>(prompt.size() + output.size() - 1));
+        }
+    }
+}
+
 void test_loop_3tier_warm_bg_park_force_park_and_restart() {
     test::TempDir tmp("engine_loop_3tier");
     tier::Fingerprint fp{};
@@ -2052,6 +2114,7 @@ int main() {
         test_loop_checkpoint_warm_and_clear_caches();
         test_loop_sequential_shared_prefix_solo_and_paged_spec();
         test_loop_dormant_constraint_and_idle_slot0_extend();
+        test_callback_terminal_reason_and_idle_extend();
         test_loop_3tier_warm_bg_park_force_park_and_restart();
         test_loop_min_checkpoint_gate();
         test_loop_host_ram_demotion_and_no_periodic_thrash();
