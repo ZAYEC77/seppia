@@ -145,6 +145,14 @@ class Loop {
         const float* first_logits_dev = nullptr;
         int next_checkpoint_split_idx = 0;
         int highest_saved_split = 0;
+        float slot_accept_ok = 2.4f;
+        float slot_accept_trials = 4.0f;
+
+        float slot_accept_rate() const noexcept {
+            const float rate =
+                (slot_accept_trials > 0.0f) ? (slot_accept_ok / slot_accept_trials) : 0.60f;
+            return std::clamp(rate, 0.10f, 0.96f);
+        }
     };
 
     struct SplitPlan {
@@ -188,6 +196,14 @@ class Loop {
         std::array<int32_t, models::k_max_active_slots> slot_ids{};
         std::array<int32_t, models::k_max_active_slots> anchor_tokens{};
         std::array<int32_t, models::k_max_active_slots> seq_tokens{};
+        int suffix_slot_count = 0;
+        std::array<int32_t, models::k_max_active_slots> suffix_slot_ids{};
+        std::array<int32_t, models::k_max_active_slots> suffix_anchor_tokens{};
+        std::array<int32_t, models::k_max_active_slots> suffix_seq_tokens{};
+        std::array<int32_t, models::k_max_active_slots> suffix_counts{};
+        std::array<bool, models::k_max_active_slots> suffix_strong{};
+        std::vector<int32_t> suffix_tokens;
+        std::vector<float> suffix_confs;
     };
 
     struct BatchDraftProposals {
@@ -224,6 +240,10 @@ class Loop {
                                                 int max_draft_tokens) noexcept;
     int max_slot_draft_tokens(const ActiveReq& active_req, int active_decode_count,
                               int max_verify_rows, int drafter_max_tokens) const noexcept;
+    int batch_tree_nodes_for_slots(std::span<const std::size_t> active_indices, int max_neural_slots,
+                                   int eff_verify_cap, int drafter_max_tokens,
+                                   const int* max_allowed_drafts = nullptr,
+                                   const bool* suffix_strong = nullptr) const noexcept;
     int reap_pending_batch_draft(std::span<const std::size_t> decode_indices,
                                  std::span<const bool> neural_eligible,
                                  std::span<const int> max_allowed_drafts, bool allow_spec,
@@ -237,8 +257,9 @@ class Loop {
     void commit_batch_results(std::span<const std::size_t> decode_indices,
                               std::span<const models::SlotInput> slot_inputs,
                               const models::BatchResult& batch_result, bool used_spec,
-                              bool record_taps, int max_neural_slots, int max_suffix_slots,
-                              int max_verify_rows, int drafter_max_tokens, int stride_tokens);
+                              int batch_tree_nodes, bool record_taps, int max_neural_slots,
+                              int max_suffix_slots, int max_verify_rows, int drafter_max_tokens,
+                              int stride_tokens);
     void launch_next_batch_draft(std::span<const std::size_t> surviving_active_indices,
                                  int max_neural_slots, int max_suffix_slots, int max_verify_rows,
                                  int drafter_max_tokens, int stride_tokens);
@@ -259,6 +280,8 @@ class Loop {
                                   std::vector<int32_t>& out_tokens,
                                   std::vector<TokenLogprob>& out_logprobs,
                                   FinishReason& out_reason);
+    bool try_inject_forced_close(ActiveReq& active_req, FinishReason& out_reason,
+                                 bool& out_keep_going);
     bool commit_tokens(ActiveReq& ar, std::span<const int32_t> tokens,
                        std::span<const TokenLogprob> logprobs, FinishReason& out_reason);
     void reload_tier_index();
@@ -281,6 +304,9 @@ class Loop {
     ClockFn clock_{};
 
     models::BatchSpec batch_spec_{};
+    draft::DraftPolicy batch_draft_policy_{};
+    std::chrono::steady_clock::time_point batch_prev_step_end_{};
+    bool has_batch_prev_step_end_ = false;
     KvPool kv_pool_;
     PendingBatchDraft pending_batch_draft_{};
     std::unique_ptr<GrammarAsyncWorker> grammar_worker_;

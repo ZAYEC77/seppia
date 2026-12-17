@@ -19,6 +19,7 @@
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/spec_helpers.h"
+#include "models/common/spec_policy.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/kernels.h"
 #include "models/qwen4/ple.h"
@@ -55,13 +56,14 @@ inline constexpr int k_max_checkpoint_slots = 32;
 inline constexpr int k_max_prefill_chunk_tokens = 16384;
 inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_max_step_rows = 64;
+inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
-inline constexpr int k_step_graph_cache_cap = 24;
-inline constexpr std::array<uint8_t, 7> k_step_row_buckets_24g = {1, 4, 8, 16, 20, 24, 32};
+inline constexpr int k_step_graph_cache_cap = 160;
+inline constexpr std::array<uint8_t, 9> k_step_row_buckets_24g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
 inline constexpr std::array<uint8_t, 9> k_step_row_buckets_48g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
 
 constexpr uint8_t pick_step_row_bucket(int rows, std::size_t vram_bytes) noexcept {
-    constexpr std::size_t k_48gb = std::size_t{46} << 30;
+    (void)vram_bytes;
     if (rows <= 1) return 1;
     if (rows <= 4) return 4;
     if (rows <= 8) return 8;
@@ -69,17 +71,15 @@ constexpr uint8_t pick_step_row_bucket(int rows, std::size_t vram_bytes) noexcep
     if (rows <= 20) return 20;
     if (rows <= 24) return 24;
     if (rows <= 32) return 32;
-    if (vram_bytes >= k_48gb) {
-        if (rows <= 48) return 48;
-        return 64;
-    }
-    return 32;
+    if (rows <= 48) return 48;
+    return 64;
 }
 
 enum class StepHeadKind : uint8_t {
     pruned_argmax = 0,
     pruned_topk = 1,
     dense_logits = 2,
+    prefill_last = 3,
 };
 
 enum class StepKind : uint8_t {
@@ -93,12 +93,16 @@ inline constexpr uint8_t k_step_flag_paged = 1u << 0;
 inline constexpr uint8_t k_step_flag_cvec_steer = 1u << 1;
 inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
 inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
+inline constexpr uint8_t k_step_flag_sparse_qsa = 1u << 4;
+inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
+inline constexpr uint8_t k_step_flag_batch_tree = 1u << 6;
 
 struct StepGraphKey {
     uint8_t bucket_rows = 1;
     StepHeadKind head_kind = StepHeadKind::dense_logits;
     StepKind mode = StepKind::linear_decode;
     uint8_t flags = 0;
+    uint8_t bucket_slots = 1;
 
     constexpr bool paged() const noexcept { return (flags & k_step_flag_paged) != 0u; }
     constexpr bool has_cvec_steer() const noexcept {
@@ -110,6 +114,13 @@ struct StepGraphKey {
     constexpr bool has_bitmask() const noexcept {
         return (flags & k_step_flag_has_bitmask) != 0u;
     }
+    constexpr bool sparse_qsa() const noexcept {
+        return (flags & k_step_flag_sparse_qsa) != 0u;
+    }
+    constexpr bool draft_ctx_proj() const noexcept {
+        return (flags & k_step_flag_draft_ctx_proj) != 0u;
+    }
+    constexpr bool batch_tree() const noexcept { return (flags & k_step_flag_batch_tree) != 0u; }
     constexpr bool operator==(const StepGraphKey&) const noexcept = default;
 };
 
@@ -125,6 +136,11 @@ struct StepInDev {
     kernels_q4::SoloStepArgs solo_args{};
     int32_t prev_slot_offsets[k_max_active_slots]{};
     int32_t prev_slot_accepted[k_max_active_slots]{};
+    kernels::SlotTreeCommit prev_slot_commits[k_max_active_slots]{};
+    const int32_t* dev_draft_tokens = nullptr;
+    const kernels::TreeSpec* dev_draft_slot_trees = nullptr;
+    int32_t dev_draft_stride = 0;
+    int8_t draft_src_idx[k_max_active_slots]{};
 };
 static_assert(std::is_trivially_copyable_v<StepInDev>);
 static_assert(!std::is_polymorphic_v<StepInDev>);
@@ -209,6 +225,7 @@ static_assert(!std::is_polymorphic_v<PrefillSlotSlice>);
 struct BatchStepSlots {
     const kernels::SlotInput* slots_dev = nullptr;
     int bucket_slots = 0;
+    const kernels::TreeSpec* slot_trees_dev = nullptr;
 };
 
 inline int eff_hc_count(const ModelConfig& m) noexcept {
@@ -226,12 +243,14 @@ inline int eff_full_interval(const ModelConfig& m) noexcept {
 struct PendingGdnState {
     bool solo_active = false;
     bool batch_active = false;
+    bool batch_has_trees = false;
     int32_t cur_bank = 0;
     kernels::TreeCommit solo_commit{};
     int batch_bucket_slots = 0;
     int batch_active_count = 0;
     std::array<kernels::SlotInput, k_max_active_slots> batch_slots{};
     std::array<int32_t, k_max_active_slots> batch_accepted{};
+    std::array<kernels::SlotTreeCommit, k_max_active_slots> batch_commits{};
     kernels::gdn::HeadMap head_map = kernels::gdn::HeadMap::grouped;
 };
 
@@ -345,6 +364,47 @@ inline std::optional<weights::Dense> slice_dense_rows(const weights::Dense& w, i
         out.data = base + static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols);
         out.scales = static_cast<const uint16_t*>(w.scales) +
                      static_cast<std::size_t>(row_off) * static_cast<std::size_t>(w.cols / 32);
+        return out;
+    }
+    if (w.scales == nullptr && w.zeros == nullptr) {
+        std::size_t row_bytes = 0;
+        switch (w.format) {
+            case weights::DenseFormat::q8_0:
+                if ((w.cols % 32) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 32) * 34u;
+                break;
+            case weights::DenseFormat::q2_k:
+                if ((w.cols % 256) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 256) * 84u;
+                break;
+            case weights::DenseFormat::q3_k:
+                if ((w.cols % 256) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 256) * 110u;
+                break;
+            case weights::DenseFormat::q4_k:
+                if ((w.cols % 256) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 256) * 144u;
+                break;
+            case weights::DenseFormat::q5_k:
+                if ((w.cols % 256) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 256) * 176u;
+                break;
+            case weights::DenseFormat::q6_k:
+                if ((w.cols % 256) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 256) * 210u;
+                break;
+            case weights::DenseFormat::iq4_xs:
+                if ((w.cols % 256) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 256) * 136u;
+                break;
+            case weights::DenseFormat::iq4_nl:
+                if ((w.cols % 32) != 0) return std::nullopt;
+                row_bytes = static_cast<std::size_t>(w.cols / 32) * 18u;
+                break;
+            default:
+                return std::nullopt;
+        }
+        out.data = base + static_cast<std::size_t>(row_off) * row_bytes;
         return out;
     }
     return std::nullopt;
@@ -476,7 +536,9 @@ struct State {
     float* gdn_rec_base = nullptr;
     int64_t gdn_rec_layer_stride = 0;
     cuda::L2PersistPartition l2_persist_partition;
+    cuda::L2WindowSpec l2_persist_spec{};
     std::size_t l2_persist_window_bytes = 0;
+    bool l2_window_suspended = false;
 
     cuda::Arena ple_state_arena;
     float* ple_conv = nullptr;
@@ -495,6 +557,7 @@ struct State {
     kernels::TreeCommit* dev_flush_tree_commit = nullptr;
     kernels::SlotInput* dev_flush_gdn_slots = nullptr;
     int32_t* dev_flush_gdn_accepted = nullptr;
+    kernels::SlotTreeCommit* dev_flush_gdn_commits = nullptr;
     PendingGdnState pending_gdn{};
 
     int max_slots = 1;
@@ -521,6 +584,8 @@ struct State {
     __nv_bfloat16* host_batch_embed_stage_pinned = nullptr;
     kernels::SlotInput* host_flush_gdn_slots_pinned = nullptr;
     int32_t* host_flush_gdn_accepted_pinned = nullptr;
+    kernels::SlotTreeCommit* host_flush_gdn_commits_pinned = nullptr;
+    kernels::TreeSpec* host_batch_slot_trees_pinned = nullptr;
     kernels::TreeCommit* host_flush_tree_commit_pinned = nullptr;
     int prefill_tok_ring_cap = 0;
     std::array<int32_t*, 2> host_prefill_tokens_pinned = {nullptr, nullptr};
@@ -531,6 +596,7 @@ struct State {
     int32_t* dev_block_tables = nullptr;
     int32_t* dev_slot_ple_prev = nullptr;
     int32_t* dev_batch_tokens = nullptr;
+    kernels::TreeSpec* dev_batch_slot_trees = nullptr;
     __nv_bfloat16* dev_batch_embed_stage = nullptr;
     float* dev_batch_logits = nullptr;
     uint16_t* dev_batch_taps = nullptr;
@@ -584,6 +650,9 @@ struct State {
     cuda::OwnedStream aux_stream;
     cuda::Event fork_event;
     cuda::Event join_event;
+    cuda::OwnedStream draft_bg_stream;
+    cuda::Event draft_fork_event;
+    cuda::Event draft_join_event;
     cuda::Event ev_in_consumed;
     cuda::Event prefill_draft_event;
     bool prefill_draft_pending = false;
@@ -604,6 +673,7 @@ struct State {
     PlePrefetchWorker ple_prefetch;
 
     cuda::PinnedHost io_pinned;
+    draft::TreeDraftMeta* host_tree_meta_pinned = nullptr;
     int32_t* host_ple_prev_ring = nullptr;
     int ple_prev_ring_slot = 0;
     int32_t* host_out_token_pinned = nullptr;
@@ -875,7 +945,8 @@ class Qwen4Runtime final : public ModelRuntime {
                              const float* inject_w, const float* next_norm_w,
                              nn::Tensor<__nv_bfloat16> hc_norm_out, bool want_next_hc_q8,
                              bool& next_hc_q8_ready, bool is_prefill,
-                             const float* cvec_dir = nullptr) const;
+                             const float* cvec_dir = nullptr,
+                             bool mask_inactive_rows = false) const;
     void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
                    nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid, bool& hc_q8_valid,
                    const float* next_norm_w, bool want_next_hc_q8, int pos0,
@@ -901,7 +972,11 @@ class Qwen4Runtime final : public ModelRuntime {
     void allocate_batch_state(const PoolConfig& cfg);
     void seal_step_all_layers(int m, cudaStream_t stream) const;
     const int32_t* slot0_block_table() const noexcept;
-    uint8_t current_step_flags(bool paged) const noexcept;
+    bool wants_sparse_qsa(int max_kv_tokens) const noexcept;
+    bool can_overlap_draft_ctx_proj(int rows) const noexcept;
+    uint8_t current_step_flags(bool paged, bool sparse_qsa = false,
+                               bool draft_ctx_proj = false) const noexcept;
+    void set_l2_window_suspended(bool suspend) noexcept;
     void sync_pending_draft_prompt() noexcept;
 
     RuntimeConfig cfg_{};
@@ -916,6 +991,7 @@ class Qwen4Runtime final : public ModelRuntime {
     int num_taps_ = 0;
     bool wants_raw_hc_ = false;
     model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
+    draft::DraftPolicy solo_draft_policy_{};
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
 };

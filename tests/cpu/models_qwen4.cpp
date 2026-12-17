@@ -1130,6 +1130,97 @@ void test_ct_nvfp4_and_storage_u8_guard() {
     SEPPIA_TEST_CHECK(!model::detect_ct_nvfp4(bundle, "model.layers.0.self_attn.q_proj").has_value());
 }
 
+void test_ple_path_override_duplicate_tensor() {
+    test::TempDir tmp("seppia_qwen4_ple_override");
+    const std::filesystem::path base_gguf = tmp.child("qwen4_base.gguf");
+    const std::filesystem::path ple_gguf = tmp.child("qwen4_ple_override.gguf");
+
+    const std::array<float, 4> embed_vals{1.0f, 2.0f, 3.0f, 4.0f};
+    const std::array<float, 4> base_ple_vals{5.0f, 6.0f, 7.0f, 8.0f};
+    const std::array<float, 8> ext_ple_vals{10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 60.0f, 70.0f, 80.0f};
+
+    {
+        test::GgufWriter w;
+        w.header(2, 1);
+        w.kv_str("general.architecture", "qwen4exp");
+        w.add_f32_tensor("token_embd.weight", {4}, embed_vals);
+        w.add_f32_tensor("per_layer_token_embd.weight", {4}, base_ple_vals);
+        w.emit_tensors();
+        w.write_to(base_gguf);
+    }
+    {
+        test::GgufWriter w;
+        w.header(1, 1);
+        w.kv_str("general.architecture", "qwen4exp");
+        w.add_f32_tensor("per_layer_token_embd.weight", {8}, ext_ple_vals);
+        w.emit_tensors();
+        w.write_to(ple_gguf);
+    }
+
+    const std::array<std::filesystem::path, 1> extras{ple_gguf};
+    SEPPIA_TEST_THROWS(
+        (void)checkpoint::Bundle(base_gguf, extras, checkpoint::BundleOptions{.allow_override = false}),
+        std::runtime_error);
+
+    const checkpoint::Bundle overridden(base_gguf, extras,
+                                        checkpoint::BundleOptions{.allow_override = true});
+    const checkpoint::TensorInfo* ple = overridden.find("per_layer_token_embd.weight");
+    SEPPIA_TEST_CHECK(ple != nullptr);
+    SEPPIA_TEST_EQ(ple->bytes, ext_ple_vals.size() * sizeof(float));
+    SEPPIA_TEST_CHECK(ple->external);
+    const std::vector<float> got_ple = overridden.read_f32("per_layer_token_embd.weight");
+    SEPPIA_TEST_EQ(got_ple.size(), ext_ple_vals.size());
+    for (std::size_t i = 0; i < ext_ple_vals.size(); ++i) {
+        SEPPIA_TEST_EQ(got_ple[i], ext_ple_vals[i]);
+    }
+    SEPPIA_TEST_CHECK(overridden.contains("token_embd.weight"));
+
+    models::DetectedModel det{};
+    det.family = models::ArchFamily::qwen4;
+    det.config = ModelConfig::qwen4_35b_a3b();
+    models::FootprintProbeInput in{};
+    in.model_path = base_gguf;
+    in.config = det.config;
+    in.profile = gpu::pick(gpu::Facts{}, gpu::Preset::auto_pick, {}, det.config);
+    in.ple_path = ple_gguf;
+    const gpu::ModelFootprint fp = models::probe_footprint(det, in);
+    SEPPIA_TEST_EQ(fp.aux_mmap_bytes, ext_ple_vals.size() * sizeof(float));
+}
+
+void test_spilled_moe_decode_routing_sweep() {
+    constexpr int k_exp = q4::k_experts;
+    constexpr int k_tk = q4::k_top_k;
+    for (int live_slots : {0, 19, 40, 64, 120, 191, 192, 255, 256}) {
+        for (int fetch_scratch : {8, 64}) {
+            const bool active = live_slots < k_exp || fetch_scratch > 0;
+            for (int tokens : {1, 8, 16, 20, 24, 32, 48}) {
+                for (bool fast_wide : {false, true}) {
+                    const bool can_s8tc = fast_wide && tokens <= 32;
+                    const bool can_nvfp4 = !fast_wide && tokens <= 32;
+                    const bool use_prefill = q4::should_use_prefill_moe(
+                        false, tokens, can_s8tc, can_nvfp4, active, live_slots, fetch_scratch,
+                        k_exp, k_tk);
+                    if (!use_prefill) {
+                        SEPPIA_TEST_CHECK(!active || live_slots >= k_exp ||
+                                          tokens * k_tk <= live_slots + fetch_scratch);
+                    }
+                    if (live_slots == 19 && fetch_scratch == 64) {
+                        SEPPIA_TEST_EQ(use_prefill, tokens > 8);
+                    }
+                    if (live_slots == k_exp) {
+                        SEPPIA_TEST_EQ(use_prefill, tokens > 32);
+                    }
+                }
+            }
+        }
+    }
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 1, true, true, false, 256, 0, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 16, true, false, false, 256, 0, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 16, true, false, true, 19, 64, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 32, false, true, true, 191, 64, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, false, true, true, 192, 64, k_exp, k_tk));
+}
+
 }  // namespace
 
 int main() {
@@ -1146,5 +1237,7 @@ int main() {
         test_memory_math_and_profiles();
         test_mtp_window();
         test_ct_nvfp4_and_storage_u8_guard();
+        test_ple_path_override_duplicate_tensor();
+        test_spilled_moe_decode_routing_sweep();
     });
 }

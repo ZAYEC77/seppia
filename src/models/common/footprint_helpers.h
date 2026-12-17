@@ -5,6 +5,7 @@
 #include "seppia/kv.h"
 #include "seppia/memory_plan.h"
 #include "seppia/model_config.h"
+#include "seppia/weights_policy.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -213,7 +214,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
     fp.bytes_per_slot_state = std::size_t{16} << 20;
 
     std::vector<std::filesystem::path> extras;
-    if (ple_path.has_value() && !ple_path->empty()) extras.push_back(*ple_path);
+    const bool has_ple_override = ple_path.has_value() && !ple_path->empty();
+    if (has_ple_override) extras.push_back(*ple_path);
 
     if (model_path.empty()) {
         fp.embed_bytes = vocab * hidden * sizeof(uint16_t);
@@ -221,7 +223,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
         return fp;
     }
 
-    checkpoint::Bundle bundle(model_path, extras);
+    checkpoint::Bundle bundle(model_path, extras,
+                              checkpoint::BundleOptions{.allow_override = has_ple_override});
     bool has_separate_head = false;
     bool has_embed = false;
     std::size_t embed_raw = 0;
@@ -272,7 +275,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
                 ti->shape[0] > 0 ? static_cast<std::size_t>(ti->shape[0]) : 0u;
             const std::size_t rows =
                 ti->shape[1] > 0 ? static_cast<std::size_t>(ti->shape[1]) : 0u;
-            if (!is_float && rows >= 32 && cols >= 16 && (cols % 16) == 0) {
+            if (!is_float && weights::can_repack_dense_to_fp8(ti->storage) && rows >= 32 &&
+                cols >= 16 && (cols % 16) == 0) {
                 fp.has_gguf_quant_dense = true;
                 if (is_lowbit_gguf_storage(ti->storage)) {
                     fp.has_lowbit_gguf_dense = true;

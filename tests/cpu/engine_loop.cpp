@@ -1,6 +1,7 @@
 #include "engine/loop.h"
 #include "engine/plan.h"
 #include "models/common/head_policy.h"
+#include "seppia/vram.h"
 #include "tier/disk.h"
 #include "test_support.h"
 
@@ -210,9 +211,14 @@ class FakeBatchRuntime final : public models::ModelRuntime {
                 sampled_out_[static_cast<std::size_t>(si.offset_rows + r)] = next_tok;
                 emitted = r + 1;
                 if (r < si.draft_tokens) {
-                    const int32_t draft_tok =
-                        req.draft_token_ids[static_cast<std::size_t>(draft_base + r)];
-                    if (draft_tok != next_tok) break;
+                    const bool dev_match =
+                        req.dev_drafts.tokens_dev != nullptr &&
+                        req.dev_drafts.slot_src_idx[static_cast<std::size_t>(b)] >= 0;
+                    if (!dev_match) {
+                        const int32_t draft_tok =
+                            req.draft_token_ids[static_cast<std::size_t>(draft_base + r)];
+                        if (draft_tok != next_tok) break;
+                    }
                 }
             }
             accepted_out_[static_cast<std::size_t>(b)] = emitted;
@@ -721,6 +727,25 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
             static_cast<std::size_t>(r4090.pool.max_spec_verify_rows) * q4_spec.spec_verify_row_bytes +
             static_cast<std::size_t>(r4090.fitted_neural_slots - 1) * dflash2_caps.neural_slot_bytes;
         SEPPIA_TEST_CHECK(used <= in.free_vram_bytes - in.vram_reserve_bytes);
+    }
+
+    {
+        plan::PoolPlanInput in{};
+        in.spec = q4_spec;
+        in.draft_caps = dflash2_caps;
+        in.requested_max_batch_slots = 0;
+        in.target_ctx_tokens = k_ctx_140k;
+        in.free_vram_bytes = 4378u * k_mib;
+        in.vram_reserve_bytes = vram_floor + finalize_reserve;
+        in.host_ram_available_bytes = std::size_t{32} << 30;
+        in.kv_grow = true;
+        in.use_multi_slot_spec = true;
+
+        const plan::PoolPlanResult r3090 = plan::pool(in);
+        SEPPIA_TEST_CHECK(r3090.pool.max_slots >= 12);
+        SEPPIA_TEST_CHECK(r3090.pool.max_spec_verify_rows >= 48);
+        SEPPIA_TEST_CHECK(!r3090.spec_verify_vram_clamped);
+        SEPPIA_TEST_EQ(r3090.fitted_neural_slots, 8);
     }
 
     {
@@ -1355,7 +1380,15 @@ class OverlapTestDrafter final : public draft::Drafter {
         last_neural_slot_count = static_cast<int>(slots.size());
         last_verify_row_cap = verify_row_cap;
         pending_slots_.assign(slots.begin(), slots.end());
-        return draft::BatchProposeHandle{static_cast<int32_t>(slots.size()), max_tokens_, true};
+        draft::BatchProposeHandle h{static_cast<int32_t>(slots.size()), max_tokens_, true};
+        if (device_draft_ptr != nullptr) {
+            h.draft_tokens_dev = device_draft_ptr;
+            h.draft_stride_tokens = max_tokens_;
+            for (std::size_t i = 0; i < slots.size() && i < draft::k_max_handle_slots; ++i) {
+                h.request_to_batch_idx[i] = static_cast<int8_t>(i);
+            }
+        }
+        return h;
     }
 
     void propose_slots_end(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
@@ -1415,6 +1448,7 @@ class OverlapTestDrafter final : public draft::Drafter {
     int neural_end_calls = 0;
     int last_neural_slot_count = 0;
     int last_verify_row_cap = 0;
+    const int32_t* device_draft_ptr = nullptr;
     std::vector<int32_t> reset_slot_calls;
     std::array<int32_t, 64> slot_tag_{};
     std::vector<draft::ProposeSlot> pending_slots_;
@@ -2173,6 +2207,365 @@ void test_loop_constrained_slot_disables_batch_draft() {
     SEPPIA_TEST_EQ(runtime.prefill_calls, 2);
 }
 
+class FakeForcedCloseConstraint final : public TokenConstraint {
+  public:
+    FakeForcedCloseConstraint(int budget_tokens, std::vector<int32_t> forced_seq)
+        : budget_tokens_(budget_tokens), forced_seq_(std::move(forced_seq)) {}
+
+    bool is_active() const noexcept override { return phase_ == 1; }
+    bool may_activate_mid_round() const noexcept override {
+        return phase_ == 0 && (budget_tokens_ - think_count_) <= 64;
+    }
+    int remaining_before_forced_close() const noexcept override {
+        return phase_ == 0 ? std::max(0, budget_tokens_ - think_count_) : -1;
+    }
+    std::span<const int32_t> pending_forced_tokens() const noexcept override {
+        if (phase_ == 1 && force_pos_ < forced_seq_.size()) {
+            return std::span<const int32_t>(forced_seq_.data() + force_pos_,
+                                            forced_seq_.size() - force_pos_);
+        }
+        return {};
+    }
+    bool fill_bitmask(uint32_t* dst_words, int word_count) override {
+        if (phase_ != 1) return false;
+        std::fill_n(dst_words, word_count, 0u);
+        const int32_t allowed = forced_seq_[force_pos_];
+        dst_words[static_cast<std::size_t>(allowed >> 5)] |= (uint32_t{1} << (allowed & 31));
+        return true;
+    }
+    bool try_accept(int32_t token) override {
+        if (phase_ == 1) {
+            if (token != forced_seq_[force_pos_]) return false;
+            history_.push_back({phase_, think_count_, force_pos_});
+            ++force_pos_;
+            if (force_pos_ >= forced_seq_.size()) phase_ = 2;
+            return true;
+        }
+        history_.push_back({phase_, think_count_, force_pos_});
+        if (phase_ == 0) {
+            ++think_count_;
+            if (think_count_ >= budget_tokens_) {
+                phase_ = 1;
+                force_pos_ = 0;
+            }
+        }
+        return true;
+    }
+    void accept(int32_t token) override {
+        const bool ok = try_accept(token);
+        SEPPIA_TEST_CHECK(ok);
+    }
+    int checkpoint() const override { return static_cast<int>(history_.size()); }
+    void rollback_to(int mark) override {
+        if (mark == static_cast<int>(history_.size())) return;
+        const Step& s = history_[static_cast<std::size_t>(mark)];
+        phase_ = s.phase;
+        think_count_ = s.think_count;
+        force_pos_ = s.force_pos;
+        history_.resize(static_cast<std::size_t>(mark));
+    }
+
+  private:
+    struct Step {
+        int phase = 0;
+        int think_count = 0;
+        std::size_t force_pos = 0;
+    };
+    int budget_tokens_ = 0;
+    std::vector<int32_t> forced_seq_;
+    int phase_ = 0;
+    int think_count_ = 0;
+    std::size_t force_pos_ = 0;
+    std::vector<Step> history_;
+};
+
+void test_thinking_budget_single_step_close_no_slot_nuke() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::any_page;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 256;
+    spec.mapped_kv_pages = 256;
+    spec.max_neural_spec_slots = 4;
+    spec.max_spec_verify_rows = 32;
+    spec.packed_prefill_cap_tokens = 128;
+
+    FakeBatchRuntime runtime(spec, 2048);
+    runtime.prefill_delay_ms = 2;
+    runtime.init_batch_pool({4, 256, 256, 0, 32});
+    FakeMultiSlotDrafter drafter;
+    drafter.init_slots(4, 4, nullptr);
+    runtime.bind_drafter(&drafter);
+    std::atomic<int> bitmask_decode_steps{0};
+    std::atomic<int> zero_start_prefills{0};
+    std::atomic<int> incremental_close_prefills{0};
+    runtime.on_prefill = [&](const models::PrefillRequest& req) {
+        if (req.start_pos == 0) ++zero_start_prefills;
+        else ++incremental_close_prefills;
+    };
+    runtime.on_prefill_batch = [&](std::span<const models::PrefillRequest> reqs,
+                                   std::span<models::PrefillResult>) {
+        for (const auto& req : reqs) {
+            if (req.start_pos == 0) ++zero_start_prefills;
+            else ++incremental_close_prefills;
+        }
+    };
+    runtime.on_step_batch = [&](const models::BatchRequest& req) {
+        if (req.bitmasks_host != nullptr) ++bitmask_decode_steps;
+    };
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 64;
+    cfg.use_multi_slot_spec = true;
+    engine::Loop loop(runtime, &drafter, nullptr, cfg);
+
+    const std::vector<int32_t> close_seq = {701, 702, 703, 704, 705};
+    std::vector<int32_t> emitted_a;
+    std::vector<int32_t> emitted_b;
+
+    auto run_one = [&](int32_t tag, std::vector<int32_t>& out) {
+        std::vector<int32_t> ids(24, tag);
+        Sampling s{};
+        s.temperature = 0.0f;
+        s.constraint = std::make_shared<FakeForcedCloseConstraint>(5, close_seq);
+        const GenerateStats st = loop.generate(
+            Prompt{.ids = ids}, 14, s, {}, [&](std::span<const int32_t> chunk) {
+                out.insert(out.end(), chunk.begin(), chunk.end());
+                return true;
+            });
+        SEPPIA_TEST_EQ(st.generated_tokens, 14);
+    };
+
+    std::thread ta([&] { run_one(11, emitted_a); });
+    std::thread tb([&] { run_one(22, emitted_b); });
+    ta.join();
+    tb.join();
+
+    SEPPIA_TEST_EQ(zero_start_prefills.load(), 2);
+    SEPPIA_TEST_EQ(incremental_close_prefills.load(), 2);
+    SEPPIA_TEST_EQ(bitmask_decode_steps.load(), 0);
+    for (const auto& emitted : {emitted_a, emitted_b}) {
+        SEPPIA_TEST_EQ(emitted.size(), std::size_t{14});
+        for (std::size_t i = 0; i < close_seq.size(); ++i) {
+            SEPPIA_TEST_EQ(emitted[5 + i], close_seq[i]);
+        }
+    }
+
+    int32_t dummy_dev_tok = 0;
+    models::BatchSpec dev_spec = spec;
+    dev_spec.supports_device_drafts = true;
+    FakeBatchRuntime dev_rt(dev_spec, 2048);
+    dev_rt.prefill_delay_ms = 2;
+    dev_rt.init_batch_pool({4, 256, 256, 0, 32});
+    OverlapTestDrafter dev_drafter(4, 0, 4);
+    dev_drafter.device_draft_ptr = &dummy_dev_tok;
+    dev_rt.bind_drafter(&dev_drafter);
+    std::atomic<int> dev_zero_prefills{0};
+    std::atomic<int> dev_inc_prefills{0};
+    std::atomic<int> dev_overshoot_drafts{0};
+    dev_rt.on_prefill = [&](const models::PrefillRequest& req) {
+        if (req.start_pos == 0) ++dev_zero_prefills;
+        else ++dev_inc_prefills;
+    };
+    dev_rt.on_prefill_batch = [&](std::span<const models::PrefillRequest> reqs,
+                                  std::span<models::PrefillResult>) {
+        for (const auto& req : reqs) {
+            if (req.start_pos == 0) ++dev_zero_prefills;
+            else ++dev_inc_prefills;
+        }
+    };
+    dev_rt.on_step_batch = [&](const models::BatchRequest& req) {
+        for (int b = 0; b < req.active_slots; ++b) {
+            const auto& si = req.slots[static_cast<std::size_t>(b)];
+            const int gen_so_far = si.seq_tokens - 23;
+            if (gen_so_far >= 1 && gen_so_far <= 5 && gen_so_far + 1 + si.draft_tokens > 6) {
+                ++dev_overshoot_drafts;
+            }
+        }
+    };
+    engine::Loop dev_loop(dev_rt, &dev_drafter, nullptr, cfg);
+    std::vector<int32_t> dev_a;
+    std::vector<int32_t> dev_b;
+    auto run_dev = [&](int32_t tag, std::vector<int32_t>& out) {
+        std::vector<int32_t> ids(24, tag);
+        Sampling s{};
+        s.temperature = 0.0f;
+        s.constraint = std::make_shared<FakeForcedCloseConstraint>(5, close_seq);
+        const GenerateStats st = dev_loop.generate(
+            Prompt{.ids = ids}, 14, s, {}, [&](std::span<const int32_t> chunk) {
+                out.insert(out.end(), chunk.begin(), chunk.end());
+                return true;
+            });
+        SEPPIA_TEST_EQ(st.generated_tokens, 14);
+    };
+    std::thread dt_a([&] { run_dev(11, dev_a); });
+    std::thread dt_b([&] { run_dev(22, dev_b); });
+    dt_a.join();
+    dt_b.join();
+    SEPPIA_TEST_EQ(dev_zero_prefills.load(), 2);
+    SEPPIA_TEST_EQ(dev_inc_prefills.load(), 2);
+    SEPPIA_TEST_EQ(dev_overshoot_drafts.load(), 0);
+    SEPPIA_TEST_CHECK(dev_rt.spec_verify_steps > 0);
+    for (const auto& emitted : {dev_a, dev_b}) {
+        SEPPIA_TEST_EQ(emitted.size(), std::size_t{14});
+        for (std::size_t i = 0; i < close_seq.size(); ++i) {
+            SEPPIA_TEST_EQ(emitted[5 + i], close_seq[i]);
+        }
+    }
+}
+
+void test_vram_budget_post_load_pool_cap_sweep() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    constexpr std::size_t k_os_floor = 550u * k_mib;
+    constexpr std::size_t k_finalize_reserve = 384u * k_mib;
+    constexpr int k_ctx = 65536;
+
+    const models::BatchSpec spec = make_qwen4_capability_spec();
+    const draft::SlotCaps draft_caps{8, 0, 10u * k_mib};
+
+    struct BudgetCase {
+        std::size_t initial_free_mib;
+        std::size_t weights_mib;
+        std::size_t budget_gib;
+    };
+    const std::array<BudgetCase, 5> cases{{
+        {13824, 9011, 11},
+        {23552, 9011, 11},
+        {23552, 12288, 16},
+        {31744, 18432, 24},
+        {96256, 20480, 32},
+    }};
+    for (const BudgetCase& c : cases) {
+        const std::size_t initial_free = c.initial_free_mib * k_mib;
+        const std::size_t weights = c.weights_mib * k_mib;
+        const std::size_t budget = c.budget_gib * k_gib;
+        const std::size_t effective_floor =
+            vram::effective_floor_bytes(k_os_floor, initial_free, budget);
+        const std::size_t free_before_pool = vram::sat_sub(initial_free, weights);
+
+        plan::PoolPlanInput in{};
+        in.spec = spec;
+        in.draft_caps = draft_caps;
+        in.requested_max_batch_slots = 0;
+        in.target_ctx_tokens = k_ctx;
+        in.free_vram_bytes = free_before_pool;
+        in.vram_reserve_bytes = vram::sat_add(effective_floor, k_finalize_reserve);
+        in.kv_grow = true;
+        in.use_multi_slot_spec = true;
+
+        const plan::PoolPlanResult res = plan::pool(in);
+        const std::size_t pool_kv =
+            static_cast<std::size_t>(res.pool.initial_kv_pages) * spec.kv_page_bytes;
+        const std::size_t pool_slots =
+            static_cast<std::size_t>(res.pool.max_slots - 1) * spec.slot_state_bytes;
+        const std::size_t pool_verify =
+            static_cast<std::size_t>(res.pool.max_spec_verify_rows) * spec.spec_verify_row_bytes;
+        const std::size_t pool_ckpt =
+            static_cast<std::size_t>(res.pool.checkpoint_slots) * spec.checkpoint_bytes;
+        const std::size_t pool_neural =
+            res.fitted_neural_slots > 1
+                ? static_cast<std::size_t>(res.fitted_neural_slots - 1) * draft_caps.neural_slot_bytes
+                : 0;
+        const std::size_t pool_total =
+            pool_kv + pool_slots + pool_verify + pool_ckpt + pool_neural;
+        const std::size_t total_process_vram =
+            weights + pool_total + k_finalize_reserve + vram::k_ctx_overhead_bytes;
+        SEPPIA_TEST_CHECK(total_process_vram <= budget);
+    }
+}
+
+void test_loop_namespace_isolation_matrix() {
+    constexpr uint64_t k_ns_empty = 0ULL;
+    constexpr uint64_t k_ns_alpha = 0x1111222233334444ULL;
+    constexpr uint64_t k_ns_beta = 0x5555666677778888ULL;
+
+    std::vector<int32_t> base_prompt(48);
+    for (int i = 0; i < 48; ++i) base_prompt[static_cast<std::size_t>(i)] = 100 + i;
+    std::vector<int32_t> follow_prompt = base_prompt;
+    follow_prompt.push_back(999);
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    for (tier::CacheIsolation mode :
+         {tier::CacheIsolation::global, tier::CacheIsolation::tenant, tier::CacheIsolation::off}) {
+        test::TempDir tmp(std::string("loop_ns_matrix_") + std::string(tier::name_of(mode)));
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::checkpointed;
+        spec.page_tokens = 16;
+        spec.min_prefix_align_tokens = 16;
+        spec.max_slots = 4;
+        spec.recommended_max_slots = 4;
+        spec.max_kv_pages = 64;
+        spec.checkpoint_slots = 2;
+
+        tier::Fingerprint fp{};
+        fp.model_hash = 0x12345678ULL;
+        fp.kv_format = kv::Format::fp8;
+        auto store = tier::disk::open(tmp.path(), std::size_t{4} << 20, fp);
+        FakeBatchRuntime runtime(spec);
+        runtime.init_batch_pool({4, 64, 64, 2, 0});
+        engine::LoopHostOps ops{};
+        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                             std::optional<models::SlotRef>, uint64_t prot, uint64_t& id_out) {
+            std::vector<std::byte> blob(pids.size() * 64u, std::byte{0x2A});
+            const auto id = store->park_bytes(entry, blob, prot);
+            if (!id.has_value()) return false;
+            id_out = *id;
+            return true;
+        };
+        ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
+                                std::optional<models::SlotRef>) {
+            std::vector<std::byte> blob(pids.size() * 64u);
+            return store->restore_bytes(id, blob);
+        };
+
+        const engine::LoopConfig cfg{.prefill_chunk_tokens = 64,
+                                     .min_park_tokens = 32,
+                                     .cache_isolation = mode};
+        engine::Loop loop(runtime, nullptr, store.get(), cfg, ops);
+        const bool expect_reuse = (mode != tier::CacheIsolation::off);
+
+        const GenerateStats s_a1 = loop.generate(
+            Prompt{.ids = base_prompt, .tenant_ns = k_ns_alpha}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(s_a1.reused_tokens, 0);
+
+        const GenerateStats s_b1 = loop.generate(
+            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_beta}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(s_b1.reused_tokens, 0);
+        SEPPIA_TEST_CHECK(s_b1.reuse == ReuseMode::none);
+
+        const GenerateStats s_g1 = loop.generate(
+            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_empty}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(s_g1.reused_tokens, 0);
+        SEPPIA_TEST_CHECK(s_g1.reuse == ReuseMode::none);
+
+        const GenerateStats s_a2 = loop.generate(
+            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_alpha}, 2, Sampling{}, {}, sink);
+        const GenerateStats s_b2 = loop.generate(
+            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_beta}, 2, Sampling{}, {}, sink);
+        const GenerateStats s_g2 = loop.generate(
+            Prompt{.ids = follow_prompt, .tenant_ns = k_ns_empty}, 2, Sampling{}, {}, sink);
+
+        if (expect_reuse) {
+            SEPPIA_TEST_CHECK(s_a2.reused_tokens >= 48);
+            SEPPIA_TEST_CHECK(s_a2.reuse != ReuseMode::none);
+            SEPPIA_TEST_CHECK(s_b2.reused_tokens >= 48);
+            SEPPIA_TEST_CHECK(s_b2.reuse != ReuseMode::none);
+            SEPPIA_TEST_CHECK(s_g2.reused_tokens >= 48);
+            SEPPIA_TEST_CHECK(s_g2.reuse != ReuseMode::none);
+        } else {
+            SEPPIA_TEST_EQ(s_a2.reused_tokens, 0);
+            SEPPIA_TEST_CHECK(s_a2.reuse == ReuseMode::none);
+            SEPPIA_TEST_EQ(s_b2.reused_tokens, 0);
+            SEPPIA_TEST_CHECK(s_b2.reuse == ReuseMode::none);
+            SEPPIA_TEST_EQ(s_g2.reused_tokens, 0);
+            SEPPIA_TEST_CHECK(s_g2.reuse == ReuseMode::none);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2194,5 +2587,8 @@ int main() {
         test_packed_burst_prefill_scheduling();
         test_packed_burst_midburst_cancel_and_kv_pressure();
         test_loop_constrained_slot_disables_batch_draft();
+        test_thinking_budget_single_step_close_no_slot_nuke();
+        test_vram_budget_post_load_pool_cap_sweep();
+        test_loop_namespace_isolation_matrix();
     });
 }

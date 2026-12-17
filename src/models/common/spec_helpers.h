@@ -21,6 +21,7 @@
 #include <cstring>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -32,6 +33,16 @@ inline bool is_stop_token(int32_t tok, std::span<const int32_t> stop_ids) noexce
         if (tok == s) return true;
     }
     return false;
+}
+
+inline void validate_sampled_token(int32_t token_id, int vocab_size) {
+    if (token_id < 0 || token_id >= vocab_size) {
+        throw std::runtime_error("invalid_logits");
+    }
+}
+
+inline void validate_sampled_tokens(std::span<const int32_t> tokens, int vocab_size) {
+    for (int32_t token_id : tokens) validate_sampled_token(token_id, vocab_size);
 }
 
 inline kernels::head::SamplingParams to_sampling_params(const Sampling& s) noexcept {
@@ -59,9 +70,11 @@ inline int clip_constrained_draft(TokenConstraint* constraint,
     };
     const int mark = constraint->checkpoint();
     const RollbackGuard rollback_guard{constraint, mark};
+    const bool was_active = constraint->is_active();
     int valid_tokens = 0;
     for (int32_t token_id : draft_tokens) {
         if (!constraint->try_accept(token_id)) break;
+        if (!was_active && constraint->is_active()) break;
         ++valid_tokens;
     }
     return valid_tokens;
@@ -198,6 +211,13 @@ class SuffixHybridMixin : public Base {
         aimd_.on_round(proposed_tokens, accepted_tokens);
     }
 
+    int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset, float temperature,
+                             uint64_t seed, std::span<int32_t> out_tokens,
+                             std::span<float> out_confs, Stream stream) override {
+        return inner_.cascade_draft_tokens(anchor_token, base_pos, rope_offset, temperature, seed,
+                                           out_tokens, out_confs, stream);
+    }
+
     void reset(Stream stream) override {
         inner_.reset(stream);
         suffix_pool_.reset_all();
@@ -316,6 +336,11 @@ class SuffixHybridMixin : public Base {
                            int slot_stride_tokens, Stream stream) override {
         inner_.propose_slots_end(handle, out_tokens, out_confs, out_counts, slot_stride_tokens,
                                  stream);
+    }
+
+    void consume_pending_device_draft(const draft::BatchProposeHandle& handle,
+                                      Stream stream) override {
+        inner_.consume_pending_device_draft(handle, stream);
     }
 
     void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,

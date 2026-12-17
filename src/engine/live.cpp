@@ -77,6 +77,8 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.profile.vision_mode = memory_plan.vision_mode;
     cfg.policy = resolved.weight_policy;
     cfg.memory_plan = memory_plan;
+    cfg.vram_floor_bytes =
+        !memory_plan.cards.empty() ? memory_plan.cards[0].vram_floor_bytes : std::size_t{0};
     const int ctx_tokens =
         memory_plan.fitted_ctx_tokens > 0 ? memory_plan.fitted_ctx_tokens : resolved.profile.ctx.tokens;
     cfg.max_ctx_tokens = ctx_tokens;
@@ -346,9 +348,10 @@ class LiveEngine final : public Engine {
                     if (count > plan_res.fitted_neural_slots) continue;
                     const int eff_cap = draft::effective_verify_row_cap(
                         count, max_verify_rows, bspec.has_offloaded_experts);
-                    if (eff_cap <= count) continue;
+                    const int neural_cap = (count >= 5) ? std::min(eff_cap, 32) : eff_cap;
+                    if (neural_cap <= count) continue;
                     const std::array<int, 1> one_slot{count};
-                    drafter_->warm_slots(one_slot, eff_cap, runtime_->stream(), vram_floor);
+                    drafter_->warm_slots(one_slot, neural_cap, runtime_->stream(), vram_floor);
                 }
             }
             std::vector<int> warm_slot_buckets;
@@ -762,6 +765,12 @@ class LiveEngine final : public Engine {
             engine_perf_.decode_graph.replays.load(std::memory_order_relaxed);
         const int spec_replays_before =
             engine_perf_.spec_graph.replays.load(std::memory_order_relaxed);
+        const int mega_replays_before =
+            engine_perf_.mega_graph.replays.load(std::memory_order_relaxed);
+        const int wide_replays_before =
+            engine_perf_.wide_suffix.replays.load(std::memory_order_relaxed);
+        const int batch_tree_replays_before =
+            engine_perf_.batch_tree.replays.load(std::memory_order_relaxed);
         GenerateStats stats =
             loop_->generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel,
                             on_prefill, on_token_logprobs, on_prefill_progress);
@@ -791,6 +800,22 @@ class LiveEngine final : public Engine {
                 perf_scope.spec_off_reason = engine_perf_.spec_graph.reason_str();
             }
         }
+        auto sync_scoped = [](perf::ScopedGraph& dst, const perf::GraphStats& src,
+                              int replays_before) {
+            if (dst.seen || !src.seen.load(std::memory_order_acquire)) return;
+            const int replays_after = src.replays.load(std::memory_order_relaxed);
+            const int delta = std::max(0, replays_after - replays_before);
+            const bool is_off = src.off.load(std::memory_order_acquire);
+            if (delta == 0 && !is_off) return;
+            dst.seen = true;
+            dst.replays = delta;
+            dst.off = is_off;
+            dst.warn_off = src.warn_off.load(std::memory_order_acquire);
+            if (dst.off) dst.off_reason = src.reason_str();
+        };
+        sync_scoped(perf_scope.mega_graph, engine_perf_.mega_graph, mega_replays_before);
+        sync_scoped(perf_scope.wide_suffix, engine_perf_.wide_suffix, wide_replays_before);
+        sync_scoped(perf_scope.batch_tree, engine_perf_.batch_tree, batch_tree_replays_before);
         engine_perf_.drain_worker_notes(perf_scope);
         finalize_request_metrics(perf_scope, stats);
         return stats;

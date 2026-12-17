@@ -421,8 +421,42 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         return inner_ != nullptr && inner_->is_active();
     }
 
-    bool may_activate_mid_round() const noexcept override {
-        return inner_ != nullptr && inner_->may_activate_mid_round();
+    bool may_activate_within(int tokens) const noexcept override {
+        const int margin = std::max(1, tokens);
+        if (phase_ == Phase::thinking) {
+            if (budget_tokens_ > 0 && (budget_tokens_ - think_tokens_) <= margin) return true;
+        } else if (phase_ == Phase::waiting_open) {
+            if (budget_tokens_ > 0 && budget_tokens_ <= margin) return true;
+        }
+        return inner_ != nullptr && inner_->may_activate_within(margin);
+    }
+
+    bool may_activate_mid_round() const noexcept override { return may_activate_within(64); }
+
+    int remaining_before_forced_close() const noexcept override {
+        int rem = -1;
+        if (phase_ == Phase::thinking && budget_tokens_ > 0) {
+            rem = std::max(0, budget_tokens_ - think_tokens_);
+        } else if (phase_ == Phase::waiting_open && budget_tokens_ > 0) {
+            rem = budget_tokens_ + 1;
+        }
+        if (inner_ != nullptr) {
+            const int inner_rem = inner_->remaining_before_forced_close();
+            if (inner_rem >= 0) {
+                rem = (rem >= 0) ? std::min(rem, inner_rem) : inner_rem;
+            }
+        }
+        return rem;
+    }
+
+    std::span<const int32_t> pending_forced_tokens() const noexcept override {
+        if (phase_ == Phase::forcing_close) {
+            const std::vector<int32_t>& seq = active_force_sequence();
+            if (force_pos_ < seq.size()) {
+                return std::span<const int32_t>(seq.data() + force_pos_, seq.size() - force_pos_);
+            }
+        }
+        return inner_ != nullptr ? inner_->pending_forced_tokens() : std::span<const int32_t>{};
     }
 
     bool fill_bitmask(uint32_t* dst_words, int word_count) override {
@@ -547,12 +581,14 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         const uint64_t cur_hash = hash_ngram(think_tokens_buf_.data() + cur_start, n);
         ngram_hashes_.push_back(cur_hash);
         const int min_start = std::max(0, cur_start - k_thinking_loop_window_tokens);
+        int prior_matches = 0;
         for (int p = min_start; p < cur_start; ++p) {
             if (ngram_hashes_[static_cast<std::size_t>(p + n - 1)] != cur_hash) continue;
             if (std::equal(think_tokens_buf_.begin() + cur_start,
                            think_tokens_buf_.begin() + total,
                            think_tokens_buf_.begin() + p)) {
-                return true;
+                if (cur_start - p <= n) return true;
+                if (++prior_matches >= 2) return true;
             }
         }
         return false;

@@ -214,6 +214,9 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
     state_->join_event = cuda::Event::create();
+    state_->draft_bg_stream = cuda::OwnedStream::create(false);
+    state_->draft_fork_event = cuda::Event::create();
+    state_->draft_join_event = cuda::Event::create();
     state_->ev_in_consumed = cuda::Event::create();
     state_->prefill_draft_event = cuda::Event::create();
     state_->prefill_tok_done[0] = cuda::Event::create();
@@ -289,6 +292,9 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
     }
     if (state_ && state_->ple_copy_stream) {
         cuda::drain_teardown(state_->ple_copy_stream.get());
+    }
+    if (state_ && state_->draft_bg_stream) {
+        cuda::drain_teardown(state_->draft_bg_stream.get());
     }
     if (state_ && state_->aux_stream) {
         cuda::drain_teardown(state_->aux_stream.get());
@@ -499,7 +505,9 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         cuda::clear_l2_access_window(stream_.get());
         if (state_->aux_stream) cuda::clear_l2_access_window(state_->aux_stream.get());
         state_->l2_persist_partition.reset();
+        state_->l2_persist_spec = {};
         state_->l2_persist_window_bytes = 0;
+        state_->l2_window_suspended = false;
         const std::size_t per_slot_rec_bytes =
             static_cast<std::size_t>(state_->gdn_rec_slot_stride) * sizeof(float);
         const std::size_t per_slot_gdn_bytes =
@@ -530,7 +538,9 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                     if (state_->aux_stream) {
                         (void)cuda::apply_l2_access_window(state_->aux_stream.get(), spec);
                     }
+                    state_->l2_persist_spec = spec;
                     state_->l2_persist_window_bytes = win_bytes;
+                    state_->l2_window_suspended = false;
                 } else {
                     state_->l2_persist_partition.reset();
                 }
@@ -714,6 +724,8 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         }
         state_->io_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(io_bytes);
         std::byte* p = state_->io_pinned.data();
+        static_assert(sizeof(draft::TreeDraftMeta) <= 128);
+        state_->host_tree_meta_pinned = reinterpret_cast<draft::TreeDraftMeta*>(p);
         state_->host_out_token_pinned = reinterpret_cast<int32_t*>(p + 128);
         state_->host_accept_pinned = reinterpret_cast<kernels::head::AcceptResult*>(p + 192);
         state_->host_draft_count_pinned = reinterpret_cast<int32_t*>(p + 256);
@@ -772,7 +784,9 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
         std::max(max_batch_rows,
                  static_cast<int>(pick_step_row_bucket(k_max_step_rows, cfg_.facts.vram_bytes))),
         1, k_max_step_rows);
-    const uint8_t steer_flag = edit_plan_.is_active() ? k_step_flag_cvec_steer : uint8_t{0};
+    const uint8_t base_probe_flags =
+        static_cast<uint8_t>((edit_plan_.is_active() ? k_step_flag_cvec_steer : uint8_t{0}) |
+                             k_step_flag_sparse_qsa);
 
     auto probe = [&](const StepGraphKey& key) {
         nn::Ctx m = nn::Ctx::measure();
@@ -784,28 +798,49 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
         for (StepHeadKind hk :
              {StepHeadKind::dense_logits, StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
-                const uint8_t flags = static_cast<uint8_t>(paged_bit | steer_flag);
+                const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
                 probe(StepGraphKey{static_cast<uint8_t>(m), hk, StepKind::linear_decode, flags});
+            }
+        }
+    }
+
+    if (k_evict_tree_m <= cap_rows) {
+        for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
+            for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
+                const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
+                probe(StepGraphKey{static_cast<uint8_t>(k_evict_tree_m), hk,
+                                   StepKind::solo_verify_only, flags});
+                probe(StepGraphKey{static_cast<uint8_t>(k_evict_tree_m), hk,
+                                   StepKind::solo_drafter_mega, flags});
             }
         }
     }
 
     for (uint8_t br : k_step_row_buckets_48g) {
         if (static_cast<int>(br) > cap_rows) continue;
+        const uint8_t probe_slots = static_cast<uint8_t>(
+            std::min<int>(std::max(1, state_->max_slots), static_cast<int>(br)));
         for (StepHeadKind hk :
              {StepHeadKind::dense_logits, StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
             for (uint8_t paged_bit : {uint8_t{0}, k_step_flag_paged}) {
-                const uint8_t flags = static_cast<uint8_t>(paged_bit | steer_flag);
-                probe(StepGraphKey{br, hk, StepKind::solo_verify_only, flags});
-                if (br == k_max_decode_m) {
+                const uint8_t flags = static_cast<uint8_t>(paged_bit | base_probe_flags);
+                if (hk != StepHeadKind::dense_logits || static_cast<int>(br) <= k_max_decode_m) {
+                    probe(StepGraphKey{br, hk, StepKind::solo_verify_only, flags});
+                }
+                if (br == k_max_decode_m && hk != StepHeadKind::dense_logits) {
                     probe(StepGraphKey{br, hk, StepKind::solo_drafter_mega, flags});
                 }
-                if (paged_bit != 0u) {
-                    probe(StepGraphKey{br, hk, StepKind::batch_verify, flags});
+                if (paged_bit != 0u && static_cast<int>(br) <= std::max(1, max_batch_rows)) {
+                    probe(StepGraphKey{br, hk, StepKind::batch_verify, flags, probe_slots});
                     if (hk == StepHeadKind::dense_logits) {
                         const uint8_t mod_bm_flags = static_cast<uint8_t>(
                             flags | k_step_flag_has_modifiers | k_step_flag_has_bitmask);
-                        probe(StepGraphKey{br, hk, StepKind::batch_verify, mod_bm_flags});
+                        probe(StepGraphKey{br, hk, StepKind::batch_verify, mod_bm_flags,
+                                           probe_slots});
+                        if (static_cast<int>(br) <= 16) {
+                            probe(StepGraphKey{br, StepHeadKind::prefill_last,
+                                               StepKind::batch_verify, flags, 1});
+                        }
                     }
                 }
             }
@@ -874,7 +909,8 @@ void Qwen4Runtime::allocate_scratch() {
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         const std::size_t avail_bytes = free_bytes + state_->prefill_scratch.capacity_bytes();
         const std::size_t reserve_bytes =
-            pruned_unembed_reserve_bytes() + k_prefill_vram_headroom_bytes;
+            pruned_unembed_reserve_bytes() +
+            std::max(k_prefill_vram_headroom_bytes, cfg_.vram_floor_bytes);
         const std::size_t budget_bytes =
             avail_bytes > reserve_bytes ? (avail_bytes - reserve_bytes) : 0;
         const int req_cap = cap;
@@ -936,7 +972,7 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
     }
     if (!is_initial && need_bytes > 0 && weights_->moe_cache_slot_bytes > 0 &&
         weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
-        std::size_t usable_vram = vram::usable_bytes(-1, 0, 0);
+        std::size_t usable_vram = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes);
         while (usable_vram < need_bytes + k_kv_grow_headroom_bytes &&
                weights_->moe_cache_live_slots > weights_->moe_cache_floor_slots) {
             const std::size_t deficit = (need_bytes + k_kv_grow_headroom_bytes) - usable_vram;
@@ -947,7 +983,8 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
             if (weights_->set_moe_cache_slots(next_slots, stream_.get(), &state_->kv_reservoir)) {
                 clear_all_graphs();
             }
-            usable_vram = vram::usable_bytes(-1, 0, 0) + state_->kv_reservoir.cached_bytes();
+            usable_vram = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes) +
+                          state_->kv_reservoir.cached_bytes();
         }
     }
     const KvLayoutBytes step =
@@ -999,7 +1036,8 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
         return;
     }
     const std::size_t usable_vram =
-        vram::usable_bytes(-1, 0, 0) + state_->kv_reservoir.cached_bytes();
+        vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes) +
+        state_->kv_reservoir.cached_bytes();
     const std::size_t avail =
         usable_vram > k_kv_grow_headroom_bytes ? usable_vram - k_kv_grow_headroom_bytes : 0;
     int next_slots = weights_->moe_cache_max_slots;
@@ -1073,7 +1111,8 @@ void Qwen4Runtime::init_pruned_unembed() {
     constexpr std::size_t k_pruned_headroom_bytes = std::size_t{256} << 20;
     state_->pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts, stream_.get(),
                                 k_pruned_headroom_bytes,
-                                "qwen4: insufficient free VRAM for pruned unembed index");
+                                "qwen4: insufficient free VRAM for pruned unembed index",
+                                cfg_.vram_floor_bytes);
 }
 
 void Qwen4Runtime::reset_state() {

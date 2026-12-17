@@ -138,7 +138,8 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
                         void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
                         Stream stream, int q8_slot = 0);
 
-bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows) noexcept;
+bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows,
+                      bool require_q8_out = false) noexcept;
 
 void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
                   const SiluQ8Spec& spec, bool x_q8_ready, void* silu_bf16_out, float* tail_out,
@@ -254,7 +255,7 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
                float* stage_vals, int32_t* stage_ids, const gpu::Facts& facts,
                const gpu::Paths& paths, Stream stream);
 
-void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream);
+void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream, int max_source_rows = 0);
 
 void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales, Stream stream);
 

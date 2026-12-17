@@ -1098,7 +1098,8 @@ class Loader {
             SEPPIA_CHECK(fmt.has_value(),
                          "qwen4 load: unsupported quantized dense format for " + std::string(name));
             if (dense_fp8_repack_ && allow_fp8_repack && force_fmt != weights::DenseFormat::bf16 &&
-                rows >= 32 && cols >= 16 && (cols % 16) == 0) {
+                weights::can_repack_dense_to_fp8(*fmt) && rows >= 32 && cols >= 16 &&
+                (cols % 16) == 0) {
                 const std::array<std::pair<const checkpoint::TensorInfo*, int>, 1> part{
                     std::pair{&t, rows}};
                 if (const auto repacked = upload_fp8_repack(part, rows, cols, *fmt, t.bytes)) {
@@ -1422,7 +1423,7 @@ class Loader {
         std::span<const std::pair<const checkpoint::TensorInfo*, int>> parts, int total_rows,
         int cols, weights::DenseFormat fmt, std::size_t total_bytes) {
         if (total_rows < 32 || cols < 16 || (cols % 16) != 0) return std::nullopt;
-        if (fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::bf16) {
+        if (!weights::can_repack_dense_to_fp8(fmt) || fmt == weights::DenseFormat::bf16) {
             return std::nullopt;
         }
         const std::size_t elems =
@@ -1508,8 +1509,8 @@ class Loader {
         }
         const auto fmt = model::storage_to_dense(storage);
         if (!fmt.has_value()) return {};
-        if (dense_fp8_repack_ && allow_fp8_repack && total_rows >= 32 && cols >= 16 &&
-            (cols % 16) == 0) {
+        if (dense_fp8_repack_ && allow_fp8_repack && weights::can_repack_dense_to_fp8(*fmt) &&
+            total_rows >= 32 && cols >= 16 && (cols % 16) == 0) {
             if (const auto repacked =
                     upload_fp8_repack(parts, total_rows, cols, *fmt, total_bytes)) {
                 return *repacked;
@@ -2712,10 +2713,12 @@ uint64_t hash_extra_files(uint64_t h, std::span<const std::filesystem::path> ext
 CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                        Stream stream) {
     std::vector<std::filesystem::path> extra = cfg.extra_weights;
-    if (cfg.ple_path.has_value() && !cfg.ple_path->empty()) {
+    const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
+    if (has_ple_override) {
         extra.push_back(*cfg.ple_path);
     }
-    checkpoint::Bundle bundle(cfg.model_path, extra);
+    checkpoint::Bundle bundle(cfg.model_path, extra,
+                              checkpoint::BundleOptions{.allow_override = has_ple_override});
     if (cfg.verify_pack && !bundle.verify_all_packs()) {
         throw std::runtime_error("qwen4 load: Pack v3 SHA-256 verification failed");
     }

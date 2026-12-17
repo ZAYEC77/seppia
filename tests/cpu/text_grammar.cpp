@@ -1,4 +1,5 @@
 #include "core/perf.h"
+#include "models/common/spec_helpers.h"
 #include "text/chat.h"
 #include "text/grammar.h"
 #include "inkling2_chat_fixture.h"
@@ -269,18 +270,22 @@ void test_thinking_guard_budget_and_loop_exact() {
     {
         auto c = engine.wrap_thinking_guard(raw_guard(4, 0), open_prefill, nullptr);
         SEPPIA_TEST_CHECK(c != nullptr && !c->is_active());
+        SEPPIA_TEST_EQ(c->remaining_before_forced_close(), 4);
         for (int i = 0; i < 3; ++i) {
             SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
             SEPPIA_TEST_CHECK(!c->is_active());
+            SEPPIA_TEST_EQ(c->remaining_before_forced_close(), 3 - i);
         }
         SEPPIA_TEST_CHECK(c->try_accept(pool[3]));
         SEPPIA_TEST_CHECK(c->is_active());
+        SEPPIA_TEST_EQ(c->remaining_before_forced_close(), -1);
         SEPPIA_TEST_CHECK(c->fill_bitmask(mask.data(), words));
         SEPPIA_TEST_CHECK(bit_allowed(mask, think_close));
         SEPPIA_TEST_CHECK(!bit_allowed(mask, pool[0]));
         SEPPIA_TEST_CHECK(!c->try_accept(pool[0]));
         SEPPIA_TEST_CHECK(c->try_accept(think_close));
         SEPPIA_TEST_CHECK(!c->is_active());
+        SEPPIA_TEST_EQ(c->remaining_before_forced_close(), -1);
         SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*c));
     }
 
@@ -339,21 +344,29 @@ void test_thinking_guard_budget_and_loop_exact() {
         constexpr int k_n = 8;
         const auto run_distance = [&](int distance) -> bool {
             auto c = engine.wrap_thinking_guard(raw_guard(0, k_n), open_prefill, nullptr);
+            auto emit_filler = [&](int count, int seed_offset) {
+                for (int i = 0; i < count; ++i) {
+                    const int blk = (i + seed_offset) / 4;
+                    const int lane = (i + seed_offset) % 4;
+                    const int32_t tok =
+                        lane == 0 ? pool[24]
+                        : lane == 1 ? pool[static_cast<std::size_t>(8 + (blk & 15))]
+                        : lane == 2 ? pool[static_cast<std::size_t>(8 + ((blk >> 4) & 15))]
+                                    : pool[static_cast<std::size_t>(8 + ((blk >> 8) & 15))];
+                    SEPPIA_TEST_CHECK(c->try_accept(tok));
+                    SEPPIA_TEST_CHECK(!c->is_active());
+                }
+            };
             for (int i = 0; i < k_n; ++i) {
                 SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
             }
-            const int filler_len = distance - k_n;
-            for (int i = 0; i < filler_len; ++i) {
-                const int blk = i / 4;
-                const int lane = i % 4;
-                const int32_t tok =
-                    lane == 0 ? pool[24]
-                    : lane == 1 ? pool[static_cast<std::size_t>(8 + (blk & 15))]
-                    : lane == 2 ? pool[static_cast<std::size_t>(8 + ((blk >> 4) & 15))]
-                                : pool[static_cast<std::size_t>(8 + ((blk >> 8) & 15))];
-                SEPPIA_TEST_CHECK(c->try_accept(tok));
+            const int mid_pos = distance / 2;
+            emit_filler(mid_pos - k_n, 0);
+            for (int i = 0; i < k_n; ++i) {
+                SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
                 SEPPIA_TEST_CHECK(!c->is_active());
             }
+            emit_filler(distance - mid_pos - k_n, mid_pos);
             for (int i = 0; i < k_n - 1; ++i) {
                 SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
                 SEPPIA_TEST_CHECK(!c->is_active());
@@ -743,6 +756,29 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(raw_loop->try_accept(think_close));
         SEPPIA_TEST_CHECK(!raw_loop->is_active());
         SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*raw_loop));
+
+        auto spaced_loop = engine.wrap_thinking_guard(
+            ThinkingGuardOptions{.loop_ngram_tokens = 8, .loop_note = ""}, open_prefill, nullptr);
+        for (int i = 0; i < 8; ++i) {
+            SEPPIA_TEST_CHECK(spaced_loop->try_accept(pool[static_cast<std::size_t>(i)]));
+        }
+        for (int i = 0; i < 4; ++i) {
+            SEPPIA_TEST_CHECK(spaced_loop->try_accept(pool[static_cast<std::size_t>(8 + i)]));
+        }
+        for (int i = 0; i < 8; ++i) {
+            SEPPIA_TEST_CHECK(spaced_loop->try_accept(pool[static_cast<std::size_t>(i)]));
+        }
+        SEPPIA_TEST_CHECK(!spaced_loop->is_active());
+        for (int i = 0; i < 4; ++i) {
+            SEPPIA_TEST_CHECK(spaced_loop->try_accept(pool[static_cast<std::size_t>(8 + i)]));
+        }
+        for (int i = 0; i < 8; ++i) {
+            SEPPIA_TEST_CHECK(spaced_loop->try_accept(pool[static_cast<std::size_t>(i)]));
+        }
+        SEPPIA_TEST_CHECK(spaced_loop->is_active());
+        SEPPIA_TEST_CHECK(spaced_loop->try_accept(think_close));
+        SEPPIA_TEST_CHECK(!spaced_loop->is_active());
+        SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*spaced_loop));
     };
 
     {
@@ -786,6 +822,64 @@ void test_thinking_guard_close_note_and_rollback() {
     }
 }
 
+void test_thinking_guard_mid_round_and_forced_tokens() {
+    const ChatFormat qfmt = seppia::test::make_qwen4_chat_format();
+    const int32_t q_open = *qfmt.tokenizer().token_id("<think>");
+    const int32_t q_close = *qfmt.tokenizer().token_id("</think>");
+    GrammarEngine engine(qfmt);
+    const std::vector<int32_t> pool = pick_plain_tokens(qfmt, 8);
+
+    auto c = engine.wrap_thinking_guard(
+        ThinkingGuardOptions{.budget_tokens = 100}, std::vector<int32_t>{q_open}, nullptr);
+    SEPPIA_TEST_CHECK(!c->is_active());
+    SEPPIA_TEST_CHECK(!c->may_activate_mid_round());
+    SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
+
+    for (int i = 0; i < 36; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[0]));
+    SEPPIA_TEST_CHECK(c->may_activate_mid_round());
+    SEPPIA_TEST_CHECK(!c->is_active());
+
+    for (int i = 0; i < 61; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[0]));
+    SEPPIA_TEST_CHECK(!c->is_active());
+    const std::array<int32_t, 5> draft = {pool[1], pool[2], pool[3], pool[4], pool[5]};
+    const int clipped = seppia::models::clip_constrained_draft(c.get(), draft);
+    SEPPIA_TEST_EQ(clipped, 2);
+    SEPPIA_TEST_CHECK(!c->is_active());
+
+    SEPPIA_TEST_CHECK(c->try_accept(pool[1]));
+    SEPPIA_TEST_CHECK(c->try_accept(pool[2]));
+    SEPPIA_TEST_CHECK(!c->is_active());
+    SEPPIA_TEST_CHECK(c->try_accept(pool[3]));
+    SEPPIA_TEST_CHECK(c->is_active());
+
+    const auto forced = c->pending_forced_tokens();
+    SEPPIA_TEST_CHECK(forced.size() >= 2u);
+    SEPPIA_TEST_EQ(forced.back(), q_close);
+    const std::vector<int32_t> forced_copy(forced.begin(), forced.end());
+    for (int32_t tok : forced_copy) SEPPIA_TEST_CHECK(c->try_accept(tok));
+    SEPPIA_TEST_CHECK(!c->is_active());
+    SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
+
+    auto loop_c = engine.wrap_thinking_guard(
+        ThinkingGuardOptions{.budget_tokens = 1536, .loop_ngram_tokens = 16},
+        std::vector<int32_t>{q_open}, nullptr);
+    SEPPIA_TEST_CHECK(!loop_c->is_active());
+    SEPPIA_TEST_CHECK(!loop_c->may_activate_within(64));
+    SEPPIA_TEST_CHECK(!loop_c->may_activate_mid_round());
+    const std::vector<int32_t> wide_pool = pick_plain_tokens(qfmt, 64);
+    uint32_t lcg = 0x12345678u;
+    for (int i = 0; i < 1471; ++i) {
+        lcg = lcg * 1664525u + 1013904223u;
+        const int32_t tok = wide_pool[static_cast<std::size_t>((lcg >> 26) & 63u)];
+        SEPPIA_TEST_CHECK(loop_c->try_accept(tok));
+        SEPPIA_TEST_CHECK(!loop_c->is_active());
+    }
+    SEPPIA_TEST_CHECK(!loop_c->may_activate_within(64));
+    SEPPIA_TEST_CHECK(loop_c->try_accept(wide_pool[0]));
+    SEPPIA_TEST_CHECK(loop_c->may_activate_within(64));
+    SEPPIA_TEST_CHECK(loop_c->may_activate_mid_round());
+}
+
 }  // namespace
 
 int main() {
@@ -799,5 +893,6 @@ int main() {
         test_thinking_guard_rollback_and_zero_false_latch();
         test_thinking_guard_composition_and_non_thinking_noop();
         test_thinking_guard_close_note_and_rollback();
+        test_thinking_guard_mid_round_and_forced_tokens();
     });
 }
