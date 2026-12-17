@@ -342,7 +342,6 @@ struct SealSparseLayout {
     static constexpr std::size_t k_count_bytes = 256u;
     int n_qsa_blocks = 0;
     std::size_t b2s_bytes = 0;
-    std::size_t full_remap_bytes = 0;
     std::size_t full_s2b_bytes = 0;
     std::size_t kv_per_slot_1h_bytes = 0;
     std::size_t need_1h_bytes = 0;
@@ -356,13 +355,11 @@ struct SealSparseLayout {
         SealSparseLayout l{};
         l.n_qsa_blocks = (kv_len + args.compress_ratio - 1) / args.compress_ratio;
         l.b2s_bytes = align256(static_cast<std::size_t>(l.n_qsa_blocks) * sizeof(int32_t));
-        l.full_remap_bytes =
-            align256(static_cast<std::size_t>(args.tokens) * args.top_blocks * sizeof(int32_t));
         l.full_s2b_bytes = l.b2s_bytes;
         l.kv_per_slot_1h_bytes = std::size_t{2} * static_cast<std::size_t>(args.compress_ratio) *
                                  k_gqa_d * sizeof(uint16_t);
         const std::size_t full_meta_bytes =
-            k_count_bytes + l.b2s_bytes + l.full_remap_bytes + l.full_s2b_bytes + 256u;
+            k_count_bytes + l.b2s_bytes + l.full_s2b_bytes + 256u;
         l.need_1h_bytes =
             full_meta_bytes + static_cast<std::size_t>(l.n_qsa_blocks) * l.kv_per_slot_1h_bytes;
         l.need_all_h_bytes = full_meta_bytes + static_cast<std::size_t>(l.n_qsa_blocks) *
@@ -389,8 +386,6 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
         off += SealSparseLayout::k_count_bytes;
         auto* const d_b2s = reinterpret_cast<int32_t*>(base + off);
         off += l.b2s_bytes;
-        auto* const d_remap = reinterpret_cast<int32_t*>(base + off);
-        off += l.full_remap_bytes;
         auto* const d_s2b = reinterpret_cast<int32_t*>(base + off);
         off += l.full_s2b_bytes;
         const std::size_t half_elems = static_cast<std::size_t>(n_qsa_blocks) *
@@ -415,11 +410,6 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
                                                               n_qsa_blocks, d_b2s, d_s2b, d_count);
         CUDA_CHECK(cudaGetLastError());
 
-        const unsigned rgrid = static_cast<unsigned>((n_entries + 255) / 256);
-        seal_sparse_remap_kernel<<<rgrid, 256, 0, stream>>>(args.selected_blocks, n_entries,
-                                                            n_qsa_blocks, d_b2s, d_remap);
-        CUDA_CHECK(cudaGetLastError());
-
         const int u_slots = std::min(n_collect, n_qsa_blocks);
         const dim3 ugrid(static_cast<unsigned>((u_slots + 3) / 4),
                          static_cast<unsigned>(k_gqa_halves),
@@ -435,7 +425,7 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
 
             launch_gqa_prefill_sparse_grouped_bf16_rot(args, d_k_bf16, d_v_bf16, out_kv_heads,
                                                        kv_len, gate_hs, gate_rs, scale_log2e,
-                                                       d_remap, d_b2s, g, stream);
+                                                       d_b2s, g, stream);
         }
         return true;
     }

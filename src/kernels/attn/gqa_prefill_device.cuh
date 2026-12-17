@@ -33,10 +33,10 @@ struct GqaSparseGroupedSmem {
     static constexpr int k_buf_off = 0;
     static constexpr int k_buf_bytes = k_buf_count * k_tile_bytes;
     static constexpr int k_ulist_off = k_buf_off + k_buf_bytes;
-    static constexpr int k_ulist_bytes = 2048 * 4;
-    static constexpr int k_bkt_off = k_ulist_off + k_ulist_bytes;
-    static constexpr int k_bkt_bytes = 16 * 4;
-    static constexpr int k_lut_off = k_bkt_off + k_bkt_bytes;
+    static constexpr int k_ulist_bytes = k_pf_nw * k_qsa_max_top_blocks * sizeof(uint32_t);
+    static constexpr int k_count_off = k_ulist_off + k_ulist_bytes;
+    static constexpr int k_count_bytes = 16 * sizeof(uint32_t);
+    static constexpr int k_lut_off = k_count_off + k_count_bytes;
     static constexpr int k_bytes = k_lut_off + (IsSeal ? k_seal_lut_bytes : 0);
 };
 
@@ -44,6 +44,8 @@ struct GqaSparseGroupedSmem {
 static_assert(GqaSparseGroupedSmem<false>::k_bytes <= 33792);
 static_assert(GqaSparseGroupedSmem<true>::k_bytes <= 28672);
 static_assert(GqaSparseGroupedSmem<true>::k_buf_bytes == 4096 * sizeof(uint32_t));
+static_assert(GqaSparseGroupedSmem<true>::k_buf_bytes >=
+              k_pf_nw * k_qsa_max_top_blocks * sizeof(uint64_t));
 static_assert(GqaSparseGroupedSmem<false>::k_tile_bytes == k_pf_nw * 2 * k_gqa_d * sizeof(float));
 
 template <bool IsSeal>
@@ -430,8 +432,7 @@ void launch_gqa_prefill_sparse(const GqaPrefill& args, bool rotate_q_out, int de
 void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const uint16_t* k_bf16,
                                                 const uint16_t* v_bf16, int out_kv_heads,
                                                 int kv_len, int gate_hs, int gate_rs,
-                                                float scale_log2e, const int32_t* d_remap,
-                                                const int32_t* d_b2s, int g_offset,
+                                                float scale_log2e, const int32_t* d_b2s, int g_offset,
                                                 cudaStream_t stream);
 void launch_gqa_prefill_sparse_seal_cached(const GqaPrefill& args, int qi_offset, int qb_n,
                                            int kv_len, int gate_hs, int gate_rs, float scale_log2e,

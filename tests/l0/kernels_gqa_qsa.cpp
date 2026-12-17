@@ -404,6 +404,18 @@ void test_qsa_indexer_and_sparse_decode(const GpuContext& gpu, kv::Format fmt, i
                 std::string(kv::name_of(fmt)).c_str(), ctx_len, budget, m_decode, max_pool_diff, rel, cos);
 }
 
+void check_prefill_repeat(const GpuContext& gpu, const attn::GqaPrefill& pre,
+                          DeviceArray<uint16_t>& out) {
+    attn::gqa_prefill(pre, gpu.stream.get());
+    gpu.sync();
+    const auto first = out.download();
+    for (int repeat = 0; repeat < 5; ++repeat) {
+        attn::gqa_prefill(pre, gpu.stream.get());
+        gpu.sync();
+        SEPPIA_TEST_CHECK(out.download() == first);
+    }
+}
+
 void test_qsa_tc_and_sparse_prefill(const GpuContext& gpu, kv::Format fmt, int total_ctx,
                                     int pos0, int budget, bool with_gate, uint64_t seed) {
     Rng rng(seed);
@@ -462,8 +474,7 @@ void test_qsa_tc_and_sparse_prefill(const GpuContext& gpu, kv::Format fmt, int t
     pre.tokens = tokens; pre.pos0 = pos0; pre.kv_len = total_ctx; pre.selected_blocks = d_sel_blk.get();
     pre.top_blocks = top_blocks; pre.compress_ratio = k_qsa_r; pre.budget_tokens = budget;
     pre.out = d_out.get(); pre.shape = k_shape;
-    attn::gqa_prefill(pre, gpu.stream.get());
-    gpu.sync();
+    check_prefill_repeat(gpu, pre, d_out);
 
     auto k_ref = k_all, v_ref = v_all;
     quantize_fp8_ref(fmt, k_ref, v_ref);
@@ -492,7 +503,19 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
     pre.tokens = tokens; pre.pos0 = pos0; pre.kv_len = total_ctx; pre.selected_blocks = d_sel.get();
     pre.top_blocks = top_blocks; pre.compress_ratio = k_qsa_r; pre.budget_tokens = budget;
     pre.out = d_out_pre.get(); pre.shape = k_shape;
+    check_prefill_repeat(gpu, pre, d_out_pre);
+
+    const auto first_out = d_out_pre.download();
+    auto reversed = sel_blocks;
+    for (int token = 0; token < tokens; ++token) {
+        auto row = reversed.begin() + static_cast<std::size_t>(token) * top_blocks;
+        std::reverse(row, row + top_blocks);
+    }
+    d_sel.upload(reversed);
     attn::gqa_prefill(pre, gpu.stream.get());
+    gpu.sync();
+    SEPPIA_TEST_CHECK(d_out_pre.download() == first_out);
+    d_sel.upload(sel_blocks);
 
     const std::size_t dec_ws = attn::gqa_decode_scratch_bytes(8, k_shape);
     DeviceArray<uint8_t> d_ws(dec_ws);
@@ -1386,7 +1409,7 @@ int main(int argc, char** argv) {
         test_gqa_sparse_prod_budget(gpu, kv::Format::bf16, 8448, 8192, true, 308);
         test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 8448, 8192, true, 309);
         test_gqa_sparse_prod_budget(gpu, kv::Format::bf16, 2176, 1920, false, 310);
-        test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 2176, 1920, false, 311);
+        test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 2179, 1920, false, 311);
         test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal2, 401);
         test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal3, 402);
         test_gqa_seal_step_multilayer(gpu, kv::Format::seal2, 17, 420);
