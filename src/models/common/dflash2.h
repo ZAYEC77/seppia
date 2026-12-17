@@ -45,7 +45,7 @@ inline constexpr int k_q6k_topk_max_blocks = 512;
 inline constexpr std::size_t k_q4_tile_bytes = 288;
 inline constexpr int k_q4_topk_max_blocks = 256;
 inline constexpr int k_q4_max_top_k = 16;
-inline constexpr int k_shortlist_tier0 = 65536;
+inline constexpr int k_shortlist_tier0 = 98304;
 inline constexpr int k_shortlist_hot_slots = 512;
 inline constexpr int k_max_shortlist_tiers = 4;
 inline constexpr std::size_t k_compact_q4_vram_headroom_bytes = std::size_t{256} << 20;
@@ -280,6 +280,7 @@ static_assert(!std::is_polymorphic_v<SuffixHint>);
 struct DeviceParams {
     int32_t block_ids[k_max_block_size];
     int64_t prefix_len;
+    int64_t rope_pos_offset;
     int64_t commit_start_pos;
     float temperature;
     int32_t top_k;
@@ -291,6 +292,8 @@ struct DeviceParams {
     float sparse_probs[k_max_block_size * k_max_top_k];
     int32_t draft_count;
     seppia::kernels::TreeSpec tree_spec;
+    seppia::kernels::TreeSpec tree_spec_5;
+    draft::TreeDraftMeta tree_meta;
     SuffixHint suffix_hint;
     float tree_temp;
     float tree_depth_decay;
@@ -349,6 +352,7 @@ static_assert(!std::is_polymorphic_v<BatchDeviceOutputs>);
 struct BatchDeviceParams {
     BatchDeviceInputs in;
     BatchDeviceOutputs out;
+    BatchCommitRings commit_rings[k_max_batch_layers];
 };
 
 static_assert(std::is_trivially_copyable_v<BatchDeviceParams>);
@@ -361,13 +365,19 @@ struct BatchGraphKey {
     bool operator==(const BatchGraphKey&) const noexcept = default;
 };
 
+struct BatchCommitGraphKey {
+    int rows = 0;
+    bool include_proj = false;
+    bool operator==(const BatchCommitGraphKey&) const noexcept = default;
+};
+
 namespace kernels {
 
 void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* anchor_dev,
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
                 Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL,
                 float tree_temp = 0.0f, float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
-                SuffixHint suffix_hint = {});
+                SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0);
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
 
@@ -377,7 +387,7 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         Stream stream, int32_t top_k = 0, float top_p = 1.0f,
                         uint64_t seed = 0ULL, float tree_temp = 0.0f,
                         float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
-                        SuffixHint suffix_hint = {});
+                        SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0);
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
 
@@ -423,7 +433,8 @@ void fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w
                          const __nv_bfloat16* k_norm_w, __nv_bfloat16* q, __nv_bfloat16* k,
                          __nv_bfloat16* v, int block_size, int q_heads, int kv_heads, int head_dim,
                          float rms_norm_eps, float rope_theta, const int64_t* prefix_lens_dev,
-                         int64_t prefix_len, Stream stream, int num_slots = 1);
+                         int64_t prefix_len, Stream stream, int num_slots = 1,
+                         const int64_t* rope_offset_dev = nullptr);
 
 void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
                               __nv_bfloat16* k_ring, __nv_bfloat16* v_ring, int tokens,
@@ -435,6 +446,11 @@ void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_no
                               const BatchCommitRings& rings, int total_rows, int kv_heads,
                               int head_dim, float rms_norm_eps, float rope_theta, int ring_slots,
                               Stream stream);
+
+void fused_kv_norm_rope_store_dev(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
+                                  const BatchCommitRings* rings_dev, int total_rows, int kv_heads,
+                                  int head_dim, float rms_norm_eps, float rope_theta,
+                                  int ring_slots, Stream stream);
 
 void gather_pred_rows_bf16(const __nv_bfloat16* h, __nv_bfloat16* out, int num_slots,
                            int block_size, int hidden, bool shift_label, Stream stream);
@@ -573,6 +589,9 @@ class DFlash2 final : public draft::Drafter {
     void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
                        int max_width) noexcept override;
     void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
+    int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset, float temperature,
+                             uint64_t seed, std::span<int32_t> out_tokens,
+                             std::span<float> out_confs, Stream stream) override;
 
     draft::SlotCaps slot_caps() const noexcept override;
     void init_slots(int neural_slots, int suffix_slots, Stream stream) override;
@@ -592,6 +611,8 @@ class DFlash2 final : public draft::Drafter {
     void propose_slots_end(const draft::BatchProposeHandle& handle, std::span<int32_t> out_tokens,
                            std::span<float> out_confs, std::span<int32_t> out_counts,
                            int slot_stride_tokens, Stream stream) override;
+    void consume_pending_device_draft(const draft::BatchProposeHandle& handle,
+                                      Stream stream) override;
 
   private:
     struct ShortlistTier {
@@ -727,10 +748,11 @@ class DFlash2 final : public draft::Drafter {
     std::vector<cuda::DeviceBuffer> extra_kv_rings_;
     BatchDeviceParams* batch_params_dev_ = nullptr;
     cuda::PinnedHost batch_io_pinned_{};
+    cuda::PinnedHost cascade_io_pinned_{};
     cuda::PinnedHost batch_embed_host_stage_{};
     cuda::Event batch_draft_done_{};
     model::GraphCache<BatchGraphKey, std::monostate, k_max_batch_draft_graphs> batch_draft_graphs_;
-    model::GraphCache<int, std::monostate, 12> batch_commit_proj_graphs_;
+    model::GraphCache<BatchCommitGraphKey, std::monostate, 24> batch_commit_graphs_;
     std::array<int, k_max_batch_draft_slots> batch_request_indices_{};
     std::array<int, k_max_batch_draft_slots> batch_max_draft_tokens_{};
     int batch_pending_slots_ = 0;
