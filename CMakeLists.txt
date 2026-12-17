@@ -430,6 +430,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/dense/dequant.cu
     src/kernels/dense/embed.cu
     src/kernels/dense/exl3_dense.cu
+    src/kernels/dense/fp8_a16.cu
     src/kernels/dense/gates.cu
     src/kernels/dense/gemv.cu
     src/kernels/dense/gemv_dp4a.cu
@@ -466,6 +467,8 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/moe/exl3_decode.cu
     src/kernels/moe/exl3_prefill.cu
     src/kernels/moe/lora.cu
+    src/kernels/moe/nvfp4_bf16tc.cu
+    src/kernels/moe/nvfp4_bf16tc_120a.cu
     src/kernels/moe/repack.cu
     src/kernels/moe/route.cu
     src/kernels/moe/s8tc_down.cu
@@ -657,6 +660,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen4/batch.cpp
     src/models/qwen4/state.cpp
     src/models/qwen4/forward.cpp
+    src/models/qwen4/kernels/hc_cluster.cu
     src/models/qwen4/kernels/ops.cu
     src/models/qwen4/kernels/slots.cu
     src/models/qwen4/load.cpp
@@ -929,6 +933,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 models_lora_fold tests/l0/models_lora_fold.cpp seppia_lora seppia_gpu_cuda)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
+    seppia_add_test(l0 kernels_fp8_a16_and_hc_cluster tests/l0/kernels_fp8_a16_and_hc_cluster.cpp seppia_model_qwen4 seppia_kernels_dense seppia_kernels_blas seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_quant_matrix tests/l0/kernels_quant_matrix.cpp seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
     if(SEPPIA_HAS_SM120A_ENABLED)
@@ -988,6 +993,7 @@ if(SEPPIA_BUILD_TESTS)
       kernels_mla_dual_branch
       kernels_deepseek_engram_vision
       kernels_deepseek_dspark
+      kernels_fp8_a16_and_hc_cluster
       kernels_paged_attn
       PROPERTIES LABELS "l0;sanitizer_fast"
     )
