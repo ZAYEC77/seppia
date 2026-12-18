@@ -25,6 +25,17 @@ int gqa_device_cc() {
     return cc;
 }
 
+__device__ __forceinline__ uint64_t warp_bitonic_merge(uint64_t key, int index, int size,
+                                                      int stride) {
+    const bool ascending = (index & size) == 0;
+    for (; stride > 0; stride >>= 1) {
+        const uint64_t other = __shfl_xor_sync(0xFFFFFFFFu, static_cast<unsigned long long>(key), stride);
+        const bool take_min = ascending ^ ((index & stride) != 0);
+        key = take_min ? (key < other ? key : other) : (key > other ? key : other);
+    }
+    return key;
+}
+
 template <class Tag, bool RotateQOut = Tag::k_is_seal>
 __global__ void __launch_bounds__(k_pf_nt, 3)
 gqa_prefill_sparse_grouped_tc_kernel(
@@ -35,8 +46,8 @@ gqa_prefill_sparse_grouped_tc_kernel(
     const void* __restrict__ v_win, int q_heads, int kv_heads, int cache_kv_heads, int qi_offset,
     int pos0, const int64_t* pos_dev, int total_tokens, int kv_len,
     const int32_t* __restrict__ selected_blocks, int top_blocks, int compress_ratio,
-    float scale_log2e, uint16_t* __restrict__ out, const int32_t* __restrict__ remapped_blocks,
-    const int32_t* __restrict__ blk_to_slot, int kv_head_offset,
+    float scale_log2e, uint16_t* __restrict__ out, const int32_t* __restrict__ blk_to_slot,
+    int kv_head_offset,
     const int32_t* __restrict__ block_table, int max_pages) {
     using S = GqaSparseGroupedSmem<Tag::k_is_seal>;
     extern __shared__ __align__(128) char smc[];
@@ -57,24 +68,22 @@ gqa_prefill_sparse_grouped_tc_kernel(
     auto* const s_buf_base = reinterpret_cast<uint16_t*>(smc + S::k_buf_off);
     auto* const s_k = s_buf_base;
     auto* const u_list = reinterpret_cast<uint32_t*>(smc + S::k_ulist_off);
-    auto* const s_bkt = reinterpret_cast<uint32_t*>(smc + S::k_bkt_off);
+    auto* const s_count = reinterpret_cast<uint32_t*>(smc + S::k_count_off);
 
     auto* const htbl = reinterpret_cast<uint32_t*>(s_buf_base);
 #pragma unroll
     for (int i = tid; i < 4096; i += k_pf_nt) htbl[i] = 0xFFFFFFFFu;
-    if (tid < 11) s_bkt[tid] = 0u;
+    if (tid == 0) *s_count = 0u;
     __syncthreads();
 
     if (warp < n_q) {
         const int qi = qi_base + warp;
-        const int32_t* const row =
-            (remapped_blocks != nullptr)
-                ? (remapped_blocks + static_cast<std::size_t>(qi - qi_offset) * top_blocks)
-                : (selected_blocks + static_cast<std::size_t>(qi) * top_blocks);
+        const int32_t* const row = selected_blocks + static_cast<std::size_t>(qi) * top_blocks;
         const uint32_t bit = 1u << warp;
         for (int b_ord = lane; b_ord < top_blocks; b_ord += 32) {
             const int blk = row[b_ord];
-            if (blk < 0) continue;
+            if (blk < 0 || (blk_to_slot != nullptr &&
+                            blk >= (kv_len + compress_ratio - 1) / compress_ratio)) continue;
             const uint32_t tag = static_cast<uint32_t>(blk) << 4;
             uint32_t slot = (static_cast<uint32_t>(blk) * 2654435761u) >> 20;
             while (true) {
@@ -90,53 +99,65 @@ gqa_prefill_sparse_grouped_tc_kernel(
     }
     __syncthreads();
 
-    uint32_t c0 = 0u, c1 = 0u, c2 = 0u, c3 = 0u, c4 = 0u;
-#pragma unroll 4
     for (int i = tid; i < 4096; i += k_pf_nt) {
         const uint32_t val = htbl[i];
-        if (val != 0xFFFFFFFFu) {
-            const uint32_t m = val & 0xFu;
-            const int b = (__popc(m) >= 2) ? 0 : __ffs(m);
-            c0 += (b == 0);
-            c1 += (b == 1);
-            c2 += (b == 2);
-            c3 += (b == 3);
-            c4 += (b == 4);
+        const uint32_t valid = __ballot_sync(0xFFFFFFFFu, val != 0xFFFFFFFFu);
+        if (valid != 0u) {
+            uint32_t base = 0u;
+            if (lane == 0) base = atomicAdd(s_count, static_cast<uint32_t>(__popc(valid)));
+            base = __shfl_sync(0xFFFFFFFFu, base, 0);
+            if (val != 0xFFFFFFFFu) {
+                const uint32_t rank = __popc(valid & ((1u << lane) - 1u));
+                u_list[base + rank] = val;
+            }
         }
-    }
-    auto reduce_add_bkt = [&](uint32_t c, int b) {
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) c += __shfl_xor_sync(0xFFFFFFFFu, c, off);
-        if (lane == 0 && c != 0u) atomicAdd(&s_bkt[b], c);
-    };
-    reduce_add_bkt(c0, 0);
-    reduce_add_bkt(c1, 1);
-    reduce_add_bkt(c2, 2);
-    reduce_add_bkt(c3, 3);
-    reduce_add_bkt(c4, 4);
-    __syncthreads();
-
-    if (tid == 0) {
-        uint32_t acc = 0u;
-#pragma unroll
-        for (int b = 0; b < 5; ++b) {
-            s_bkt[5 + b] = acc;
-            acc += s_bkt[b];
-        }
-        s_bkt[10] = acc;
     }
     __syncthreads();
 
-    const int n_unique = static_cast<int>(s_bkt[10]);
-#pragma unroll 4
-    for (int i = tid; i < 4096; i += k_pf_nt) {
-        const uint32_t val = htbl[i];
-        if (val != 0xFFFFFFFFu) {
-            const uint32_t m = val & 0xFu;
-            const int b = (__popc(m) >= 2) ? 0 : __ffs(m);
-            const uint32_t pos = atomicAdd(&s_bkt[5 + b], 1u);
-            if (pos < 2048u) u_list[pos] = val;
+    const int n_unique = static_cast<int>(*s_count);
+    int padded = 32;
+    while (padded < n_unique) padded <<= 1;
+    auto* const keys = reinterpret_cast<uint64_t*>(s_buf_base);
+    for (int i = tid; i < padded; i += k_pf_nt) {
+        uint64_t key = ~uint64_t{0};
+        if (i < n_unique) {
+            const uint32_t val = u_list[i];
+            const uint32_t mask = val & 0xFu;
+            const uint32_t bucket = __popc(mask) >= 2 ? 0u : static_cast<uint32_t>(__ffs(mask));
+            key = (static_cast<uint64_t>(bucket) << 32) | val;
         }
+#pragma unroll
+        for (int size = 2; size <= 32; size <<= 1) {
+            key = warp_bitonic_merge(key, i, size, size >> 1);
+        }
+        keys[i] = key;
+    }
+    __syncthreads();
+    for (int size = 64; size <= padded; size <<= 1) {
+        for (int stride = size >> 1; stride >= 32; stride >>= 1) {
+            for (int i = tid; i < padded; i += k_pf_nt) {
+                const int j = i ^ stride;
+                if (j > i) {
+                    const uint64_t a = keys[i];
+                    const uint64_t b = keys[j];
+                    if ((a > b) == ((i & size) == 0)) {
+                        keys[i] = b;
+                        keys[j] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        for (int i = tid; i < padded; i += k_pf_nt) {
+            keys[i] = warp_bitonic_merge(keys[i], i, size, 16);
+        }
+        __syncthreads();
+    }
+    for (int i = tid; i < n_unique; i += k_pf_nt) {
+        const uint32_t val = static_cast<uint32_t>(keys[i]);
+        const uint32_t blk = val >> 4;
+        const uint32_t slot = blk_to_slot != nullptr ? static_cast<uint32_t>(blk_to_slot[blk]) : blk;
+        u_list[i] = (slot << 4) | (val & 0xFu);
     }
     __syncthreads();
 
@@ -840,7 +861,7 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
     const void* __restrict__ v_win, int q_heads, int kv_heads, int cache_kv_heads, int qi_offset,
     int pos0, int total_tokens, int kv_len, const int32_t* __restrict__ selected_blocks,
     int top_blocks, int compress_ratio, float scale_log2e, uint16_t* __restrict__ out,
-    const int32_t* __restrict__ remapped_blocks, const int32_t* __restrict__ blk_to_slot,
+    const int32_t* __restrict__ blk_to_slot,
     int kv_head_offset, const int32_t* __restrict__ block_table, int max_pages) {
     using S = GqaSparseGroupedU8Smem<Tag::k_is_seal>;
     extern __shared__ __align__(128) char smc[];
@@ -865,7 +886,8 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
 
     const int cr_shift = __ffs(compress_ratio) - 1;
     const int cr_mask = compress_ratio - 1;
-    const int max_bm_blks = min(k_pf_u8_max_bm_blocks, ((kv_len + cr_mask) >> cr_shift) + 1);
+    const int max_bm_blks = min(k_pf_u8_max_bm_blocks,
+                                ((kv_len + cr_mask) >> cr_shift) + (blk_to_slot == nullptr ? 1 : 0));
     const int n_words = (max_bm_blks + 3) >> 2;
 
     auto* const bitmap = reinterpret_cast<uint32_t*>(s_k);
@@ -875,10 +897,7 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
 
     if (warp < n_q) {
         const int qi = qi_base + warp;
-        const int32_t* const row =
-            (remapped_blocks != nullptr)
-                ? (remapped_blocks + static_cast<std::size_t>(qi - qi_offset) * top_blocks)
-                : (selected_blocks + static_cast<std::size_t>(qi) * top_blocks);
+        const int32_t* const row = selected_blocks + static_cast<std::size_t>(qi) * top_blocks;
         const uint32_t bit = 1u << warp;
         for (int b_ord = lane; b_ord < top_blocks; b_ord += 32) {
             const int blk = row[b_ord];
@@ -933,6 +952,14 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
     }
 
     const int n_unique = static_cast<int>(min(s_bkt[16], static_cast<uint32_t>(k_pf_u8_max_unique)));
+    if (blk_to_slot != nullptr) {
+        for (int i = tid; i < n_unique; i += k_pf_u8_nt) {
+            const uint32_t val = u_list[i];
+            const uint32_t slot = static_cast<uint32_t>(blk_to_slot[val >> 8]);
+            u_list[i] = (slot << 8) | (val & 0xFFu);
+        }
+        __syncthreads();
+    }
 
     {
         const int g_pro = kv_head_offset + cache_g;
@@ -1449,7 +1476,7 @@ void run_gqa_prefill_sparse_impl(const GqaPrefill& args, int dense_tokens, int s
                 args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads,
                 args.shape.kv_heads, dense_tokens, args.pos0, args.tokens, kv_len,
                 args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
-                static_cast<uint16_t*>(args.out), nullptr, nullptr, 0, args.block_table,
+                static_cast<uint16_t*>(args.out), nullptr, 0, args.block_table,
                 args.max_pages);
         CUDA_CHECK(cudaGetLastError());
     } else if (can_group_sparse(args)) {
@@ -1466,7 +1493,7 @@ void run_gqa_prefill_sparse_impl(const GqaPrefill& args, int dense_tokens, int s
                 args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads,
                 args.shape.kv_heads, dense_tokens, args.pos0, args.pos_dev, args.tokens, kv_len,
                 args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
-                static_cast<uint16_t*>(args.out), nullptr, nullptr, 0, args.block_table,
+                static_cast<uint16_t*>(args.out), nullptr, 0, args.block_table,
                 args.max_pages);
         CUDA_CHECK(cudaGetLastError());
     } else {
@@ -1506,8 +1533,7 @@ void launch_gqa_prefill_sparse(const GqaPrefill& args, bool rotate_q_out, int de
 void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const uint16_t* k_bf16,
                                                 const uint16_t* v_bf16, int out_kv_heads,
                                                 int kv_len, int gate_hs, int gate_rs,
-                                                float scale_log2e, const int32_t* d_remap,
-                                                const int32_t* d_b2s, int g_offset,
+                                                float scale_log2e, const int32_t* d_b2s, int g_offset,
                                                 cudaStream_t stream) {
     const int q_groups = (args.shape.gqa() + 7) / 8;
     if (can_group_sparse_u8(args, kv_len)) {
@@ -1524,7 +1550,7 @@ void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const ui
                 gate_hs, gate_rs, k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr, nullptr,
                 args.shape.q_heads, args.shape.kv_heads, out_kv_heads, 0, args.pos0, args.tokens,
                 kv_len, args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
-                static_cast<uint16_t*>(args.out), d_remap, d_b2s, g_offset, nullptr, 0);
+                static_cast<uint16_t*>(args.out), d_b2s, g_offset, nullptr, 0);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -1540,7 +1566,7 @@ void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const ui
             gate_rs, k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr, nullptr,
             args.shape.q_heads, args.shape.kv_heads, out_kv_heads, 0, args.pos0, nullptr,
             args.tokens, kv_len, args.selected_blocks, args.top_blocks, args.compress_ratio,
-            scale_log2e, static_cast<uint16_t*>(args.out), d_remap, d_b2s, g_offset, nullptr, 0);
+            scale_log2e, static_cast<uint16_t*>(args.out), d_b2s, g_offset, nullptr, 0);
     CUDA_CHECK(cudaGetLastError());
 }
 

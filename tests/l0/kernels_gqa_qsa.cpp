@@ -512,6 +512,39 @@ void check_sparse_prefill_vs_decode(const GpuContext& gpu, kv::Format fmt, int t
     pre.tokens = tokens; pre.pos0 = pos0; pre.kv_len = total_ctx; pre.selected_blocks = d_sel.get();
     pre.top_blocks = top_blocks; pre.compress_ratio = k_qsa_r; pre.budget_tokens = budget;
     pre.out = d_out_pre.get(); pre.shape = k_shape;
+    const std::size_t unpack_bytes = kv::is_sealed(fmt) && total_ctx > 16384
+        ? std::size_t{64} << 20 : 0;
+    DeviceArray<uint8_t> d_unpack(unpack_bytes);
+    if (unpack_bytes > 0) {
+        pre.scratch = d_unpack.get();
+        pre.scratch_bytes = unpack_bytes;
+    }
+    DeviceArray<int64_t> d_pos(std::vector<int64_t>{pos0});
+    auto reversed = sel_blocks;
+    for (int token = 0; token < tokens; ++token) {
+        auto row = reversed.begin() + static_cast<std::size_t>(token) * top_blocks;
+        std::reverse(row, row + top_blocks);
+    }
+    for (bool device_position : {false, true}) {
+        pre.pos_dev = device_position ? d_pos.get() : nullptr;
+        pre.pos0 = device_position ? 0 : pos0;
+        d_sel.upload(sel_blocks);
+        attn::gqa_prefill(pre, gpu.stream.get());
+        gpu.sync();
+        const auto first = d_out_pre.download();
+        for (int repeat = 0; repeat < 5; ++repeat) {
+            attn::gqa_prefill(pre, gpu.stream.get());
+            gpu.sync();
+            SEPPIA_TEST_CHECK(d_out_pre.download() == first);
+        }
+        d_sel.upload(reversed);
+        attn::gqa_prefill(pre, gpu.stream.get());
+        gpu.sync();
+        SEPPIA_TEST_CHECK(d_out_pre.download() == first);
+    }
+    pre.pos_dev = nullptr;
+    pre.pos0 = pos0;
+    d_sel.upload(sel_blocks);
     attn::gqa_prefill(pre, gpu.stream.get());
 
     const std::size_t dec_ws = attn::gqa_decode_scratch_bytes(8, k_shape);
@@ -1893,11 +1926,13 @@ int main(int argc, char** argv) {
         }
         test_gqa_seal_long_sparse_unpack(gpu, kv::Format::seal2, 17000, 306);
         test_gqa_seal_long_sparse_unpack(gpu, kv::Format::seal4, 17000, 307);
+        test_gqa_seal_long_sparse_unpack(gpu, kv::Format::seal42, 17000, 317);
+        test_gqa_seal_long_sparse_unpack(gpu, kv::Format::seal3, 17000, 318);
         test_gqa_sparse_prod_budget(gpu, kv::Format::bf16, 8448, 8192, true, 308);
         test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 8448, 8192, true, 309);
         test_gqa_sparse_prod_budget(gpu, kv::Format::int8, 8448, 8192, true, 314);
         test_gqa_sparse_prod_budget(gpu, kv::Format::bf16, 2176, 1920, false, 310);
-        test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 2176, 1920, false, 311);
+        test_gqa_sparse_prod_budget(gpu, kv::Format::fp8, 2179, 1920, false, 311);
         test_gqa_sparse_prod_budget(gpu, kv::Format::int8, 2176, 1920, false, 315);
         test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal2, 401);
         test_gqa_seal_chunked_and_multiturn(gpu, kv::Format::seal3, 402);
