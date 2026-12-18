@@ -225,7 +225,7 @@ gemv_silu_q8_dp4a_1row_kernel(weights::Dense w, const int32_t* __restrict__ q8_q
     }
     __syncthreads();
     if (tid == 0) {
-        sm_is_last = (atom_add_acq_rel_gpu(split_done + tile32, 1u) == 31u);
+        sm_is_last = (splitk_arrive_last_u32(split_done, tile32, 32) != 0u);
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -237,8 +237,6 @@ gemv_silu_q8_dp4a_1row_kernel(weights::Dense w, const int32_t* __restrict__ q8_q
         const std::size_t blk = static_cast<std::size_t>(warp) * silu_nblocks + tile32;
         emit_q8_blk_warp32(bf_bits, q8_qs_out, q8_ds_out, blk, lane);
     }
-    __syncthreads();
-    if (tid == 0) split_done[tile32] = 0u;
 }
 
 template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
@@ -344,7 +342,7 @@ void launch_silu_q8(const weights::Dense& w, const Q8ScratchDev& q8_in,
 }
 
 template <weights::DenseFormat Fmt, int M, int Block, l2::Evict Evict>
-__global__ void __launch_bounds__(Block, (Block <= 256) ? 4 : 2)
+__global__ void __launch_bounds__(Block, (Block <= 256 && M <= 2) ? 4 : 2)
 gemv_silu_native_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scales,
                         const int32_t* __restrict__ row_map, int cols,
                         const __nv_bfloat16* __restrict__ x, uint16_t* __restrict__ silu_bf16_out,
@@ -359,7 +357,7 @@ gemv_silu_native_kernel(const uint8_t* __restrict__ w, const float* __restrict__
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int row = static_cast<int>(blockIdx.x);
-    const int phys_row = (row_map != nullptr) ? __ldg(row_map + row) : row;
+    const int phys_row = (row_map != nullptr) ? ld_ro_weight_i32(row_map + row) : row;
     const std::size_t row_bytes = static_cast<std::size_t>(cols) * k_elem_bytes;
     const uint8_t* wr = w + static_cast<std::size_t>(phys_row) * row_bytes;
     const int total_u4 = cols / k_epc;
@@ -380,6 +378,19 @@ gemv_silu_native_kernel(const uint8_t* __restrict__ w, const float* __restrict__
         pdl_wait_fenced(zero_opaque);
         accum_native_u4_m<Fmt, M>(w0, x, cols, tid * k_epc, acc);
         accum_native_u4_m<Fmt, M>(w1, x, cols, (tid + Block) * k_epc, acc);
+    } else if (total_u4 == 4 * Block) {
+        uint4 r0 = l2::ld_stream_256b<Evict>(wr + static_cast<std::size_t>(tid) * 16, wpol);
+        uint4 r1 =
+            l2::ld_stream_256b<Evict>(wr + static_cast<std::size_t>(tid + Block) * 16, wpol);
+        pdl_wait_fenced(zero_opaque);
+        const uint4 w0 = r0;
+        r0 = l2::ld_stream_256b<Evict>(wr + static_cast<std::size_t>(tid + 2 * Block) * 16, wpol);
+        accum_native_u4_m<Fmt, M>(w0, x, cols, tid * k_epc, acc);
+        const uint4 w1 = r1;
+        r1 = l2::ld_stream_256b<Evict>(wr + static_cast<std::size_t>(tid + 3 * Block) * 16, wpol);
+        accum_native_u4_m<Fmt, M>(w1, x, cols, (tid + Block) * k_epc, acc);
+        accum_native_u4_m<Fmt, M>(r0, x, cols, (tid + 2 * Block) * k_epc, acc);
+        accum_native_u4_m<Fmt, M>(r1, x, cols, (tid + 3 * Block) * k_epc, acc);
     } else {
         uint4 r0 = (tid < total_u4)
                        ? l2::ld_stream_256b<Evict>(wr + static_cast<std::size_t>(tid) * 16, wpol)
@@ -445,12 +456,22 @@ void launch_silu_native_block(const weights::Dense& w, const __nv_bfloat16* x,
 
 }  // namespace
 
-bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows) noexcept {
-    if (is_native_format(w.format)) {
-        return m >= 1 && m <= k_max_decode_m && native_fused_weight_ok(w, true) && silu_rows > 0 &&
-               tail_rows >= 0 && (silu_rows + tail_rows) == w.rows;
+bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows,
+                      bool require_q8_out) noexcept {
+    if (w.format == weights::DenseFormat::fp8) {
+        return !require_q8_out && supports_fp8_a16(w, m) && silu_rows > 0 && tail_rows >= 0 &&
+               (silu_rows + tail_rows) == w.rows;
     }
-    if (m > k_max_decode_m || !can_prepare_q8_1(w, m)) return false;
+    if (is_native_format(w.format)) {
+        return !require_q8_out && m >= 1 && m <= k_max_batch_decode_m &&
+               native_fused_weight_ok(w, true) && silu_rows > 0 && tail_rows >= 0 &&
+               (silu_rows + tail_rows) == w.rows;
+    }
+    const bool is_s8tc = (w.layout == weights::DenseLayout::s8tc_16x32 &&
+                          s8tc_supports_format(w.format) && w.row_map == nullptr);
+    if ((!is_s8tc && m > k_max_decode_m) || m > k_max_batch_decode_m || !can_prepare_q8_1(w, m)) {
+        return false;
+    }
     if (silu_rows <= 0 || (silu_rows & 31) != 0 || (silu_rows >> 5) > k_q8_max_blocks) {
         return false;
     }
@@ -467,6 +488,13 @@ void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(silu_bf16_out);
+    if (w.format == weights::DenseFormat::fp8 && w.layout == weights::DenseLayout::row_major) {
+        SEPPIA_CHECK(x_bf16 != nullptr && out_u16 != nullptr,
+                     "dense::gemv_silu_q8: fp8 format requires x_bf16 and silu_bf16_out");
+        fp8_a16_silu_tail(x_bf16, m, w, spec, silu_bf16_out, tail_out, Fp8A16Workspace{}, facts,
+                          paths, stream);
+        return;
+    }
     if (is_native_format(w.format)) {
         SEPPIA_CHECK(x_bf16 != nullptr && out_u16 != nullptr,
                      "dense::gemv_silu_q8: native format requires x_bf16 and silu_bf16_out");
@@ -482,6 +510,19 @@ void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
                 } else {
                     launch_silu_native_block<k_f, k_m, 256, k_ev>(w, xp, out_u16, tail_out, spec,
                                                                   use_pdl, stream);
+                }
+            });
+            return;
+        }
+        if (w.format == weights::DenseFormat::bf16 && m <= 4 && w.rows >= 32 && w.rows <= 512) {
+            l2::dispatch_evict(use_l2, [&](auto ec) {
+                constexpr l2::Evict k_ev = std::decay_t<decltype(ec)>::value;
+                if (m == 3) {
+                    launch_silu_native_block<weights::DenseFormat::bf16, 3, 256, k_ev>(
+                        w, xp, out_u16, tail_out, spec, use_pdl, stream);
+                } else {
+                    launch_silu_native_block<weights::DenseFormat::bf16, 4, 256, k_ev>(
+                        w, xp, out_u16, tail_out, spec, use_pdl, stream);
                 }
             });
             return;

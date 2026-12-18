@@ -67,6 +67,16 @@ struct MoE {
                 float* conv_hist_f32 = nullptr, const std::uint8_t* tree_mask = nullptr,
                 const kernels::moe::Workspace& ws = {}) const;
 
+    bool can_prefill_routed(int tokens,
+                            const kernels::moe::cache::Table* cache = nullptr) const noexcept;
+
+    void prefill_routed(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
+                        Tensor<__nv_bfloat16> down_out, Tensor<float> wts_out,
+                        const kernels::moe::Workspace& ws = {},
+                        const kernels::moe::cache::Table* cache = nullptr,
+                        RouterScore score = RouterScore::sigmoid,
+                        const std::uint8_t* alt_bias_mask = nullptr) const;
+
     void prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
                  Tensor<__nv_bfloat16> out, const kernels::moe::Workspace& ws = {},
                  const kernels::moe::cache::Table* cache = nullptr,

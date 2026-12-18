@@ -21,7 +21,8 @@ quantize_q8_1_global_kernel(const uint16_t* __restrict__ src, int rows, Q8Block*
     const uint32_t gmask = 0xFu << ((tid & 31) & ~3);
     pdl_wait();
     for (int b = grp; b < k_blocks; b += 16) {
-        const uint4 v = load_ro_u4(src + static_cast<std::size_t>(r) * kCols + b * 32 + t * 8);
+        const uint4 v =
+            pdl_load_gpu_relaxed_u4(src + static_cast<std::size_t>(r) * kCols + b * 32 + t * 8);
         __nv_bfloat162 vm = __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.x)),
                                     __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.y)));
         vm = __hmax2(vm, __hmax2(__habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.z)),
@@ -82,7 +83,7 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
     const uint64_t pol = l2::policy<E>();
 
     auto load_slot = [&](int slot) {
-        const int e = load_ro_i32(idx + slot);
+        const int e = __ldg(idx + slot);
         const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
         return load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
     };
@@ -102,7 +103,9 @@ moe_down_kquant_m1_direct_kernel(const uint16_t* __restrict__ act, const int32_t
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-        if (l16 == 0) acc = __fadd_rn(acc, __fmul_rn(load_ro_f32(wts + slot), round_bf16(dot)));
+        if (l16 == 0) {
+            acc = __fadd_rn(acc, __fmul_rn(__ldg(wts + slot), round_bf16(dot)));
+        }
     }
     acc = __fadd_rn(acc, __shfl_xor_sync(0xFFFFFFFFu, acc, 16));
     if constexpr (kWarpsPerRow == 1) {
@@ -154,14 +157,14 @@ moe_down_q8_m1_fast_kernel(const uint16_t* __restrict__ act, const int32_t* __re
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
         const int slot = 2 * step + hw;
-        const int e = load_ro_i32(idx + slot);
+        const int e = pdl_load_gpu_relaxed_i32(idx + slot);
         const std::size_t row = static_cast<std::size_t>(e) * kH + row_off;
         pref[step] = load_sb256_raw_8l<k_fmt, E>(w + row * k_rb, sb, l8, pol);
     }
 
     pdl_wait();
     if (tid < k_topk) {
-        s_wts[tid] = load_ro_f32(wts + tid);
+        s_wts[tid] = pdl_load_gpu_relaxed_f32(wts + tid);
     }
     quantize_q8_1_coop<256, k_topk, kI, k_need_sum>(act, k_topk, q_qs, q_d, q_sum);
     __syncthreads();
@@ -750,7 +753,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
             dispatch_bool(use_2w, [&](auto w2_c) {
                 constexpr int k_wpr = std::decay_t<decltype(w2_c)>::value ? 2 : 1;
                 CUDA_CHECK(pdl_launch(moe_down_kquant_m1_direct_kernel<kH, kI, kF, kE, k_wpr>,
-                                      dim3(kH / 2), dim3(64 * k_wpr), 0, stream, enable_pdl,
+                                      dim3(kH / 2), dim3(64 * k_wpr), 0, stream, false,
                                       act_bf16, idx, wts, w, conv_w, conv_state, out_f32,
                                       conv_hist_f32));
             });
@@ -790,7 +793,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                                                         k_sp, kE>;
                     set_smem_carveout_once(k_fn, 100);
                     CUDA_CHECK(pdl_launch(k_fn, dim3(kH / 16, k_sp ? 2u : 1u), dim3(128), 0,
-                                          stream, enable_pdl, q8_qs, q8_ds, idx, wts, w, m, conv_w,
+                                          stream, false, q8_qs, q8_ds, idx, wts, w, m, conv_w,
                                           conv_state, out_f32, conv_hist_f32, active_tree_mask,
                                           split_p, ws.counters));
                 },
@@ -817,7 +820,7 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
                 CUDA_CHECK(pdl_launch(
                     moe_down_q8_multi_preq_kernel<kH, kI, kExperts, kF,
                                                   std::decay_t<decltype(tree_c)>::value, kE>,
-                    dim3(kH / 4), dim3(256), 0, stream, enable_pdl, q_act, idx, wts, w, m, conv_w,
+                    dim3(kH / 4), dim3(256), 0, stream, false, q_act, idx, wts, w, m, conv_w,
                     conv_state, out_f32, conv_hist_f32, active_tree_mask));
             });
         } else {

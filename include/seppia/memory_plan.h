@@ -18,6 +18,7 @@
 namespace seppia::gpu {
 
 inline constexpr std::size_t k_cublas_prewarm_bytes = std::size_t{180} << 20;
+inline constexpr std::size_t k_dense_fp8_repack_reserve_bytes = std::size_t{564} << 20;
 
 struct DeviceSnapshot {
     int device_id = 0;
@@ -69,6 +70,7 @@ struct ModelFootprint {
     std::vector<LayerExpertFootprint> moe_layers;
     std::array<KvFormatFootprint, kv::k_format_count> kv_by_format{};
     kv::Format default_kv_format = kv::Format::fp8;
+    bool prefer_default_kv_format = false;
     std::array<kv::Format, kv::k_format_count> kv_fallback{};
     bool has_slot_checkpoints = false;
     std::size_t bytes_per_slot_state = 0;
@@ -77,6 +79,10 @@ struct ModelFootprint {
     std::size_t decode_scratch_bytes = 0;
     std::size_t graph_overhead_bytes = 0;
     std::size_t vmm_plane_overhead_per_layer_bytes = 0;
+    bool has_lowbit_gguf_dense = false;
+    bool has_gguf_quant_dense = false;
+    std::size_t dense_fp8_repack_delta_bytes = 0;
+    bool supports_nvme_experts = false;
 };
 
 struct PlanRequest {
@@ -96,6 +102,9 @@ struct PlanRequest {
     std::optional<bool> is_embed_host;
     VisionMode vision_mode = VisionMode::off;
     bool has_drafter = false;
+    DenseRepackMode dense_repack = DenseRepackMode::auto_pick;
+    PleIoPreference ple_io = PleIoPreference::auto_pick;
+    std::optional<std::size_t> ple_cache_bytes;
     std::vector<int> peer_gpu_ids;
     std::vector<std::pair<int, std::size_t>> reclaim_bytes;
 };
@@ -127,11 +136,15 @@ struct MemoryPlan {
     std::string reject_reason;
     kv::Format resolved_kv_format = kv::Format::fp8;
     bool is_embed_host = false;
+    bool dense_fp8_repack = false;
+    std::size_t dense_fp8_repack_bytes = 0;
     VisionMode vision_mode = VisionMode::off;
     int fitted_ctx_tokens = 0;
     std::vector<CardAllocation> cards;
     std::vector<LayerExpertPlan> expert_layers;
     std::size_t expert_ram_bytes = 0;
+    PleIoPreference resolved_ple_io = PleIoPreference::auto_pick;
+    std::size_t ple_host_ram_bytes = 0;
     int kv_reserved_pages = 0;
     int kv_initial_mapped_pages = 0;
     int kv_floor_pages = 0;

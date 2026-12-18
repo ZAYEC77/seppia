@@ -21,6 +21,7 @@
 #include <cstring>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -32,6 +33,16 @@ inline bool is_stop_token(int32_t tok, std::span<const int32_t> stop_ids) noexce
         if (tok == s) return true;
     }
     return false;
+}
+
+inline void validate_sampled_token(int32_t token_id, int vocab_size) {
+    if (token_id < 0 || token_id >= vocab_size) {
+        throw std::runtime_error("invalid_logits");
+    }
+}
+
+inline void validate_sampled_tokens(std::span<const int32_t> tokens, int vocab_size) {
+    for (int32_t token_id : tokens) validate_sampled_token(token_id, vocab_size);
 }
 
 inline kernels::head::SamplingParams to_sampling_params(const Sampling& s) noexcept {
@@ -59,9 +70,11 @@ inline int clip_constrained_draft(TokenConstraint* constraint,
     };
     const int mark = constraint->checkpoint();
     const RollbackGuard rollback_guard{constraint, mark};
+    const bool was_active = constraint->is_active();
     int valid_tokens = 0;
     for (int32_t token_id : draft_tokens) {
         if (!constraint->try_accept(token_id)) break;
+        if (!was_active && constraint->is_active()) break;
         ++valid_tokens;
     }
     return valid_tokens;
@@ -107,6 +120,42 @@ struct WideVerifyPolicy {
 
 static_assert(std::is_trivially_copyable_v<WideVerifyPolicy>);
 static_assert(!std::is_polymorphic_v<WideVerifyPolicy>);
+
+struct SoloConstraintGate {
+    bool constrain_round = false;
+    bool may_activate_wide = false;
+    bool may_activate_cascade = false;
+    bool may_activate_mega = false;
+    bool allow_wide = false;
+    bool allow_cascade = false;
+    bool allow_mega = false;
+    int rem_force = -1;
+    int rem_spec = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<SoloConstraintGate>);
+static_assert(!std::is_polymorphic_v<SoloConstraintGate>);
+
+inline SoloConstraintGate eval_solo_constraint_gate(const TokenConstraint* constraint, int rem_gen,
+                                                    int tree_m, int min_wide_draft_tokens,
+                                                    int cascade_bucket_rows) noexcept {
+    SoloConstraintGate g{};
+    g.rem_force = constraint != nullptr ? constraint->remaining_before_forced_close() : -1;
+    g.rem_spec = (g.rem_force >= 0) ? std::min(rem_gen, g.rem_force) : rem_gen;
+    g.constrain_round = (constraint != nullptr && constraint->is_active());
+    if (g.constrain_round) return g;
+    g.may_activate_wide =
+        constraint != nullptr && constraint->may_activate_within(min_wide_draft_tokens);
+    g.may_activate_cascade =
+        constraint != nullptr &&
+        constraint->may_activate_within(std::max(1, cascade_bucket_rows - 1));
+    g.may_activate_mega =
+        constraint != nullptr && constraint->may_activate_within(std::max(1, tree_m - 1));
+    g.allow_wide = !g.may_activate_wide && g.rem_spec > min_wide_draft_tokens;
+    g.allow_cascade = !g.may_activate_cascade && g.rem_spec >= cascade_bucket_rows;
+    g.allow_mega = !g.may_activate_mega && g.rem_spec >= tree_m;
+    return g;
+}
 
 inline bool match_wide_slice(std::span<const int32_t> target_tokens,
                              std::span<const int32_t> batch_tokens, int off, int& acc_out,
@@ -196,6 +245,13 @@ class SuffixHybridMixin : public Base {
 
     void on_wide_round(int proposed_tokens, int accepted_tokens) noexcept override {
         aimd_.on_round(proposed_tokens, accepted_tokens);
+    }
+
+    int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset, float temperature,
+                             uint64_t seed, std::span<int32_t> out_tokens,
+                             std::span<float> out_confs, Stream stream) override {
+        return inner_.cascade_draft_tokens(anchor_token, base_pos, rope_offset, temperature, seed,
+                                           out_tokens, out_confs, stream);
     }
 
     void reset(Stream stream) override {
@@ -316,6 +372,11 @@ class SuffixHybridMixin : public Base {
                            int slot_stride_tokens, Stream stream) override {
         inner_.propose_slots_end(handle, out_tokens, out_confs, out_counts, slot_stride_tokens,
                                  stream);
+    }
+
+    void consume_pending_device_draft(const draft::BatchProposeHandle& handle,
+                                      Stream stream) override {
+        inner_.consume_pending_device_draft(handle, stream);
     }
 
     void propose_slots(draft::Source source, std::span<const draft::ProposeSlot> slots,

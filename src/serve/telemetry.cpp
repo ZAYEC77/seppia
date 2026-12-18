@@ -85,7 +85,7 @@ const NvmlApi& nvml_api() noexcept {
     static const std::unique_ptr<NvmlApi> api = [] {
         auto ptr = std::make_unique<NvmlApi>();
         NvmlApi& out = *ptr;
-        void* lib = os::open_library({"libnvidia-ml.so.1", "libnvidia-ml.so", "nvml.dll"});
+        void* lib = os::load_nvml_library();
         if (!lib) {
             warn_nvml_unavailable();
             return ptr;

@@ -747,10 +747,9 @@ __device__ __forceinline__ void mma_q5k_smem_block_tiled(
                     ? static_cast<uint32_t>(__ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + t))
                     : 0u;
             const uint32_t x1 =
-                (mr < m_rem)
-                    ? static_cast<uint32_t>(
-                          __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
-                    : 0u;
+                (mr < m_rem) ? static_cast<uint32_t>(
+                                   __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
+                             : 0u;
             int32_t d_int[4] = {0, 0, 0, 0};
             mma_m16n8k32_s8(d_int, a_op, x0, x1);
             const float2 xd0 = (m0 < m_rem) ? __ldg(q8_ds + m0 * nblocks + blk_base + sb)
@@ -812,14 +811,15 @@ __device__ __forceinline__ void mma_q6k_smem_block_tiled(
             const int mr = m_off + rg;
             const int m0 = m_off + 2 * t;
             const int m1 = m0 + 1;
-            const float xd0 = (m0 < m_rem) ? __ldg(q8_ds + m0 * nblocks + blk_base + sb).x : 0.0f;
-            const float xd1 = (m1 < m_rem) ? __ldg(q8_ds + m1 * nblocks + blk_base + sb).x : 0.0f;
+            const float xd0 =
+                (m0 < m_rem) ? __ldg(q8_ds + m0 * nblocks + blk_base + sb).x : 0.0f;
+            const float xd1 =
+                (m1 < m_rem) ? __ldg(q8_ds + m1 * nblocks + blk_base + sb).x : 0.0f;
             {
                 const uint32_t bx =
-                    (mr < m_rem)
-                        ? static_cast<uint32_t>(
-                              __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + t))
-                        : 0u;
+                    (mr < m_rem) ? static_cast<uint32_t>(
+                                       __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + t))
+                                 : 0u;
                 int32_t d_int[4] = {0, 0, 0, 0};
                 mma_m16n8k32_s8(d_int, a_op0, bx, 0u);
                 acc[mt][0] = fmaf(dsa0 * xd0, static_cast<float>(d_int[0]), acc[mt][0]);
@@ -829,10 +829,9 @@ __device__ __forceinline__ void mma_q6k_smem_block_tiled(
             }
             {
                 const uint32_t bx =
-                    (mr < m_rem)
-                        ? static_cast<uint32_t>(
-                              __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
-                        : 0u;
+                    (mr < m_rem) ? static_cast<uint32_t>(
+                                       __ldg(q8_qs + (mr * nblocks + blk_base + sb) * 8 + 4 + t))
+                                 : 0u;
                 int32_t d_int[4] = {0, 0, 0, 0};
                 mma_m16n8k32_s8(d_int, a_op1, bx, 0u);
                 acc[mt][0] = fmaf(dsa1 * xd0, static_cast<float>(d_int[0]), acc[mt][0]);

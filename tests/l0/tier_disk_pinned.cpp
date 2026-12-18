@@ -277,7 +277,7 @@ int main() {
             SEPPIA_TEST_CHECK(store == nullptr);
             SEPPIA_TEST_EQ(test::perf_engine_note_count("tier_host_disabled"), std::size_t{1});
             SEPPIA_TEST_CHECK(
-                test::perf_engine_note_reason("tier_host_disabled").find("exceeds available host RAM") !=
+                test::perf_engine_note_reason("tier_host_disabled").find("safe host pin budget is 0") !=
                 std::string::npos);
         }
 
@@ -292,6 +292,61 @@ int main() {
             SEPPIA_TEST_CHECK(store != nullptr);
             SEPPIA_TEST_CHECK(!store->stats().host.has_value());
             SEPPIA_TEST_EQ(test::perf_engine_note_count("tier_host_disabled"), std::size_t{1});
+        }
+
+        {
+            const fs::path spill_dir = dir / "host_spill_exception";
+            tier::Settings spill_cfg{};
+            spill_cfg.host_mode = tier::HostMode::fixed_bytes;
+            spill_cfg.host_budget_bytes = k_total_bytes + 4096;
+            spill_cfg.disk_dir = spill_dir;
+            spill_cfg.disk_budget_bytes = std::size_t{64} << 20;
+
+            auto store = tier::make(spill_cfg, fp, k_total_bytes);
+            SEPPIA_TEST_CHECK(store != nullptr);
+
+            bool threw = false;
+            try {
+                (void)store->park_chunked(
+                    tier::Entry{{1, 2, 3}, {}, {}, false}, k_total_bytes,
+                    [](std::size_t, std::size_t, std::byte*, bool, Stream) -> bool {
+                        throw std::runtime_error("injected write_chunk failure");
+                    },
+                    stream.get());
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            SEPPIA_TEST_CHECK(threw);
+            SEPPIA_TEST_EQ(store->stats().host->slots_used, 0);
+            SEPPIA_TEST_EQ(store->stats().host->used_bytes, std::size_t{0});
+
+            const auto id1 =
+                store->park(tier::Entry{{10, 11, 12, 13}, {}, {}, false}, src_spans, stream.get());
+            SEPPIA_TEST_CHECK(id1.has_value());
+            SEPPIA_TEST_EQ(store->stats().host->slots_used, 1);
+            SEPPIA_TEST_EQ(store->stats().disk->slots_used, 0);
+
+            const auto id2 =
+                store->park(tier::Entry{{20, 21, 22, 23}, {}, {}, false}, src_spans, stream.get());
+            SEPPIA_TEST_CHECK(id2.has_value());
+            SEPPIA_TEST_EQ(store->stats().host->slots_used, 1);
+            SEPPIA_TEST_EQ(store->stats().disk->slots_used, 1);
+
+            const auto spilled =
+                store->find_prefix(std::vector<int32_t>{10, 11, 12, 13, 14}, 3);
+            SEPPIA_TEST_CHECK(spilled.has_value());
+            SEPPIA_TEST_CHECK(spilled->resident == tier::Location::disk);
+            dev_dst_c.zero_async(stream.get());
+            dev_dst_s.zero_async(stream.get());
+            SEPPIA_TEST_CHECK(store->restore(spilled->id, dst_spans, stream.get()));
+            verify_dst();
+
+            SEPPIA_TEST_CHECK(store->flush_to_disk() >= std::size_t{1});
+            store->clear(tier::TierMask::l2_ram);
+            SEPPIA_TEST_EQ(store->stats().host->slots_used, 0);
+            SEPPIA_TEST_CHECK(store->stats().disk->slots_used >= 1);
+            store->clear(tier::TierMask::l3_disk);
+            SEPPIA_TEST_EQ(store->stats().disk->slots_used, 0);
         }
     });
 }

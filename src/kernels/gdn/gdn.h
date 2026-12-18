@@ -161,6 +161,23 @@ bool recurrent_step_deferred_norm_gated_q8(
     float* q8_ds, int32_t* head_counters, int tokens, const TreeSpec* tree_spec,
     cudaStream_t stream, int ba_stride = 0);
 
+struct DeferredBanks {
+    float* conv_state[2] = {nullptr, nullptr};
+    __nv_bfloat16* qkv_conv[2] = {nullptr, nullptr};
+    __nv_bfloat16* conv_in[2] = {nullptr, nullptr};
+    __nv_bfloat16* a[2] = {nullptr, nullptr};
+    __nv_bfloat16* b[2] = {nullptr, nullptr};
+    int qkv_stride = 0;
+    int ba_stride = 0;
+    const int32_t* cur_bank_dev = nullptr;
+    const TreeCommit* prev_tree_commit = nullptr;
+    const int32_t* prev_slot_offsets = nullptr;
+    const int32_t* prev_slot_accepted = nullptr;
+    const SlotTreeCommit* prev_slot_commits = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<DeferredBanks>);
+static_assert(!std::is_polymorphic_v<DeferredBanks>);
+
 bool conv1d_recurrent_deferred_norm_gated_q8(
     const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
     const float* conv_state_in, __nv_bfloat16* qkv_conv_stash, __nv_bfloat16* conv_in_stash,
@@ -168,6 +185,13 @@ bool conv1d_recurrent_deferred_norm_gated_q8(
     bool a_is_neg_exp, const float* rec_state_in, const __nv_bfloat16* z, int z_stride,
     const float* norm_w, __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
     int tokens, const TreeSpec* tree_spec, cudaStream_t stream, int ba_stride = 0);
+
+bool conv1d_recurrent_deferred_norm_gated_q8(
+    const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
+    const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
+    bool a_is_neg_exp, float* rec_state, const __nv_bfloat16* z, int z_stride, const float* norm_w,
+    __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters, int tokens,
+    const TreeSpec* tree_spec, const DeferredBanks& banks, cudaStream_t stream, int ba_stride = 0);
 
 struct CommitLayerDesc {
     const __nv_bfloat16* qkv_conv = nullptr;
@@ -272,23 +296,62 @@ bool conv1d_recurrent_deferred_norm_gated_slots(
     int64_t rec_slot_stride_elems, const __nv_bfloat16* z, int z_stride, const float* norm_w,
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
     const SlotInput* slots_dev, int bucket_slots, int total_rows, cudaStream_t stream,
-    int ba_stride = 0);
+    int ba_stride = 0, const TreeSpec* slot_trees = nullptr);
+
+bool conv1d_recurrent_deferred_norm_gated_slots(
+    const Shape& shape, const __nv_bfloat16* qkv_raw, int qkv_stride, const float* conv_w,
+    int64_t conv_slot_stride_elems, const __nv_bfloat16* a, const __nv_bfloat16* b,
+    const float* a_log, const float* dt_bias, bool a_is_neg_exp, float* rec_state_base,
+    int64_t rec_slot_stride_elems, const __nv_bfloat16* z, int z_stride, const float* norm_w,
+    __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
+    const SlotInput* slots_dev, int bucket_slots, int total_rows, const DeferredBanks& banks,
+    cudaStream_t stream, int ba_stride = 0, const TreeSpec* slot_trees = nullptr);
 
 void commit_conv_all_layers_slots(const CommitLayerDesc* layers_dev, int num_layers, int channels,
                                   int conv_k, const SlotInput* slots_dev,
                                   const int32_t* slot_accepted_dev, int bucket_slots,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  const SlotTreeCommit* slot_commits_dev = nullptr);
 
 void commit_rec_all_layers_slots(const Shape& shape, const CommitLayerDesc* layers_dev,
                                  int num_layers, const SlotInput* slots_dev,
                                  const int32_t* slot_accepted_dev, int bucket_slots,
-                                 cudaStream_t stream);
+                                 cudaStream_t stream,
+                                 const SlotTreeCommit* slot_commits_dev = nullptr);
 
 void commit_all_layers_slots(const Shape& shape, const CommitLayerDesc* layers_dev, int num_layers,
                              const SlotInput* slots_dev, const int32_t* slot_accepted_dev,
-                             int bucket_slots, cudaStream_t stream);
+                             int bucket_slots, cudaStream_t stream,
+                             const SlotTreeCommit* slot_commits_dev = nullptr);
 
 [[nodiscard]] std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept;
+
+struct PrefillConvArgs {
+    const __nv_bfloat16* qkv = nullptr;
+    int qkv_stride = 0;
+    const float* conv_w = nullptr;
+    const float* conv_state_in = nullptr;
+    float* conv_state_out = nullptr;
+    const __nv_bfloat16* a = nullptr;
+    const __nv_bfloat16* b = nullptr;
+    int ba_stride = 0;
+    const float* a_log = nullptr;
+    const float* dt_bias = nullptr;
+    bool a_is_neg_exp = false;
+    const float* state_in = nullptr;
+    float* state_out = nullptr;
+    __nv_bfloat16* out = nullptr;
+    int tokens = 0;
+    int sms = 0;
+    void* workspace = nullptr;
+    std::size_t workspace_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<PrefillConvArgs>);
+static_assert(!std::is_polymorphic_v<PrefillConvArgs>);
+
+[[nodiscard]] std::size_t prefill_conv_workspace_bytes(const Shape& shape, int tokens) noexcept;
+
+void prefill_conv(const Shape& shape, const PrefillConvArgs& args, cudaStream_t stream);
 
 void prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
              const __nv_bfloat16* v, int q_stride, int k_stride, int v_stride, const float* g,
@@ -340,5 +403,15 @@ bool rms_norm_gated_sigmoid_strided_q8(const __nv_bfloat16* x, const __nv_bfloat
                                        int z_row_stride, const float* weight, int tokens,
                                        int v_heads, int head_dim, float eps, __nv_bfloat16* out,
                                        int32_t* q8_qs, float* q8_ds, cudaStream_t stream);
+
+void rms_norm_gated_sigmoid_quant_fp8(const __nv_bfloat16* x, const __nv_bfloat16* z,
+                                      int z_row_stride, const float* weight, int tokens,
+                                      int padded_tokens, int v_heads, int head_dim, float eps,
+                                      uint8_t* out_fp8, float* out_scales, cudaStream_t stream);
+
+void rms_norm_gated_sigmoid_quant_int8(const __nv_bfloat16* x, const __nv_bfloat16* z,
+                                       int z_row_stride, const float* weight, int tokens,
+                                       int v_heads, int head_dim, float eps, int8_t* out_i8,
+                                       float* out_scales, cudaStream_t stream);
 
 }  // namespace seppia::kernels::gdn

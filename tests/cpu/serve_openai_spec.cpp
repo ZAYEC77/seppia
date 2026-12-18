@@ -1,6 +1,7 @@
 #include "core/perf.h"
 #include "engine/fake.h"
 #include "inkling2_chat_fixture.h"
+#include "models/common/spec_helpers.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/chat.h"
 #include "serve/http.h"
@@ -344,8 +345,11 @@ void test_responses_and_anthropic_extensions() {
 
         const int32_t tok_a = fmt.tokenizer().encode("a", false)[0];
         const int32_t think_close = *fmt.tokenizer().token_id("</think>");
-        std::vector<int32_t> close_seq =
-            fmt.tokenizer().encode("\n\n" + std::string(text::k_default_thinking_close_note), false);
+        std::vector<int32_t> close_seq;
+        if (!text::k_default_thinking_close_note.empty()) {
+            close_seq = fmt.tokenizer().encode(
+                "\n\n" + std::string(text::k_default_thinking_close_note), false);
+        }
         close_seq.push_back(think_close);
         const int words = static_cast<int>((fmt.tokenizer().vocab_size() + 31) / 32);
         std::vector<uint32_t> mask(static_cast<std::size_t>(words), 0u);
@@ -944,9 +948,11 @@ class ConstraintDrivingEngine final : public Engine {
 void test_thinking_answer_reserve_and_loop_guard() {
     struct BudgetCase { int max_tok; std::optional<int> req; int reserve; int expect; };
     for (const BudgetCase& tc : {
-             BudgetCase{0, std::nullopt, 512, 0}, {1, std::nullopt, 512, 0}, {2, std::nullopt, 512, 1},
-             {32, std::nullopt, 512, 16}, {64, std::nullopt, 512, 32}, {128, std::nullopt, 512, 64},
-             {256, std::nullopt, 512, 171}, {1024, std::nullopt, 256, 768}, {1024, std::nullopt, 512, 683},
+             BudgetCase{0, std::nullopt, 512, 0}, {1, std::nullopt, 512, 0}, {2, std::nullopt, 512, 0},
+             {32, std::nullopt, 512, 0}, {64, std::nullopt, 512, 0}, {128, std::nullopt, 512, 0},
+             {256, std::nullopt, 512, 0}, {512, std::nullopt, 512, 0},
+             {1024, std::nullopt, 256, 768}, {1024, std::nullopt, 512, 683},
+             {2048, std::nullopt, 512, 1536}, {2048, std::nullopt, 0, 0},
              {4096, std::nullopt, 512, 3584}, {4096, std::nullopt, 2000, 2731}, {4096, std::nullopt, 0, 0},
              {256, 100, 512, 100}, {256, 256, 512, 0}, {256, 500, 512, 0}, {256, 0, 512, 0}, {256, -4, 512, 0},
          }) {
@@ -1004,17 +1010,18 @@ void test_thinking_answer_reserve_and_loop_guard() {
 
         struct ReqCase { const char* path; Json body; int expected_budget; };
         for (const ReqCase& tc : {
-                 ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 256}}), 171},
+                 ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 2048}}), 1536},
+                 ReqCase{"/v1/chat/completions", chat_req("qwen4-guard", "hi", {{"max_tokens", 1024}}), 683},
                  ReqCase{"/v1/chat/completions",
                          chat_req("qwen4-guard", "hi", {{"max_completion_tokens", 256}, {"thinking_budget_tokens", 5}}), 5},
                  ReqCase{"/v1/chat/completions",
                          chat_req("qwen4-guard", "hi", {{"max_tokens", 256}, {"enable_thinking", false}}), 0},
-                 ReqCase{"/v1/messages", chat_req("qwen4-guard", "hi", {{"max_tokens", 128}}), 64},
+                 ReqCase{"/v1/messages", chat_req("qwen4-guard", "hi", {{"max_tokens", 1024}}), 683},
                  ReqCase{"/v1/messages",
                          chat_req("qwen4-guard", "hi", {{"max_tokens", 128}, {"thinking", {{"type", "enabled"}, {"budget_tokens", 6}}}}), 6},
                  ReqCase{"/v1/messages",
                          chat_req("qwen4-guard", "hi", {{"max_tokens", 128}, {"thinking", {{"type", "disabled"}}}}), 0},
-                 ReqCase{"/v1/responses", {{"model", "qwen4-guard"}, {"input", "hi"}, {"max_output_tokens", 64}}, 32},
+                 ReqCase{"/v1/responses", {{"model", "qwen4-guard"}, {"input", "hi"}, {"max_output_tokens", 1024}}, 683},
                  ReqCase{"/v1/responses",
                          {{"model", "qwen4-guard"}, {"input", "hi"}, {"max_output_tokens", 64}, {"reasoning", {{"effort", "none"}}}}, 0},
              }) {
@@ -1027,6 +1034,14 @@ void test_thinking_answer_reserve_and_loop_guard() {
                 measure_budget(*c, tc.expected_budget);
             }
         }
+
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-guard", "hi", {{"max_tokens", 256}}));
+        const auto c_short = ts.engine.calls().back().sampling.constraint;
+        SEPPIA_TEST_CHECK(c_short != nullptr && !c_short->is_active());
+        SEPPIA_TEST_EQ(c_short->remaining_before_forced_close(), -1);
+        const auto g_short = models::eval_solo_constraint_gate(c_short.get(), 256, 8, 15, 16);
+        SEPPIA_TEST_CHECK(g_short.allow_mega && g_short.allow_wide && g_short.allow_cascade);
 
         (void)post_json(ts.cli, "/v1/chat/completions",
                         chat_req("qwen4-guard", "hi", {{"max_completion_tokens", 32}, {"thinking_budget_tokens", 32}}));
@@ -1053,6 +1068,17 @@ void test_thinking_answer_reserve_and_loop_guard() {
         SEPPIA_TEST_CHECK(c != nullptr);
         for (int i = 0; i < 4; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
         SEPPIA_TEST_CHECK(c->is_active() && c->try_accept(*tok.token_id("</think>")) && !c->is_active());
+    }
+
+    {
+        serve::ServerOptions opt_out;
+        opt_out.max_model_len = 32768;
+        opt_out.thinking_answer_reserve_tokens = 0;
+        opt_out.thinking_loop_ngram_tokens = 0;
+        TestServer ts(make_reply_cfg("qwen4-optout", fmt, "ok</think>answer<|im_end|>", 32768), fmt, opt_out);
+        (void)post_json(ts.cli, "/v1/chat/completions",
+                        chat_req("qwen4-optout", "hi", {{"max_tokens", 2048}}));
+        SEPPIA_TEST_CHECK(ts.engine.calls().back().sampling.constraint == nullptr);
     }
 
     for (bool stream : {false, true}) {
@@ -1206,6 +1232,71 @@ void test_legacy_completions_and_openrouter_compliance() {
     }
 }
 
+void test_api_key_cache_isolation_modes() {
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+    constexpr const char* k_key = "sk-test-warm-key";
+    const httplib::Headers auth_only{{"Authorization", std::string("Bearer ") + k_key}};
+    const httplib::Headers auth_ns_a{{"Authorization", std::string("Bearer ") + k_key},
+                                     {"X-Seppia-Cache-Namespace", "ns-alpha"}};
+    const httplib::Headers auth_ns_b{{"Authorization", std::string("Bearer ") + k_key},
+                                     {"X-Seppia-Cache-Namespace", "ns-beta"}};
+
+    {
+        serve::ServerOptions opts;
+        opts.model_id = "iso-global";
+        opts.api_key = k_key;
+        opts.cache_isolation = tier::CacheIsolation::global;
+        TestServer ts(make_reply_cfg("iso-global", fmt, "</think>ok<|im_end|>"), fmt, opts);
+        const std::string body = chat_req("iso-global", "hello").dump();
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_only);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().tenant_ns, uint64_t{0});
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_ns_a);
+        const uint64_t ns_a = ts.engine.calls().back().tenant_ns;
+        SEPPIA_TEST_CHECK(ns_a != uint64_t{0});
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_ns_b);
+        const uint64_t ns_b = ts.engine.calls().back().tenant_ns;
+        SEPPIA_TEST_CHECK(ns_b != uint64_t{0});
+        SEPPIA_TEST_CHECK(ns_a != ns_b);
+    }
+    {
+        serve::ServerOptions opts;
+        opts.model_id = "iso-tenant";
+        opts.api_key = k_key;
+        opts.cache_isolation = tier::CacheIsolation::tenant;
+        TestServer ts(make_reply_cfg("iso-tenant", fmt, "</think>ok<|im_end|>"), fmt, opts);
+        const std::string body = chat_req("iso-tenant", "hello").dump();
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_only);
+        const uint64_t ns_key = ts.engine.calls().back().tenant_ns;
+        SEPPIA_TEST_CHECK(ns_key != uint64_t{0});
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_ns_a);
+        const uint64_t ns_a = ts.engine.calls().back().tenant_ns;
+        SEPPIA_TEST_CHECK(ns_a != uint64_t{0});
+        SEPPIA_TEST_CHECK(ns_a != ns_key);
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_ns_b);
+        const uint64_t ns_b = ts.engine.calls().back().tenant_ns;
+        SEPPIA_TEST_CHECK(ns_b != uint64_t{0});
+        SEPPIA_TEST_CHECK(ns_b != ns_key);
+        SEPPIA_TEST_CHECK(ns_a != ns_b);
+    }
+    {
+        serve::ServerOptions opts;
+        opts.model_id = "iso-off";
+        opts.api_key = k_key;
+        opts.cache_isolation = tier::CacheIsolation::off;
+        TestServer ts(make_reply_cfg("iso-off", fmt, "</think>ok<|im_end|>"), fmt, opts);
+        const std::string body = chat_req("iso-off", "hello").dump();
+
+        (void)post_raw(ts.cli, "/v1/chat/completions", body, 200, auth_ns_a);
+        SEPPIA_TEST_EQ(ts.engine.calls().back().tenant_ns, uint64_t{0});
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1221,5 +1312,6 @@ int main() {
         test_logprobs_suite();
         test_thinking_answer_reserve_and_loop_guard();
         test_legacy_completions_and_openrouter_compliance();
+        test_api_key_cache_isolation_modes();
     });
 }

@@ -50,8 +50,7 @@ struct GrammarError : std::runtime_error {
 inline constexpr int k_min_thinking_loop_ngram_tokens = 8;
 inline constexpr int k_max_thinking_loop_ngram_tokens = 128;
 inline constexpr int k_default_thinking_loop_ngram_tokens = 32;
-inline constexpr std::string_view k_default_thinking_close_note =
-    "I have thought enough; I will act now.";
+inline constexpr std::string_view k_default_thinking_close_note = "";
 inline constexpr std::string_view k_default_thinking_loop_note =
     "I am repeating myself; let me stop thinking and give a direct answer now.";
 

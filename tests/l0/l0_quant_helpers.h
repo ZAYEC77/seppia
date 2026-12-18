@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -327,10 +328,9 @@ struct DenseMat {
 };
 
 template <class T>
-inline std::vector<uint8_t> as_bytes_vec(const std::vector<T>& v) {
-    std::vector<uint8_t> out(v.size() * sizeof(T));
-    if (!out.empty()) std::memcpy(out.data(), v.data(), out.size());
-    return out;
+inline std::span<const uint8_t> as_bytes_vec(const std::vector<T>& v) noexcept {
+    return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(v.data()),
+                                    v.size() * sizeof(T));
 }
 
 inline DenseMat make_dense(Rng& rng, int rows, int cols, weights::DenseFormat fmt, double sd,

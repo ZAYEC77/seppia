@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/check.h"
+#include "kernels/common/atomic.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/quant_blocks.cuh"
@@ -163,7 +164,7 @@ __device__ __forceinline__ void mma_s8_plane_accum_gmem(int32_t (&acc)[4], const
             unpack_4bits_to_s8x4(w[2], sh),
             unpack_4bits_to_s8x4(w[3], sh),
         };
-        const uint2 bp = (lane < k_b_lanes) ? __ldg(b_tile + s * 32 + lane) : make_uint2(0u, 0u);
+        const uint2 bp = (lane < k_b_lanes) ? b_tile[s * 32 + lane] : make_uint2(0u, 0u);
         mma_m16n8k32_s8(acc, a, bp.x, bp.y);
     }
 }
@@ -175,7 +176,7 @@ __device__ __forceinline__ void mma_s8_plane_accum_3planes_gmem(
 #pragma unroll
     for (int s = 0; s < 8; ++s) {
         const int sh = s * 4;
-        const uint2 bp = (lane < k_b_lanes) ? __ldg(b_tile + s * 32 + lane) : make_uint2(0u, 0u);
+        const uint2 bp = (lane < k_b_lanes) ? b_tile[s * 32 + lane] : make_uint2(0u, 0u);
         const uint32_t a0[4] = {
             unpack_4bits_to_s8x4(w0[0], sh),
             unpack_4bits_to_s8x4(w0[1], sh),
@@ -428,7 +429,7 @@ __device__ __forceinline__ void exact_dot_partial_multi(const weights::Dense& w,
             for (int m = 0; m < k_max_rows; ++m) {
                 if ((mask & (1u << m)) != 0u) {
                     acc[m] = dot_wf8_bf16x8(
-                        wf, __ldg(x4_base + static_cast<std::size_t>(m) * h_u4 + 2 * q16), acc[m]);
+                        wf, x4_base[static_cast<std::size_t>(m) * h_u4 + 2 * q16], acc[m]);
                 }
             }
             dense::WeightTile<Fmt>::decode8_f32(st, 8, wf);
@@ -436,8 +437,7 @@ __device__ __forceinline__ void exact_dot_partial_multi(const weights::Dense& w,
             for (int m = 0; m < k_max_rows; ++m) {
                 if ((mask & (1u << m)) != 0u) {
                     acc[m] = dot_wf8_bf16x8(
-                        wf, __ldg(x4_base + static_cast<std::size_t>(m) * h_u4 + 2 * q16 + 1),
-                        acc[m]);
+                        wf, x4_base[static_cast<std::size_t>(m) * h_u4 + 2 * q16 + 1], acc[m]);
                 }
             }
         }
@@ -449,13 +449,118 @@ __device__ __forceinline__ void exact_dot_partial_multi(const weights::Dense& w,
 #pragma unroll
             for (int m = 0; m < k_max_rows; ++m) {
                 if ((mask & (1u << m)) != 0u) {
-                    acc[m] =
-                        dot_wf8_bf16x8(wf, __ldg(x4_base + static_cast<std::size_t>(m) * h_u4 + q),
-                                       acc[m]);
+                    acc[m] = dot_wf8_bf16x8(wf, x4_base[static_cast<std::size_t>(m) * h_u4 + q],
+                                            acc[m]);
                 }
             }
         }
     }
+}
+
+template <weights::DenseFormat Fmt, weights::DenseLayout Layout>
+__device__ __forceinline__ void exact_dot_warp_compact8(
+    const weights::Dense& w, int row, const __nv_bfloat16* __restrict__ x_bf16,
+    const uint8_t* __restrict__ am, int nm, int lane, float (&acc)[k_max_rows]) {
+#pragma unroll
+    for (int j = 0; j < k_max_rows; ++j) acc[j] = 0.0f;
+    const auto* x4_base = reinterpret_cast<const uint4*>(x_bf16);
+    const int h_u4 = w.cols >> 3;
+    if constexpr (Layout == weights::DenseLayout::row_major &&
+                  (Fmt == weights::DenseFormat::int8 || Fmt == weights::DenseFormat::fp8)) {
+        const int h_u16 = w.cols >> 4;
+        const auto* w_row =
+            reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(w.data) +
+                                           static_cast<std::size_t>(row) * w.cols);
+#pragma unroll 1
+        for (int q16 = lane; q16 < h_u16; q16 += 32) {
+            const typename dense::WeightTile<Fmt>::BlockState st{__ldg(w_row + q16)};
+            float wf[8];
+            dense::WeightTile<Fmt>::decode8_f32(st, 0, wf);
+#pragma unroll
+            for (int j = 0; j < k_max_rows; ++j) {
+                if (j < nm) {
+                    acc[j] = dot_wf8_bf16x8(
+                        wf, x4_base[static_cast<std::size_t>(am[j]) * h_u4 + 2 * q16], acc[j]);
+                }
+            }
+            dense::WeightTile<Fmt>::decode8_f32(st, 8, wf);
+#pragma unroll
+            for (int j = 0; j < k_max_rows; ++j) {
+                if (j < nm) {
+                    acc[j] = dot_wf8_bf16x8(
+                        wf, x4_base[static_cast<std::size_t>(am[j]) * h_u4 + 2 * q16 + 1], acc[j]);
+                }
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int q = lane; q < h_u4; q += 32) {
+            float wf[8];
+            RowDecoder<Fmt, Layout>::decode8(w, row, q, wf);
+#pragma unroll
+            for (int j = 0; j < k_max_rows; ++j) {
+                if (j < nm) {
+                    acc[j] = dot_wf8_bf16x8(
+                        wf, x4_base[static_cast<std::size_t>(am[j]) * h_u4 + q], acc[j]);
+                }
+            }
+        }
+    }
+}
+
+template <weights::DenseFormat Fmt, weights::DenseLayout Layout>
+__device__ __forceinline__ void exact_dot_warp_wide(
+    const weights::Dense& w, int row, const __nv_bfloat16* __restrict__ x_bf16,
+    const uint8_t* __restrict__ am, int nm, int lane, float* __restrict__ s_acc_w) {
+    if (lane < nm) s_acc_w[lane] = 0.0f;
+    __syncwarp();
+    const auto* x4_base = reinterpret_cast<const uint4*>(x_bf16);
+    const int h_u4 = w.cols >> 3;
+    if constexpr (Layout == weights::DenseLayout::row_major &&
+                  (Fmt == weights::DenseFormat::int8 || Fmt == weights::DenseFormat::fp8)) {
+        const int h_u16 = w.cols >> 4;
+        const auto* w_row =
+            reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(w.data) +
+                                           static_cast<std::size_t>(row) * w.cols);
+#pragma unroll 1
+        for (int q16_base = 0; q16_base < h_u16; q16_base += 32) {
+            const int q16 = q16_base + lane;
+            const bool valid = (q16 < h_u16);
+            float wf0[8], wf1[8];
+            if (valid) {
+                const typename dense::WeightTile<Fmt>::BlockState st{__ldg(w_row + q16)};
+                dense::WeightTile<Fmt>::decode8_f32(st, 0, wf0);
+                dense::WeightTile<Fmt>::decode8_f32(st, 8, wf1);
+            }
+            for (int j = 0; j < nm; ++j) {
+                float d = 0.0f;
+                if (valid) {
+                    const std::size_t row_off = static_cast<std::size_t>(am[j]) * h_u4 + 2 * q16;
+                    d = dot_wf8_bf16x8(wf0, x4_base[row_off], 0.0f);
+                    d = dot_wf8_bf16x8(wf1, x4_base[row_off + 1], d);
+                }
+                const float sum = group_reduce_sum<32>(d);
+                if (lane == 0) s_acc_w[j] += sum;
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int q_base = 0; q_base < h_u4; q_base += 32) {
+            const int q = q_base + lane;
+            const bool valid = (q < h_u4);
+            float wf[8];
+            if (valid) RowDecoder<Fmt, Layout>::decode8(w, row, q, wf);
+            for (int j = 0; j < nm; ++j) {
+                const float d =
+                    valid ? dot_wf8_bf16x8(wf, x4_base[static_cast<std::size_t>(am[j]) * h_u4 + q],
+                                           0.0f)
+                          : 0.0f;
+                const float sum = group_reduce_sum<32>(d);
+                if (lane == 0) s_acc_w[j] += sum;
+            }
+        }
+    }
+    __syncwarp();
 }
 
 template <weights::DenseFormat Fmt, weights::DenseLayout Layout, int k_stride>
@@ -473,8 +578,8 @@ __device__ __forceinline__ float exact_dot_partial(const weights::Dense& w, int 
 #pragma unroll 2
         for (int q16 = gl; q16 < total_q16; q16 += k_stride) {
             const typename dense::WeightTile<Fmt>::BlockState st{__ldg(w_row + q16)};
-            const uint4 xv0 = __ldg(x4 + 2 * q16);
-            const uint4 xv1 = __ldg(x4 + 2 * q16 + 1);
+            const uint4 xv0 = x4[2 * q16];
+            const uint4 xv1 = x4[2 * q16 + 1];
             float wf[8];
             dense::WeightTile<Fmt>::decode8_f32(st, 0, wf);
             acc = dot_wf8_bf16x8(wf, xv0, acc);
@@ -486,7 +591,7 @@ __device__ __forceinline__ float exact_dot_partial(const weights::Dense& w, int 
         for (int q = gl; q < total_q; q += k_stride) {
             float wf[8];
             RowDecoder<Fmt, Layout>::decode8(w, row, q, wf);
-            acc = dot_wf8_bf16x8(wf, __ldg(x4 + q), acc);
+            acc = dot_wf8_bf16x8(wf, x4[q], acc);
         }
     }
     return acc;
@@ -1269,7 +1374,7 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
                     if constexpr (k_use_bsmem) {
                         bp = b_smem[m][kt][lane];
                     } else {
-                        bp = __ldg(&hdr->b_planes[(m * htiles + kt) * 32 + lane]);
+                        bp = hdr->b_planes[(m * htiles + kt) * 32 + lane];
                     }
                     mma_b16_accum(a0, bp, t, acc0a[m], acc0b[m]);
                     mma_b16_accum(a1, bp, t, acc1a[m], acc1b[m]);
@@ -1784,13 +1889,11 @@ pass1_plane012_s8_wide_kernel(int m_count, const uint4* __restrict__ plane01,
         }
     }
 
+    warp_reduce_best<4>(best_e, best_r);
     const int m = grp * 4 + t;
-    if (m < m_count) {
-        warp_reduce_best<4>(best_e, best_r);
-        if (g == 0) {
-            hdr->cta_cand_est[m][blockIdx.x] = best_e;
-            hdr->cta_cand_row[m][blockIdx.x] = best_r;
-        }
+    if (g == 0 && m < m_count) {
+        hdr->cta_cand_est[m][blockIdx.x] = best_e;
+        hdr->cta_cand_row[m][blockIdx.x] = best_r;
     }
 }
 
@@ -1864,6 +1967,7 @@ seed_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, weights::Dense w, in
             const int sr = sel_rows[s];
             if (sr >= 0 && sr < w.rows) {
                 const float raw_v = seed_raw[s];
+                if (!isfinite(raw_v)) continue;
                 const unsigned long long pk =
                     pack_argmax(apply_softcap(raw_v, softcap), static_cast<uint32_t>(sr));
                 if (pk > bp) {
@@ -2074,7 +2178,7 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
                         if constexpr (k_use_bsmem) {
                             bp = b_smem[m][kt][lane];
                         } else {
-                            bp = __ldg(&hdr->b_planes[(m * htiles + kt) * 32 + lane]);
+                            bp = hdr->b_planes[(m * htiles + kt) * 32 + lane];
                         }
                         mma_b16_accum(a3, bp, t, acc_a[m], acc_b[m]);
                     }
@@ -2379,8 +2483,8 @@ refine_plane3_b1_wide_kernel(int m_count, const uint2* __restrict__ plane3,
                     const uint2 w3a = s_w3a[warp][kt][lane];
                     const uint2 w3b = s_w3b[warp][kt][lane];
                     const uint32_t a3[4] = {w3a.x, w3b.x, w3a.y, w3b.y};
-                    const uint4 bp = __ldg(
-                        &hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 + lane]);
+                    const uint4 bp =
+                        hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 + lane];
                     mma_b16_accum(a3, bp, t, acc_a, acc_b);
                 }
                 const float d3a = finish_b16_dot<H>(acc_a, delta_s[m], cols);
@@ -2404,8 +2508,8 @@ refine_plane3_b1_wide_kernel(int m_count, const uint2* __restrict__ plane3,
                     const uint2 w3a = la ? ld_u2_stream(pa + kt * 4 + t, pol) : make_uint2(0u, 0u);
                     const uint2 w3b = lb ? ld_u2_stream(pb + kt * 4 + t, pol) : make_uint2(0u, 0u);
                     const uint32_t a3[4] = {w3a.x, w3b.x, w3a.y, w3b.y};
-                    const uint4 bp = __ldg(
-                        &hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 + lane]);
+                    const uint4 bp =
+                        hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 + lane];
                     mma_b16_accum(a3, bp, t, acc_a, acc_b);
                 }
                 const float d3a = finish_b16_dot<H>(acc_a, delta_s[m], cols);
@@ -2567,51 +2671,69 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, we
                        const uint32_t* __restrict__ surv4_masks, int32_t* __restrict__ out,
                        Stats* __restrict__ stats_dev) {
     __shared__ unsigned long long cta_best[k_max_batch_rows];
+    __shared__ uint8_t s_am[8][k_max_batch_rows];
+    __shared__ float s_acc[8][k_max_batch_rows];
     __shared__ bool is_last;
 
     if (static_cast<int>(threadIdx.x) < m_count) cta_best[threadIdx.x] = 0ull;
     __syncthreads();
 
     const uint32_t n4 = hdr->surv4_count;
-    const int g16 = threadIdx.x >> 4;
-    const int gl = threadIdx.x & 15;
-    const uint32_t total_g16 = static_cast<uint32_t>(gridDim.x) * 16u;
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const uint32_t total_warps = static_cast<uint32_t>(gridDim.x) * 8u;
 
-    for (uint32_t idx = static_cast<uint32_t>(blockIdx.x) * 16u + static_cast<uint32_t>(g16);
-         idx < n4; idx += total_g16) {
+    for (uint32_t idx = static_cast<uint32_t>(blockIdx.x) * 8u + static_cast<uint32_t>(wid);
+         idx < n4; idx += total_warps) {
         const int r = surv4_rows[idx];
-        uint32_t mask = surv4_masks[idx];
+        const uint32_t mask = surv4_masks[idx];
+        if (mask == 0u) continue;
         const float sc = RowDecoder<Fmt, Layout>::row_scale(w, r);
         if ((mask & (mask - 1u)) != 0u) {
-            for (int m0 = 0; m0 < m_count; m0 += k_max_rows) {
-                const uint32_t sub_mask = (mask >> m0) & 0xFFu;
-                if (sub_mask == 0u) continue;
-                const __nv_bfloat16* x_sub = x_bf16 + static_cast<std::size_t>(m0) * w.cols;
+            const int nm = __popc(mask);
+            if (lane == 0) {
+                uint32_t rem = mask;
+                int j = 0;
+                while (rem != 0u) {
+                    s_am[wid][j++] = static_cast<uint8_t>(__ffs(static_cast<int>(rem)) - 1);
+                    rem &= rem - 1u;
+                }
+            }
+            __syncwarp();
+            if (nm <= k_max_rows) {
                 float parts[k_max_rows];
-                exact_dot_partial_multi<Fmt, Layout, 16>(w, r, x_sub, sub_mask, gl, parts);
+                exact_dot_warp_compact8<Fmt, Layout>(w, r, x_bf16, s_am[wid], nm, lane, parts);
 #pragma unroll
-                for (int lm = 0; lm < k_max_rows; ++lm) {
-                    if ((sub_mask & (1u << lm)) != 0u) {
-                        const float raw_v = group_reduce_sum<16>(parts[lm]) * sc;
-                        if (gl == 0) {
-                            atomicMax(&cta_best[m0 + lm],
+                for (int j = 0; j < k_max_rows; ++j) {
+                    if (j < nm) {
+                        const float raw_v = group_reduce_sum<32>(parts[j]) * sc;
+                        if (lane == 0 && isfinite(raw_v)) {
+                            atomicMax(&cta_best[s_am[wid][j]],
                                       pack_argmax(apply_softcap(raw_v, softcap),
                                                   static_cast<uint32_t>(r)));
                         }
                     }
                 }
+            } else {
+                exact_dot_warp_wide<Fmt, Layout>(w, r, x_bf16, s_am[wid], nm, lane, s_acc[wid]);
+                if (lane < nm) {
+                    const float raw_v = s_acc[wid][lane] * sc;
+                    if (isfinite(raw_v)) {
+                        atomicMax(&cta_best[s_am[wid][lane]],
+                                  pack_argmax(apply_softcap(raw_v, softcap),
+                                              static_cast<uint32_t>(r)));
+                    }
+                }
             }
             continue;
         }
-        if (mask != 0u) {
-            const int m = __ffs(static_cast<int>(mask)) - 1;
-            const __nv_bfloat16* x_m = x_bf16 + static_cast<std::size_t>(m) * w.cols;
-            const float part = exact_dot_partial<Fmt, Layout, 16>(w, r, x_m, gl);
-            const float raw_v = group_reduce_sum<16>(part) * sc;
-            if (gl == 0) {
-                atomicMax(&cta_best[m],
-                          pack_argmax(apply_softcap(raw_v, softcap), static_cast<uint32_t>(r)));
-            }
+        const int m = __ffs(static_cast<int>(mask)) - 1;
+        const __nv_bfloat16* x_m = x_bf16 + static_cast<std::size_t>(m) * w.cols;
+        const float part = exact_dot_partial<Fmt, Layout, 32>(w, r, x_m, lane);
+        const float raw_v = group_reduce_sum<32>(part) * sc;
+        if (lane == 0 && isfinite(raw_v)) {
+            atomicMax(&cta_best[m],
+                      pack_argmax(apply_softcap(raw_v, softcap), static_cast<uint32_t>(r)));
         }
     }
 
@@ -2620,10 +2742,9 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, we
         atomicMax(&hdr->best_packed[threadIdx.x], cta_best[threadIdx.x]);
     }
 
-    __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) {
-        const uint32_t done = atomicAdd(&hdr->done_ctas, 1u);
+        const uint32_t done = atom_add_acq_rel_gpu(&hdr->done_ctas, 1u);
         is_last = (done + 1u == gridDim.x);
     }
     __syncthreads();
@@ -2631,7 +2752,10 @@ verify_finalize_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, we
 
     if (static_cast<int>(threadIdx.x) < m_count) {
         const int m = static_cast<int>(threadIdx.x);
-        out[m] = static_cast<int32_t>(unpack_argmax_index(hdr->best_packed[m]));
+        const unsigned long long bp = __ldcg(&hdr->best_packed[m]);
+        out[m] = (bp == 0ull || !isfinite(hdr->h_norm[m]))
+                     ? -1
+                     : static_cast<int32_t>(unpack_argmax_index(bp));
     }
     if (threadIdx.x == 0 && stats_dev != nullptr) {
         stats_dev->surv2_rows = (m_count == 1) ? hdr->surv2_count : static_cast<uint32_t>(w.rows);
@@ -2681,7 +2805,16 @@ seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, weights::Dense 
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    if (hdr->h_norm[m] == 0.0f) {
+    const float h_norm_m = hdr->h_norm[m];
+    if (!isfinite(h_norm_m)) {
+        if (tid < top_k) {
+            hdr->seed_topk_vals[m][tid] = -CUDART_INF_F;
+            hdr->seed_topk_ids[m][tid] = 0x7FFFFFFF;
+        }
+        if (tid == 0) hdr->thresh_raw[m] = CUDART_INF_F;
+        return;
+    }
+    if (h_norm_m == 0.0f) {
         if (tid < top_k) {
             hdr->seed_topk_vals[m][tid] = 0.0f;
             hdr->seed_topk_ids[m][tid] = tid;
@@ -2744,7 +2877,12 @@ seed_topk_exact_kernel(const __nv_bfloat16* __restrict__ x_bf16, weights::Dense 
         const float part = exact_dot_partial<Fmt, Layout, 16>(w, r, x_m, gl);
         const float raw_v = group_reduce_sum<16>(part) * RowDecoder<Fmt, Layout>::row_scale(w, r);
         if (gl == 0) {
-            seed_vals[s] = normalize_zero(round_bf16_out ? round_bf16(raw_v) : raw_v);
+            if (isfinite(raw_v)) {
+                seed_vals[s] = normalize_zero(round_bf16_out ? round_bf16(raw_v) : raw_v);
+            } else {
+                seed_vals[s] = -CUDART_INF_F;
+                sel_rows[s] = -1;
+            }
         }
     }
     __syncthreads();
@@ -2873,7 +3011,7 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
                     if ((sub_mask & (1u << lm)) != 0u) {
                         const int m = m0 + lm;
                         const float raw_v = group_reduce_sum<16>(parts[lm]) * sc;
-                        if (gl == 0) {
+                        if (gl == 0 && isfinite(raw_v)) {
                             const float val =
                                 normalize_zero(round_bf16_out ? round_bf16(raw_v) : raw_v);
                             if (common::topk_better(val, r, floor_v[m], floor_id[m])) {
@@ -2889,7 +3027,7 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
             const __nv_bfloat16* x_m = x_bf16 + static_cast<std::size_t>(m) * w.cols;
             const float part = exact_dot_partial<Fmt, Layout, 16>(w, r, x_m, gl);
             const float raw_v = group_reduce_sum<16>(part) * sc;
-            if (gl == 0) {
+            if (gl == 0 && isfinite(raw_v)) {
                 const float val = normalize_zero(round_bf16_out ? round_bf16(raw_v) : raw_v);
                 if (common::topk_better(val, r, floor_v[m], floor_id[m])) {
                     wave_vals[m][g16] = val;
@@ -2937,12 +3075,7 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
 
     __syncthreads();
     if (tid == 0) {
-        uint32_t done;
-        // Acquire-release atomic orders prior topk_*_stage stores before last-CTA reads.
-        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                     : "=r"(done)
-                     : "l"(&hdr->done_ctas)
-                     : "memory");
+        const uint32_t done = atom_add_acq_rel_gpu(&hdr->done_ctas, 1u);
         is_last = (done + 1u == gridDim.x);
     }
     __syncthreads();
@@ -2987,7 +3120,8 @@ verify_finalize_topk_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_coun
             const std::size_t dst =
                 static_cast<std::size_t>(m) * static_cast<std::size_t>(top_k) +
                 static_cast<std::size_t>(k);
-            ids_out[dst] = cta_ids[m][k];
+            const int32_t out_id = cta_ids[m][k];
+            ids_out[dst] = (out_id == 0x7FFFFFFF) ? -1 : out_id;
             vals_out[dst] = cta_vals[m][k];
         }
     }
@@ -3249,6 +3383,9 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
             if (m <= 16) {
                 pass1_plane012_b1_wide_kernel<H, 2><<<wide_grid, 256, 0, stream>>>(
                     m, p01, p2, m01, idx.meta2, rows, idx.cols, sv.hdr, sv.est);
+            } else if (m <= 24) {
+                pass1_plane012_b1_wide_kernel<H, 3><<<wide_grid, 256, 0, stream>>>(
+                    m, p01, p2, m01, idx.meta2, rows, idx.cols, sv.hdr, sv.est);
             } else {
                 pass1_plane012_b1_wide_kernel<H, 4><<<wide_grid, 256, 0, stream>>>(
                     m, p01, p2, m01, idx.meta2, rows, idx.cols, sv.hdr, sv.est);
@@ -3260,7 +3397,7 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
         filter_kernel<3><<<filter_grid, 256, 0, stream>>>(
             idx.r3_w, sv.est, m, rows, sv.hdr, sv.surv3_rows, sv.surv3_masks);
         CUDA_CHECK(cudaGetLastError());
-        const dim3 ref_grid(static_cast<unsigned>(pass1_ctas));
+        const dim3 ref_grid(static_cast<unsigned>(std::max(1, wide_ctas)));
         if (use_s8) {
             refine_plane3_s8_wide_kernel<H><<<ref_grid, 256, 0, stream>>>(
                 m, p3, m3, rows, idx.cols, sv.hdr, sv.est, sv.surv3_rows, sv.surv3_masks,
@@ -3276,7 +3413,7 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
     const int fin_ctas =
         (!IsTopK && m > 1)
             ? std::min(std::max(pass1_ctas, current_device_caps().sms * 4),
-                       std::max(1, (rows + 15) / 16))
+                       std::max(1, (rows + 7) / 8))
             : pass1_ctas;
     const dim3 fin_grid(static_cast<unsigned>(fin_ctas));
     dispatch_fmt_layout(w, [&](auto fmt_tag, auto layout_tag) {

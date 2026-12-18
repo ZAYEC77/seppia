@@ -397,7 +397,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
               <span id="param-temp-val" class="mono-num">default</span>
             </div>
             <div class="row" style="gap:10px;margin-top:6px">
-              <input id="param-temp" type="range" min="0" max="2" step="0.05" value="0.7" class="sf-range">
+              <input id="param-temp" type="range" min="0" max="2" step="0.05" value="1" class="sf-range">
               <button id="param-temp-clear" type="button" class="mono faint hidden" style="font-size:10.5px">auto</button>
             </div>
           </div>
@@ -591,7 +591,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 
   const emptyEl = $('empty-state'), emptyMetaEl = $('empty-meta');
   let sessions = [], activeId = null, pendingImages = [], controller = null;
-  let model = 'seppia', hasVision = false, lastStats = null, connTab = 'pi', hudLive = false, hudHistory = [], hudLastTurn = null;
+  let model = 'seppia', hasVision = false, lastStats = null, serverDefaults = null, connTab = 'pi', hudLive = false, hudHistory = [], hudLastTurn = null;
   const cfg = { enableThinking: true, effort: '', temperature: null, topP: null, topK: null, minP: null, presencePenalty: null, frequencyPenalty: null, repeatPenalty: null, seed: null, maxTokens: null, systemPrompt: '' };
 
   const uid = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
@@ -733,20 +733,27 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   }
 
   function syncSettings() {
-    const tb = $('think-btn'), hasTemp = cfg.temperature != null;
+    const tb = $('think-btn'), hasTemp = cfg.temperature != null, sd = serverDefaults || {};
     tb.setAttribute('aria-pressed', String(cfg.enableThinking));
     tb.className = 'chip ' + (cfg.enableThinking ? 'on' : 'off');
     $('effort-select').value = cfg.effort || '';
-    $('param-temp').value = hasTemp ? String(cfg.temperature) : '0.7';
-    txt('param-temp-val', hasTemp ? Number(cfg.temperature).toFixed(2) : 'default');
+    const defTemp = sd.temperature != null ? Number(sd.temperature) : 1.0;
+    $('param-temp').value = hasTemp ? String(cfg.temperature) : String(defTemp);
+    txt('param-temp-val', hasTemp ? Number(cfg.temperature).toFixed(2) : `default (${defTemp.toFixed(2)})`);
     $('param-temp-clear').classList.toggle('hidden', !hasTemp);
     $('param-max').value = cfg.maxTokens ?? '';
     $('param-top-p').value = cfg.topP ?? '';
+    $('param-top-p').placeholder = sd.top_p != null ? String(sd.top_p) : 'default';
     $('param-top-k').value = cfg.topK ?? '';
+    $('param-top-k').placeholder = sd.top_k != null ? String(sd.top_k) : 'off';
     $('param-min-p').value = cfg.minP ?? '';
+    $('param-min-p').placeholder = sd.min_p != null ? String(sd.min_p) : '0';
     $('param-pres-pen').value = cfg.presencePenalty ?? '';
+    $('param-pres-pen').placeholder = sd.presence_penalty != null ? String(sd.presence_penalty) : '0';
     $('param-freq-pen').value = cfg.frequencyPenalty ?? '';
+    $('param-freq-pen').placeholder = sd.frequency_penalty != null ? String(sd.frequency_penalty) : '0';
     $('param-rep-pen').value = cfg.repeatPenalty ?? '';
+    $('param-rep-pen').placeholder = sd.repeat_penalty != null ? String(sd.repeat_penalty) : '1';
     $('param-seed').value = cfg.seed ?? '';
     $('param-system').value = cfg.systemPrompt || '';
     $('params-dot').classList.toggle('hidden', !(hasTemp || cfg.topP != null || cfg.topK != null || cfg.minP != null || cfg.presencePenalty != null || cfg.frequencyPenalty != null || cfg.repeatPenalty != null || cfg.seed != null || cfg.maxTokens != null || cfg.systemPrompt?.trim()));
@@ -1233,6 +1240,11 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     txt('hw-spec', dk !== 'none' ? (lr.spec_rounds > 0 ? `${dk} · ${(lr.spec_tokens_per_round || 0).toFixed(2)}/rnd` : dk) : 'off');
     txt('hw-reuse', lr.reuse && lr.reuse !== 'none' ? `${lr.reuse} (${fmtTok(lr.reused_tokens || 0)})` : 'none');
     txt('hw-vision', hasVision ? 'enabled' : 'off');
+    if (s.sampling_defaults && typeof s.sampling_defaults === 'object') {
+      const prev = JSON.stringify(serverDefaults);
+      serverDefaults = s.sampling_defaults;
+      if (JSON.stringify(serverDefaults) !== prev) syncSettings();
+    }
     emptyMetaEl.textContent = [model, gpuShort !== '—' && gpuShort, kvMax > 0 && fmtTok(kvMax) + ' ctx', hasVision && 'vision'].filter(Boolean).join(' · ');
     if (!$('connect-modal').classList.contains('hidden')) renderConnect();
   }
@@ -1252,8 +1264,8 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     const specs = [
       ['pi', 'Pi', '~/.pi/agent/models.json', 'json', JSON.stringify({ providers: { seppia: { baseUrl: base, api: 'openai-completions', apiKey: 'seppia', models: [{ id: model, name: model, maxContext: ctx }] } } }, null, 2), 'Native /v1/chat/completions. Run /reload then /model in Pi.'],
       ['opencode', 'OpenCode', '~/.config/opencode/opencode.json', 'json', JSON.stringify({ $schema: 'https://opencode.ai/config.json', provider: { seppia: { name: 'seppia', type: 'openai', options: { baseURL: base, apiKey: 'seppia' }, models: { [model]: { name: model } } } } }, null, 2), 'Native /v1/chat/completions.'],
-      ['claude', 'Claude Code', '~/.claude/settings.json / shell', 'sh', `export ANTHROPIC_BASE_URL="${origin}"\nexport ANTHROPIC_AUTH_TOKEN="seppia"\nexport ANTHROPIC_MODEL="${model}"`, 'Claude Code speaks Anthropic /v1/messages; seppia serves OpenAI /v1/chat/completions today (use a /v1/messages proxy such as LiteLLM or claude-code-router).'],
-      ['codex', 'Codex', '~/.codex/config.toml', 'toml', `model = "${model}"\nmodel_provider = "seppia"\n\n[model_providers.seppia]\nname = "seppia"\nbase_url = "${base}"\nwire_api = "responses"`, 'Modern Codex CLI uses OpenAI /v1/responses; seppia serves /v1/chat/completions today (use a Responses-to-Chat proxy).'],
+      ['claude', 'Claude Code', '~/.claude/settings.json / shell', 'sh', `export ANTHROPIC_BASE_URL="${origin}"\nexport ANTHROPIC_AUTH_TOKEN="seppia"\nexport ANTHROPIC_MODEL="${model}"`, 'Native Anthropic /v1/messages (streaming, thinking, tool use, and /v1/messages/count_tokens) — no proxy required.'],
+      ['codex', 'Codex', '~/.codex/config.toml', 'toml', `model = "${model}"\nmodel_provider = "seppia"\n\n[model_providers.seppia]\nname = "seppia"\nbase_url = "${base}"\nwire_api = "responses"`, 'Native OpenAI /v1/responses (streaming, reasoning, and function calling) — no proxy required.'],
       ['curl', 'curl', 'shell / OpenAI SDK', 'sh', `OPENAI_BASE_URL="${base}" OPENAI_API_KEY="seppia"\n\ncurl "${base}/chat/completions" \\\n  -H "Content-Type: application/json" \\\n  -d '${JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello' }] })}'`, ''],
     ];
     const cur = specs.find((x) => x[0] === connTab) || specs[0];

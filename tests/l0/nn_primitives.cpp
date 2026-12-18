@@ -991,7 +991,7 @@ void test_lm_head_wide_no_dequant_fallback(Rng& rng, const GpuContext& gpu) {
 
     for (const weights::Dense& w_desc : cases) {
         const nn::LmHead head{w_desc, &gpu.facts, &gpu.paths, std::size_t{4} << 20};
-        for (int m : {1, 8, 16, 32, 48, 64}) {
+        for (int m : {1, 8, 16, 20, 32, 48, 64}) {
             const auto x = rand_bf16(rng, std::size_t(m) * k_hidden, 0.35);
             DeviceArray<__nv_bfloat16> d_x(x);
             DeviceArray<float> d_logits(std::size_t(m) * k_vocab);
@@ -1000,6 +1000,12 @@ void test_lm_head_wide_no_dequant_fallback(Rng& rng, const GpuContext& gpu) {
             nn::Ctx mc = nn::Ctx::measure();
             head.forward(mc, {nullptr, m, k_hidden}, {nullptr, m, k_vocab});
             SEPPIA_TEST_CHECK(perf::state().format_warnings().empty());
+            if (w_desc.format == weights::DenseFormat::fp8 &&
+                m <= kernels::dense::k_fp8_a16_max_m) {
+                SEPPIA_TEST_EQ(mc.total_bytes(),
+                               kernels::dense::fp8_a16_scratch_bytes(k_vocab, k_hidden, m,
+                                                                     gpu.facts));
+            }
             SEPPIA_TEST_CHECK(mc.total_bytes() < std::size_t(k_vocab) * k_hidden * sizeof(__nv_bfloat16));
 
             cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
@@ -1067,10 +1073,14 @@ void test_native_wide_linear(Rng& rng, const GpuContext& gpu) {
                 perf::state().reset_request();
                 nn::Ctx mc = nn::Ctx::measure();
                 lin.forward(mc, {nullptr, m, sh.in}, {nullptr, m, sh.out});
-                SEPPIA_TEST_CHECK(mc.total_bytes() == 0);
+                const std::size_t expect_bytes =
+                    (cs.w.format == weights::DenseFormat::fp8)
+                        ? kernels::dense::fp8_a16_scratch_bytes(sh.out, sh.in, m, *cs.facts)
+                        : 0;
+                SEPPIA_TEST_EQ(mc.total_bytes(), expect_bytes);
                 SEPPIA_TEST_CHECK(perf::state().format_warnings().empty());
 
-                cuda::Arena scratch(256);
+                cuda::Arena scratch(std::max<std::size_t>(mc.total_bytes(), 256));
                 nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
                 lin.forward(c, {d_x.get(), m, sh.in}, {d_y.get(), m, sh.out});
                 gpu.sync();
@@ -1150,7 +1160,7 @@ void test_moe_nvfp4_fp16tc_outlier_and_batch_r32(Rng& rng, const GpuContext& gpu
 
     const nn::MoE moe{ex, nullptr, nullptr, &gpu.facts, &gpu.paths, shape};
     const auto wb = moe.workspace_bytes(32, 32);
-    SEPPIA_TEST_CHECK(wb.scratch_bytes >= kernels::moe::nvfp4_fp16tc_scratch_bytes(32, shape));
+    SEPPIA_TEST_CHECK(wb.scratch_bytes >= kernels::moe::nvfp4_bf16tc_scratch_bytes(32, shape));
     DeviceArray<uint8_t> d_ws(wb.scratch_bytes);
     DeviceArray<uint32_t> d_cnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 1u));
     const kernels::moe::Workspace mws{d_ws.get(), wb.scratch_bytes, d_cnt.get(), wb.counter_bytes};

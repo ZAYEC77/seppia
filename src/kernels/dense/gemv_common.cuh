@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/common/atomic.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/dense/reduce.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
@@ -210,7 +211,8 @@ struct ConvEpiBase {
         float v0 = ext[3 + m];
         float v1, v2, v3;
         if constexpr (Tree) {
-            uint32_t anc = static_cast<uint32_t>(__ldg(tree_mask + m)) & ((1u << m) - 1u);
+            uint32_t anc =
+            static_cast<uint32_t>(pdl_load_gpu_relaxed_u8(tree_mask + m)) & ((1u << m) - 1u);
             int i1 = 2, i2 = 1, i3 = 0;
             if (anc != 0u) {
                 const int p1 = 31 - __clz(anc);
@@ -362,7 +364,7 @@ __device__ __forceinline__ void mma_k_loop(float (&c)[4], const uint8_t* wa, con
             }
         }
         if (!waited) {
-            pdl_fence_and_launch(zero_opaque);
+            pdl_wait_fenced(zero_opaque);
             waited = true;
         }
 #pragma unroll
@@ -565,16 +567,6 @@ __device__ __forceinline__ void emit_q8_blk_warp32(uint16_t bf_bits, int32_t* q8
     if (lane == 0) q8_ds_out[blk] = make_float2(qd, qs);
 }
 
-__device__ __forceinline__ uint32_t atom_add_acq_rel_gpu(uint32_t* p, uint32_t val) {
-    uint32_t old;
-    // Acquire-release GPU atomic orders producer stores before consumer L2 reads without membar.gl.
-    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
-                 : "=r"(old)
-                 : "l"(p), "r"(val)
-                 : "memory");
-    return old;
-}
-
 __device__ __forceinline__ uint16_t ld_cg_u16(const uint16_t* p) {
     uint16_t v;
     asm volatile("ld.global.cg.u16 %0, [%1];" : "=h"(v) : "l"(p));
@@ -594,9 +586,9 @@ void dispatch_native_evict(bool use_l2, Fn&& fn) {
 
 template <class Fn>
 void dispatch_native_mma(weights::DenseFormat fmt, bool use_l2, Fn&& fn) {
-    if (fmt == weights::DenseFormat::fp8) {
-        dispatch_native_evict<weights::DenseFormat::fp8>(use_l2, std::forward<Fn>(fn));
-    } else if (fmt == weights::DenseFormat::int8) {
+    SEPPIA_CHECK(fmt != weights::DenseFormat::fp8,
+                 "dense: DenseFormat::fp8 must route through fp8_a16");
+    if (fmt == weights::DenseFormat::int8) {
         dispatch_native_evict<weights::DenseFormat::int8>(use_l2, std::forward<Fn>(fn));
     } else {
         dispatch_native_evict<weights::DenseFormat::bf16>(use_l2, std::forward<Fn>(fn));
@@ -648,5 +640,12 @@ void launch_dp4a_gemv_prepared(const weights::Dense& w, int m, const Q8ScratchDe
 void launch_native_gemv(const void* x_bf16, int m, int k, const weights::Dense& w,
                         float* out_f32, uint16_t* out_bf16, const gpu::Facts& facts,
                         const gpu::Paths& paths, Stream stream);
+
+void fp8_a16_proj(const void* xin_bf16, int m, const weights::Dense& w, const int* segments,
+                  int nseg, float* out, const gpu::Facts& facts, const gpu::Paths& paths,
+                  Stream stream);
+void fp8_a16_proj_conv(const void* x_bf16, int m, const weights::Dense& w, const float* conv_w,
+                       float* conv_state, float* out, float* conv_hist, const uint8_t* tree_mask,
+                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 }  // namespace seppia::kernels::dense::detail

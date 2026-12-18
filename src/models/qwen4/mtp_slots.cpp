@@ -22,12 +22,15 @@ draft::SlotCaps MtpDrafter::slot_caps() const noexcept {
     caps.max_neural_slots = slots_initialized_ ? slot_count_ : k_mtp_max_neural_slots;
     caps.max_suffix_slots = 0;
     const int eff_ctx = std::min(std::max(1, max_ctx_tokens_), k_mtp_extra_slot_ctx);
-    const std::size_t kv_elem = (kv_fmt_ == kv::Format::fp8) ? sizeof(uint8_t) : sizeof(uint16_t);
-    const std::size_t per_kv =
-        static_cast<std::size_t>(eff_ctx) * static_cast<std::size_t>(rt_.model_.kv_heads) *
-        static_cast<std::size_t>(rt_.model_.head_dim) * kv_elem;
+    const int kv_heads = rt_.model_.kv_heads;
+    const int head_dim = rt_.model_.head_dim;
+    const std::size_t per_k = kernels::attn::gqa_k_bytes(kv_fmt_, eff_ctx, kv_heads, head_dim);
+    const std::size_t per_v = kernels::attn::gqa_v_bytes(kv_fmt_, eff_ctx, kv_heads, head_dim);
+    const std::size_t per_aux = kernels::attn::gqa_aux_bytes(kv_fmt_, eff_ctx, kv_heads, head_dim);
     const std::size_t hc_bytes = static_cast<std::size_t>(hc_dim()) * sizeof(__nv_bfloat16);
-    caps.neural_slot_bytes = math::align_up(per_kv, model::k_align_bytes) * 2u +
+    caps.neural_slot_bytes = math::align_up(per_k, model::k_align_bytes) +
+                             math::align_up(per_v, model::k_align_bytes) +
+                             (per_aux > 0 ? math::align_up(per_aux, model::k_align_bytes) : 0u) +
                              math::align_up(hc_bytes, model::k_align_bytes);
     return caps;
 }
@@ -44,6 +47,7 @@ void MtpDrafter::bind_slot_bank(int32_t slot_id) noexcept {
     const auto& next = slot_states_[static_cast<std::size_t>(slot_id)];
     kv_k_ = next.kv_k;
     kv_v_ = next.kv_v;
+    kv_aux_ = next.kv_aux;
     dev_pending_hc_ = next.pending_hc;
     window_ = next.window;
     pending_hc_pos_ = next.pending_hc_pos;
@@ -63,6 +67,7 @@ void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     slot_states_[0] = SlotState{
         .kv_k = kv_k_,
         .kv_v = kv_v_,
+        .kv_aux = kv_aux_,
         .pending_hc = dev_pending_hc_,
         .window = window_,
         .pending_hc_pos = pending_hc_pos_,
@@ -71,18 +76,21 @@ void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     if (slot_count_ <= 1) return;
 
     slot_max_ctx_ = std::min(std::max(1, max_ctx_tokens_), k_mtp_extra_slot_ctx);
-    const std::size_t kv_elem = (kv_fmt_ == kv::Format::fp8) ? sizeof(uint8_t) : sizeof(uint16_t);
-    const std::size_t per_kv =
-        static_cast<std::size_t>(slot_max_ctx_) * static_cast<std::size_t>(rt_.model_.kv_heads) *
-        static_cast<std::size_t>(rt_.model_.head_dim) * kv_elem;
+    const int kv_heads = rt_.model_.kv_heads;
+    const int head_dim = rt_.model_.head_dim;
+    const std::size_t per_k = kernels::attn::gqa_k_bytes(kv_fmt_, slot_max_ctx_, kv_heads, head_dim);
+    const std::size_t per_v = kernels::attn::gqa_v_bytes(kv_fmt_, slot_max_ctx_, kv_heads, head_dim);
+    const std::size_t per_aux =
+        kernels::attn::gqa_aux_bytes(kv_fmt_, slot_max_ctx_, kv_heads, head_dim);
     const std::size_t hc_bytes = static_cast<std::size_t>(hc_dim()) * sizeof(__nv_bfloat16);
 
     Bump b = Bump::measure();
-    std::vector<std::array<std::size_t, 3>> offs(static_cast<std::size_t>(slot_count_ - 1));
+    std::vector<std::array<std::size_t, 4>> offs(static_cast<std::size_t>(slot_count_ - 1));
     for (int s = 1; s < slot_count_; ++s) {
         offs[static_cast<std::size_t>(s - 1)] = {
-            model::bump_offset(b, per_kv, model::k_align_bytes),
-            model::bump_offset(b, per_kv, model::k_align_bytes),
+            model::bump_offset(b, per_k, model::k_align_bytes),
+            model::bump_offset(b, per_v, model::k_align_bytes),
+            per_aux > 0 ? model::bump_offset(b, per_aux, model::k_align_bytes) : 0u,
             model::bump_offset(b, hc_bytes, model::k_align_bytes),
         };
     }
@@ -92,7 +100,8 @@ void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
         const auto& o = offs[static_cast<std::size_t>(s - 1)];
         st.kv_k = extra_slots_arena_.at(o[0]);
         st.kv_v = extra_slots_arena_.at(o[1]);
-        st.pending_hc = reinterpret_cast<__nv_bfloat16*>(extra_slots_arena_.at(o[2]));
+        st.kv_aux = per_aux > 0 ? extra_slots_arena_.at(o[2]) : nullptr;
+        st.pending_hc = reinterpret_cast<__nv_bfloat16*>(extra_slots_arena_.at(o[3]));
         st.window.max_ctx = slot_max_ctx_;
         st.window.reset();
         st.pending_hc_pos = -1;

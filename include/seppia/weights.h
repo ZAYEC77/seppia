@@ -213,6 +213,7 @@ struct Dense {
     const int32_t* strip_map = nullptr;
     int map_strips = 0;
     float global_scale = 1.0f;
+    const void* swizzled_scales = nullptr;
 };
 
 using kernels::Expert;

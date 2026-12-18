@@ -70,6 +70,7 @@ struct RuntimeConfig {
     gpu::Profile profile{};
     weights::Policy policy{};
     gpu::MemoryPlan memory_plan{};
+    std::size_t vram_floor_bytes = 0;
     int max_ctx_tokens = 65536;
     int cap_ctx_tokens = 65536;
     bool use_cuda_graphs = true;
@@ -137,6 +138,7 @@ class ModelRuntime {
     virtual const gpu::Facts& facts() const noexcept = 0;
     virtual const gpu::Paths& paths() const noexcept = 0;
     virtual Stream stream() const noexcept = 0;
+    virtual void sync_pending_draft_prompt() noexcept {}
     virtual const edit::Plan& edit_plan() const noexcept = 0;
     virtual const weights::Policy& resolved_policy() const noexcept = 0;
     virtual uint64_t model_hash() const noexcept = 0;
@@ -144,6 +146,7 @@ class ModelRuntime {
     virtual std::string_view default_model_id() const noexcept { return "inkling-2-mini"; }
     virtual draft::Kind default_drafter_kind() const noexcept { return draft::Kind::none; }
     virtual int vocab_size() const noexcept = 0;
+    virtual int logits_row_stride() const noexcept { return vocab_size(); }
     virtual int max_ctx_tokens() const noexcept = 0;
     virtual kv::Format kv_format() const noexcept = 0;
     virtual std::size_t kv_bytes_for(int ctx_tokens) const noexcept {
@@ -197,6 +200,8 @@ class ModelRuntime {
     virtual void set_slot_modifiers(int32_t /*slot_id*/, const Sampling& /*sampling*/,
                                     std::span<const int32_t> /*history_tokens*/) {}
     virtual void copy_slot(SlotRef /*dst*/, SlotRef /*src*/) {}
+    virtual void copy_kv_pages(std::span<const int32_t> /*dst_pages*/,
+                               std::span<const int32_t> /*src_pages*/) {}
     virtual SlotSampleResult sample_slot_logits(int32_t /*slot_id*/,
                                                 const SlotSampling& /*sampling*/,
                                                 const uint32_t* /*bitmask_host*/ = nullptr,

@@ -211,6 +211,52 @@ void test_resolve_model_path() {
     test::write_text_file(sf_dir / "config.json", R"({"model_type":"qwen3"})");
     write_synthetic_gguf(sf_dir / "mmproj-BF16.gguf", "qwen3");
     SEPPIA_TEST_EQ(checkpoint::resolve_model_path(sf_dir), sf_dir);
+
+    {
+        const auto seppia_store = tmp.child("seppia_models");
+        const auto hf_home = tmp.child("hf_home");
+        const auto store_bare = seppia_store / "Qwen4-35B-A3B";
+        const auto store_repo = seppia_store / "Qwen" / "Qwen4-35B-A3B-FP8";
+        test::write_text_file(store_bare / "config.json", R"({"model_type":"qwen4"})");
+        test::write_text_file(store_repo / "config.json", R"({"model_type":"qwen4"})");
+
+        const auto hf_repo_q4 = hf_home / "hub" / "models--Qwen--Qwen4-35B-A3B-FP8";
+        const auto hf_snap_q4 = hf_repo_q4 / "snapshots" / "abc123";
+        test::write_text_file(hf_repo_q4 / "refs" / "main", "abc123\n");
+        test::write_text_file(hf_snap_q4 / "config.json", R"({"model_type":"qwen4"})");
+
+        const auto hf_repo_q36 = hf_home / "hub" / "models--Qwen--Qwen3.6-35B-A3B-FP8";
+        const auto hf_snap_q36 = hf_repo_q36 / "snapshots" / "def456";
+        test::write_text_file(hf_repo_q36 / "refs" / "main", "def456\n");
+        test::write_text_file(hf_snap_q36 / "config.json", R"({"model_type":"qwen3_5_moe"})");
+
+        const auto hf_repo_gguf = hf_home / "hub" / "models--unsloth--Qwen4-GGUF";
+        const auto hf_snap_gguf = hf_repo_gguf / "snapshots" / "999999";
+        const auto hf_gguf_sub = hf_snap_gguf / "UD-IQ4_XS";
+        std::filesystem::create_directories(hf_gguf_sub);
+        const auto hf_gguf_file = hf_gguf_sub / "q4-00001-of-00002.gguf";
+        write_synthetic_gguf(hf_gguf_file, "qwen3");
+        write_synthetic_gguf(hf_gguf_sub / "q4-00002-of-00002.gguf", "qwen3");
+
+        const std::string store_s = os::path_utf8(seppia_store);
+        const std::string hf_s = os::path_utf8(hf_home);
+        test::ScopedEnv g_models("SEPPIA_MODELS", store_s.c_str());
+        test::ScopedEnv g_hf("HF_HOME", hf_s.c_str());
+        test::ScopedEnv g_hub("HF_HUB_CACHE", "");
+
+        SEPPIA_TEST_EQ(checkpoint::resolve_model_path("Qwen4-35B-A3B"), store_bare);
+        SEPPIA_TEST_EQ(checkpoint::resolve_model_path("Qwen/Qwen4-35B-A3B-FP8"), store_repo);
+        SEPPIA_TEST_EQ(checkpoint::resolve_model_path("Qwen/Qwen3.6-35B-A3B-FP8"), hf_snap_q36);
+        SEPPIA_TEST_EQ(checkpoint::resolve_model_path("unsloth/Qwen4-GGUF/UD-IQ4_XS"),
+                       hf_gguf_file);
+        SEPPIA_TEST_EQ(checkpoint::resolve_model_path("unsloth/Qwen4-GGUF"), hf_gguf_file);
+        expect_err([&] { (void)checkpoint::resolve_model_path("missing/repo"); },
+                   {"does not exist", "SEPPIA_MODELS"});
+
+        test::ScopedEnv g_hf_off("HF_HOME", "off");
+        expect_err([&] { (void)checkpoint::resolve_model_path("Qwen/Qwen3.6-35B-A3B-FP8"); },
+                   {"does not exist"});
+    }
 }
 
 void test_log_ring_buffer() {

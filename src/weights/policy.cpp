@@ -148,7 +148,9 @@ Policy resolve(DenseFormat base_dense, bool is_embed_host, const LayerOverrides&
         policy.w13_expert[i] = ExpertFormat::nvfp4;
         policy.w2_expert[i] = ExpertFormat::nvfp4;
     }
-    policy.head = overrides.head.value_or(base_dense);
+    const DenseFormat default_head =
+        (base_dense == DenseFormat::mxfp8) ? DenseFormat::fp8 : base_dense;
+    policy.head = overrides.head.value_or(default_head);
     policy.embed = overrides.embed.value_or(DenseFormat::bf16);
     policy.is_embed_host = is_embed_host;
     policy.quant_override_dir = overrides.quant_override_dir;
@@ -168,7 +170,9 @@ std::string summarize(const Policy& policy) {
     }
 
     if (all_same_proj && policy.head == first && policy.embed == DenseFormat::bf16) {
-        return std::string(name_of(first));
+        std::string out(name_of(first));
+        if (policy.dense_fp8_repack) out.append(",dense_fp8_repack");
+        return out;
     }
 
     std::string out;
@@ -185,6 +189,7 @@ std::string summarize(const Policy& policy) {
         out.append(",embed:");
         out.append(name_of(policy.embed));
     }
+    if (policy.dense_fp8_repack) out.append(",dense_fp8_repack");
     return out;
 }
 
@@ -198,6 +203,7 @@ uint64_t hash(const Policy& policy) noexcept {
     for (ExpertFormat f : policy.w2_expert) mix_byte(static_cast<uint8_t>(f));
     mix_byte(static_cast<uint8_t>(policy.head));
     mix_byte(static_cast<uint8_t>(policy.embed));
+    mix_byte(static_cast<uint8_t>(policy.dense_fp8_repack ? 1 : 0));
     mix_byte(static_cast<uint8_t>(policy.quant_override_dir.has_value() ? 1 : 0));
     if (policy.quant_override_dir) {
         const auto& native = policy.quant_override_dir->native();

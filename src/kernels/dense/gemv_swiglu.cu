@@ -124,10 +124,11 @@ gemv_swiglu_mma_q8_split_kernel(weights::Dense w_gate, weights::Dense w_up,
         if (pm < M) {
             const float sum =
                 sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
-            split_partial[(static_cast<std::size_t>(bx) * (2 * k_sk) +
-                           static_cast<std::size_t>(slot * k_sk + sk)) *
-                              16 * M +
-                          pm * 16 + pr] = sum;
+            __stcg(&split_partial[(static_cast<std::size_t>(bx) * (2 * k_sk) +
+                                   static_cast<std::size_t>(slot * k_sk + sk)) *
+                                      16 * M +
+                                  pm * 16 + pr],
+                   sum);
         }
         __syncthreads();
     };
@@ -135,10 +136,8 @@ gemv_swiglu_mma_q8_split_kernel(weights::Dense w_gate, weights::Dense w_up,
     run_half(w_gate, 0);
     run_half(w_up, 1);
 
-    __threadfence();
-    __syncthreads();
     if (tid == 0) {
-        sm_is_last = (atomicAdd(split_done + bx, 1u) == static_cast<uint32_t>(k_sk - 1));
+        sm_is_last = (splitk_arrive_last_u32(split_done, bx, k_sk) != 0u);
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -153,14 +152,12 @@ gemv_swiglu_mma_q8_split_kernel(weights::Dense w_gate, weights::Dense w_up,
         const std::size_t u_base = g_base + static_cast<std::size_t>(k_sk) * 16 * M;
 #pragma unroll
         for (int k = 0; k < k_sk; ++k) {
-            g_sum += split_partial[g_base + static_cast<std::size_t>(k) * 16 * M];
-            u_sum += split_partial[u_base + static_cast<std::size_t>(k) * 16 * M];
+            g_sum += __ldcg(&split_partial[g_base + static_cast<std::size_t>(k) * 16 * M]);
+            u_sum += __ldcg(&split_partial[u_base + static_cast<std::size_t>(k) * 16 * M]);
         }
         const float y = (g_sum / (1.0f + expf(-g_sum))) * u_sum;
         out_bf16[static_cast<std::size_t>(pm) * w_gate.rows + (r0 + pr)] = f32_to_bf16_bits(y);
     }
-    __syncthreads();
-    if (tid == 0) split_done[bx] = 0u;
 }
 
 template <int M, int Sk>
@@ -172,13 +169,12 @@ __device__ __forceinline__ void swiglu_q8_tile_epilogue(
     const int pr = tid & 31;
     const int r0 = bx * 32;
     if (pm < M) {
-        split_partial[((static_cast<std::size_t>(bx) * (2 * Sk) + by) * M + pm) * 32 + pr] =
-            local_sum;
+        __stcg(&split_partial[((static_cast<std::size_t>(bx) * (2 * Sk) + by) * M + pm) * 32 + pr],
+               local_sum);
     }
-    __threadfence();
     __syncthreads();
     if (tid == 0) {
-        sm_is_last = (atomicAdd(split_done + bx, 1u) == static_cast<uint32_t>(2 * Sk - 1));
+        sm_is_last = (splitk_arrive_last_u32(split_done, bx, 2 * Sk) != 0u);
     }
     __syncthreads();
     if (!sm_is_last) return;
@@ -190,8 +186,8 @@ __device__ __forceinline__ void swiglu_q8_tile_epilogue(
         const std::size_t u_base = g_base + static_cast<std::size_t>(Sk) * M * 32;
 #pragma unroll
         for (int k = 0; k < Sk; ++k) {
-            g_sum += split_partial[g_base + static_cast<std::size_t>(k) * M * 32];
-            u_sum += split_partial[u_base + static_cast<std::size_t>(k) * M * 32];
+            g_sum += __ldcg(&split_partial[g_base + static_cast<std::size_t>(k) * M * 32]);
+            u_sum += __ldcg(&split_partial[u_base + static_cast<std::size_t>(k) * M * 32]);
         }
         const float y = (g_sum / (1.0f + expf(-g_sum))) * u_sum;
         const uint16_t bf_bits = f32_to_bf16_bits(y);
@@ -201,8 +197,6 @@ __device__ __forceinline__ void swiglu_q8_tile_epilogue(
         const std::size_t blk = static_cast<std::size_t>(pm) * static_cast<std::size_t>(rows >> 5) + bx;
         emit_q8_blk_warp32(bf_bits, q8_qs_out, q8_ds_out, blk, pr);
     }
-    __syncthreads();
-    if (tid == 0) split_done[bx] = 0u;
 }
 
 template <int M, l2::Evict Evict>
@@ -345,12 +339,13 @@ template <int M, int WarpsPerRow, l2::Evict Evict>
 void launch_swiglu_dp4a_wpr(const weights::Dense& w_gate, const weights::Dense& w_up,
                             const Q8ScratchDev& q8, uint16_t* out_u16, bool use_pdl,
                             cudaStream_t stream) {
+    (void)use_pdl;
     constexpr int k_rpc = 4 / WarpsPerRow;
     const dim3 grid(static_cast<unsigned>((w_gate.rows + k_rpc - 1) / k_rpc));
     dispatch_dp4a_format(w_gate.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
         constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         launch_dense(gemv_swiglu_dp4a_kernel<k_fmt, M, WarpsPerRow, Evict>, grid, 256, 0, 1, false,
-                     use_pdl, stream, w_gate, w_up, q8.qs, q8.ds, out_u16, 0u);
+                     false, stream, w_gate, w_up, q8.qs, q8.ds, out_u16, 0u);
     });
 }
 
@@ -605,6 +600,11 @@ gemv_swiglu_native_wide_mma_kernel(const uint8_t* __restrict__ wg, const float* 
 
 bool supports_gemv_swiglu(const weights::Dense& w_gate, const weights::Dense& w_up,
                           int m) noexcept {
+    if (w_gate.format == weights::DenseFormat::fp8) {
+        return supports_fp8_a16(w_gate, m) && supports_fp8_a16(w_up, m) &&
+               w_gate.row_map == nullptr && w_up.row_map == nullptr && w_gate.rows == w_up.rows &&
+               w_gate.cols == w_up.cols;
+    }
     if (is_native_format(w_gate.format)) {
         if (!(m >= 1 && m <= k_max_batch_decode_m && native_fused_weight_ok(w_gate, false) &&
               native_fused_weight_ok(w_up, false) && w_gate.format == w_up.format &&
@@ -660,6 +660,14 @@ bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     auto* out_u16 = static_cast<uint16_t*>(out_bf16);
+    if (w_gate.format == weights::DenseFormat::fp8 &&
+        w_gate.layout == weights::DenseLayout::row_major) {
+        SEPPIA_CHECK(x_bf16 != nullptr && out_u16 != nullptr && q8_out_slot < 0,
+                     "dense::gemv_swiglu_bf16_prepared: fp8 format requires x_bf16 and out_bf16");
+        fp8_a16_swiglu_bf16(x_bf16, m, w_gate, w_up, out_bf16, w_gate.rows, Fp8A16Workspace{},
+                            facts, paths, stream);
+        return false;
+    }
     if (is_native_format(w_gate.format)) {
         SEPPIA_CHECK(x_bf16 != nullptr && out_u16 != nullptr && q8_out_slot < 0,
                      "dense::gemv_swiglu_bf16_prepared: native format requires x_bf16 and out_bf16");

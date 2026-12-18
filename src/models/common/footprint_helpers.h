@@ -5,6 +5,7 @@
 #include "seppia/kv.h"
 #include "seppia/memory_plan.h"
 #include "seppia/model_config.h"
+#include "seppia/weights_policy.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -151,12 +152,88 @@ inline bool is_moe_expert_tensor_name(std::string_view name) noexcept {
            name.find(".experts.") != std::string_view::npos;
 }
 
+inline bool is_lowbit_gguf_storage(weights::Storage st) noexcept {
+    switch (st) {
+        case weights::Storage::q2_0:
+        case weights::Storage::q2_k:
+        case weights::Storage::q3_k:
+        case weights::Storage::q4_0:
+        case weights::Storage::q4_1:
+        case weights::Storage::q4_k:
+        case weights::Storage::q5_0:
+        case weights::Storage::q5_1:
+        case weights::Storage::q5_k:
+        case weights::Storage::q6_k:
+        case weights::Storage::iq1_s:
+        case weights::Storage::iq1_m:
+        case weights::Storage::iq2_xxs:
+        case weights::Storage::iq2_xs:
+        case weights::Storage::iq2_s:
+        case weights::Storage::iq3_xxs:
+        case weights::Storage::iq3_s:
+        case weights::Storage::iq4_xs:
+        case weights::Storage::iq4_nl:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
+    return is_embed_tensor_name(name) || is_head_tensor_name(name) ||
+           name.find("ffn_gate_inp") != std::string_view::npos ||
+           name.find(".mlp.gate.") != std::string_view::npos ||
+           name.find("shared_expert_gate") != std::string_view::npos ||
+           name.starts_with("output_hc_") ||
+           name.find("hyper_connection_mixer") != std::string_view::npos;
+}
+
+inline std::size_t probe_external_drafter_bytes(const std::filesystem::path& drafter_path,
+                                                const gpu::Profile& profile) noexcept {
+    if (drafter_path.empty()) return 0;
+    std::error_code ec;
+    if (!std::filesystem::exists(drafter_path, ec) || ec) return 0;
+    const weights::DenseFormat draft_fmt =
+        profile.precision.dense == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
+                                                              : weights::DenseFormat::int8;
+    try {
+        const checkpoint::Bundle bundle(drafter_path);
+        std::size_t total = 0;
+        for (const std::string_view name : bundle.names()) {
+            if (const checkpoint::TensorInfo* ti = bundle.find(name); ti != nullptr) {
+                total += storage_tensor_bytes(*ti, draft_fmt);
+            }
+        }
+        if (total > 0) return total;
+    } catch (...) {
+    }
+    if (std::filesystem::is_regular_file(drafter_path, ec) && !ec) {
+        return static_cast<std::size_t>(std::filesystem::file_size(drafter_path, ec));
+    }
+    if (std::filesystem::is_directory(drafter_path, ec) && !ec) {
+        std::size_t total = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(drafter_path, ec)) {
+            if (ec) break;
+            if (entry.is_regular_file(ec) && !ec) {
+                const std::string ext = entry.path().extension().string();
+                if (ext == ".safetensors" || ext == ".gguf") {
+                    total += static_cast<std::size_t>(entry.file_size(ec));
+                }
+            }
+        }
+        return total;
+    }
+    return 0;
+}
+
 inline gpu::ModelFootprint probe_standard_footprint(
     const std::filesystem::path& model_path, const ModelConfig& cfg,
     const gpu::Profile& profile,
     std::span<const std::pair<std::filesystem::path, float>> loras,
     const std::optional<std::filesystem::path>& vision_path = std::nullopt,
-    const std::optional<std::filesystem::path>& ple_path = std::nullopt) {
+    const std::optional<std::filesystem::path>& ple_path = std::nullopt,
+    const std::optional<std::filesystem::path>& drafter_path = std::nullopt,
+    bool has_drafter = false) {
     gpu::ModelFootprint fp{};
     if (cfg.is_mla()) {
         fill_mla_kv_footprints(cfg, fp, kv::Format::fp8, true);
@@ -177,15 +254,20 @@ inline gpu::ModelFootprint probe_standard_footprint(
     fp.bytes_per_slot_state = std::size_t{16} << 20;
 
     std::vector<std::filesystem::path> extras;
-    if (ple_path.has_value() && !ple_path->empty()) extras.push_back(*ple_path);
+    const bool has_ple_override = ple_path.has_value() && !ple_path->empty();
+    if (has_ple_override) extras.push_back(*ple_path);
 
     if (model_path.empty()) {
         fp.embed_bytes = vocab * hidden * sizeof(uint16_t);
         fp.lm_head_bytes = vocab * hidden * sizeof(uint16_t);
+        if (has_drafter && drafter_path.has_value() && !drafter_path->empty()) {
+            fp.drafter_bytes = probe_external_drafter_bytes(*drafter_path, profile);
+        }
         return fp;
     }
 
-    checkpoint::Bundle bundle(model_path, extras);
+    checkpoint::Bundle bundle(model_path, extras,
+                              checkpoint::BundleOptions{.allow_override = has_ple_override});
     bool has_separate_head = false;
     bool has_embed = false;
     std::size_t embed_raw = 0;
@@ -227,6 +309,30 @@ inline gpu::ModelFootprint probe_standard_footprint(
             }
         }
         fp.static_dense_bytes += storage_tensor_bytes(*ti, profile.precision.dense);
+        if (bundle.gguf() != nullptr && ti->shape.size() == 2 &&
+            !is_excluded_fp8_repack_tensor(name)) {
+            const bool is_float = ti->storage == weights::Storage::bf16 ||
+                                  ti->storage == weights::Storage::f16 ||
+                                  ti->storage == weights::Storage::f32;
+            const std::size_t cols =
+                ti->shape[0] > 0 ? static_cast<std::size_t>(ti->shape[0]) : 0u;
+            const std::size_t rows =
+                ti->shape[1] > 0 ? static_cast<std::size_t>(ti->shape[1]) : 0u;
+            if (!is_float && weights::can_repack_dense_to_fp8(ti->storage) && rows >= 32 &&
+                cols >= 16 && (cols % 16) == 0) {
+                fp.has_gguf_quant_dense = true;
+                if (is_lowbit_gguf_storage(ti->storage)) {
+                    fp.has_lowbit_gguf_dense = true;
+                    const std::size_t fp8_bytes =
+                        math::align_up(rows * cols, std::size_t{256}) +
+                        math::align_up(rows * sizeof(float), std::size_t{256});
+                    const std::size_t orig_bytes = math::align_up(ti->bytes, std::size_t{256});
+                    if (fp8_bytes > orig_bytes) {
+                        fp.dense_fp8_repack_delta_bytes += (fp8_bytes - orig_bytes);
+                    }
+                }
+            }
+        }
     }
 
     if (has_separate_head) {
@@ -244,6 +350,12 @@ inline gpu::ModelFootprint probe_standard_footprint(
     }
     if (fp.vision_bytes > 0) {
         fp.vision_dynamic_peak_bytes = fp.vision_bytes + (std::size_t{128} << 20);
+    }
+    if (has_drafter && drafter_path.has_value() && !drafter_path->empty()) {
+        if (const std::size_t ext_drafter = probe_external_drafter_bytes(*drafter_path, profile);
+            ext_drafter > 0) {
+            fp.drafter_bytes = ext_drafter;
+        }
     }
 
     if (cfg.experts > 0) {

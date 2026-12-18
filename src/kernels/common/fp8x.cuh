@@ -115,4 +115,19 @@ __device__ __forceinline__ float e4m3_round(float x) {
         __nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3), __NV_E4M3)));
 }
 
+__device__ __forceinline__ void amax_to_ue8m0(float amax, uint8_t& ue8m0, float& inv) {
+    if (isfinite(amax) && amax > 0.0f) {
+        const float req = amax * (1.0f / 448.0f);
+        const uint32_t u = __float_as_uint(req);
+        int e = static_cast<int>((u >> 23) & 0xFFu) - 127;
+        if ((u & 0x007FFFFFu) != 0u) ++e;
+        e = max(-126, min(126, e));
+        ue8m0 = static_cast<uint8_t>(e + 127);
+        inv = __uint_as_float(static_cast<uint32_t>(127 - e) << 23);
+    } else {
+        ue8m0 = 0x7Fu;
+        inv = 0.0f;
+    }
+}
+
 }  // namespace seppia::kernels::fp8x

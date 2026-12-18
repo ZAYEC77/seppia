@@ -15,6 +15,9 @@
 namespace seppia::kernels::dense {
 
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_mxfp8_lt_min_m = 16;
+inline constexpr int k_mxfp8_lt_mid_min_m = 48;
+inline constexpr int k_mxfp8_lt_wide_min_m = 96;
 inline constexpr int k_max_batch_decode_m = 32;
 inline constexpr int k_small_gemm_max_m = 48;
 inline constexpr int k_max_mix_blocks = 5;
@@ -78,18 +81,28 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
                      void* ws, std::size_t ws_bytes, bool x_q8_ready, const gpu::Facts& facts,
                      const gpu::Paths& paths, Stream stream);
 
+struct MxMmaWorkspace {
+    void* scratch = nullptr;
+    std::size_t scratch_bytes = 0;
+};
+
 bool supports_mx_mma(const weights::Dense& w, int m, const gpu::Facts& facts,
                      const gpu::Paths& paths) noexcept;
 
 bool supports_mx_mma_pair(const weights::Dense& w_gate, const weights::Dense& w_up, int m,
                           const gpu::Facts& facts, const gpu::Paths& paths) noexcept;
 
+std::size_t mx_mma_scratch_bytes(int rows, int cols, int m, const gpu::Facts& facts,
+                                 bool pair_rows = false) noexcept;
+
 void mx_mma_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16,
-                 const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+                 const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
+                 const MxMmaWorkspace& ws = {});
 
 void mx_mma_gate_up_bf16(const void* x_bf16, int m, const weights::Dense& w_gate,
                          const weights::Dense& w_up, void* out_bf16, const gpu::Facts& facts,
-                         const gpu::Paths& paths, Stream stream);
+                         const gpu::Paths& paths, Stream stream,
+                         const MxMmaWorkspace& ws = {});
 
 bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,
                               const gpu::Paths& paths) noexcept;
@@ -138,7 +151,8 @@ void gemv_bf16_prepared(const void* x_bf16, int m, int cols, const weights::Dens
                         void* out_bf16, const gpu::Facts& facts, const gpu::Paths& paths,
                         Stream stream, int q8_slot = 0);
 
-bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows) noexcept;
+bool can_gemv_silu_q8(const weights::Dense& w, int m, int silu_rows, int tail_rows,
+                      bool require_q8_out = false) noexcept;
 
 void gemv_silu_q8(const void* x_bf16, int m, int cols, const weights::Dense& w,
                   const SiluQ8Spec& spec, bool x_q8_ready, void* silu_bf16_out, float* tail_out,
@@ -174,6 +188,74 @@ bool gemv_swiglu_bf16_prepared(const void* x_bf16, int m, int cols, const weight
                                const gpu::Paths& paths, Stream stream, int q8_in_slot = 0,
                                int q8_out_slot = -1);
 
+inline constexpr int k_fp8_a16_max_m = 32;
+
+struct Fp8A16Workspace {
+    void* scratch = nullptr;
+    std::size_t scratch_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<Fp8A16Workspace>);
+static_assert(!std::is_polymorphic_v<Fp8A16Workspace>);
+
+struct SigmoidGateSpec {
+    void* dst = nullptr;
+    const void* gate_logit = nullptr;
+    int gate_stride = 1;
+    int ld = 0;
+    bool dst_is_f32 = true;
+    bool gate_is_f32 = true;
+    bool add_to_dst = false;
+};
+static_assert(std::is_trivially_copyable_v<SigmoidGateSpec>);
+static_assert(!std::is_polymorphic_v<SigmoidGateSpec>);
+
+struct ResidualSpec {
+    void* dst = nullptr;
+    const float* stream_weights = nullptr;
+    int stream_count = 1;
+    bool dst_is_f32 = false;
+    const void* add_bf16 = nullptr;
+    const void* add_gate_logit = nullptr;
+    bool add_gate_is_f32 = false;
+    const float* bias_vec = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<ResidualSpec>);
+static_assert(!std::is_polymorphic_v<ResidualSpec>);
+
+bool supports_fp8_a16(const weights::Dense& w, int m) noexcept;
+
+std::size_t fp8_a16_scratch_bytes(int rows, int cols, int m, const gpu::Facts& facts,
+                                  bool pair_rows = false) noexcept;
+
+void fp8_a16_bf16(const void* x_bf16, int m, const weights::Dense& w, void* out_bf16, int out_ld,
+                  const Fp8A16Workspace& ws, const gpu::Facts& facts, const gpu::Paths& paths,
+                  Stream stream);
+
+void fp8_a16_f32(const void* x_bf16, int m, const weights::Dense& w, float* out_f32, int out_ld,
+                 bool round_to_bf16, float logit_softcap, const Fp8A16Workspace& ws,
+                 const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void fp8_a16_swiglu_bf16(const void* x_bf16, int m, const weights::Dense& w_gate,
+                         const weights::Dense& w_up, void* out_bf16, int out_ld,
+                         const Fp8A16Workspace& ws, const gpu::Facts& facts,
+                         const gpu::Paths& paths, Stream stream);
+
+void fp8_a16_silu_tail(const void* x_bf16, int m, const weights::Dense& w, const SiluQ8Spec& spec,
+                       void* silu_bf16_out, float* tail_out, const Fp8A16Workspace& ws,
+                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void fp8_a16_sigmoid_gate_add(const void* x_bf16, int m, const weights::Dense& w,
+                              const SigmoidGateSpec& spec, const Fp8A16Workspace& ws,
+                              const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void fp8_a16_gated_mix(const void* x_bf16, const void* xn_bf16, int m, const weights::Dense& w,
+                       const GatedMixSpec& spec, void* out_bf16, const Fp8A16Workspace& ws,
+                       const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
+void fp8_a16_scaled_residual_add(const void* x_bf16, int m, const weights::Dense& w,
+                                 const ResidualSpec& spec, const Fp8A16Workspace& ws,
+                                 const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+
 constexpr int gemv_topk_blocks(int valid_rows) noexcept {
     if (valid_rows <= 0) return 0;
     const int tiles = (valid_rows + 63) / 64;
@@ -186,7 +268,7 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
                float* stage_vals, int32_t* stage_ids, const gpu::Facts& facts,
                const gpu::Paths& paths, Stream stream);
 
-void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream);
+void dequant_rows(const weights::Dense& w, void* out_bf16, Stream stream, int max_source_rows = 0);
 
 void dequant_fp8_rows(const weights::Dense& w, void* out_fp8, float* out_scales, Stream stream);
 
@@ -333,8 +415,9 @@ void mix(const Mix& args, const gpu::Paths& paths, Stream stream);
 
 void mix_pair(const Mix& primary, const Mix& msg, const gpu::Paths& paths, Stream stream);
 
-void embed(const int64_t* tokens, int m, const void* table_bf16, const float* norm_w, float* out,
-           const gpu::Paths& paths, Stream stream, int hidden = 2304);
+void embed(const int64_t* tokens, int m, const void* table_bf16, int vocab_rows,
+           const float* norm_w, float* out, const gpu::Paths& paths, Stream stream,
+           int hidden = 2304);
 
 void embed(const int64_t* tokens, int m, const weights::Dense& table, const float* norm_w,
            float* out, const gpu::Paths& paths, Stream stream);
@@ -432,6 +515,36 @@ void head_logits(const void* x_bf16, const weights::Dense& w, float* out, Stream
 
 void quantize_act_fp8(const void* x_bf16, int rows, int cols, void* out_fp8, float* out_scales,
                       Stream stream);
+
+inline constexpr std::size_t mxfp8_swizzled_scale_bytes(int rows, int cols) noexcept {
+    if (rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
+    const std::size_t rows_pad = (static_cast<std::size_t>(rows) + 127u) & ~std::size_t{127u};
+    const std::size_t k_sf = static_cast<std::size_t>(cols >> 5);
+    const std::size_t k_sf_pad = (k_sf + 3u) & ~std::size_t{3u};
+    return rows_pad * k_sf_pad;
+}
+
+inline constexpr int mxfp8_cublaslt_min_m(const weights::Dense& w,
+                                          const gpu::Facts& facts) noexcept {
+    const int64_t sms = facts.sms > 0 ? static_cast<int64_t>(facts.sms) : int64_t{128};
+    const int64_t rows = w.rows > 0 ? static_cast<int64_t>(w.rows) : int64_t{0};
+    const int64_t grid_n = (rows + 127) / 128;
+    if (grid_n * 4 <= sms) return k_mxfp8_lt_min_m;
+    if (grid_n * 2 < sms) return k_mxfp8_lt_mid_min_m;
+    return k_mxfp8_lt_wide_min_m;
+}
+
+inline constexpr bool supports_mxfp8_cublaslt_shape(const weights::Dense& w, int m,
+                                                    const gpu::Facts& facts) noexcept {
+    return facts.has_block_scaled_mma && w.format == weights::DenseFormat::mxfp8 &&
+           w.layout == weights::DenseLayout::row_major && w.row_map == nullptr &&
+           w.swizzled_scales != nullptr && w.zeros == nullptr && w.group_elems == 0 &&
+           w.rows >= 64 && (w.rows % 16) == 0 && w.cols >= 256 && (w.cols % 32) == 0 &&
+           m >= mxfp8_cublaslt_min_m(w, facts);
+}
+
+void quantize_mxfp8_rows(const void* x_bf16, int rows, int rows_pad, int cols, uint8_t* out_fp8,
+                         uint8_t* out_scales_linear, uint8_t* out_scales_swz, Stream stream);
 
 void quantize_act_int8(const void* x_bf16, int slots, int slot_rows, int slot_stride, int cols,
                        int8_t* out_i8, float* out_scales, Stream stream);

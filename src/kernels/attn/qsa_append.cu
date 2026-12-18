@@ -1,6 +1,5 @@
 #include "kernels/attn/common.cuh"
-#include "kernels/attn/gqa_qsa.h"
-#include "kernels/attn/seal_codec.cuh"
+#include "kernels/attn/gqa_common.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -104,13 +103,16 @@ __device__ __forceinline__ void qsa_append_one_block(
 
 __device__ __forceinline__ void qsa_save_tail_warp(const uint16_t* __restrict__ k_raw,
                                                    int compress_ratio, int tokens, int64_t p0,
-                                                   float* __restrict__ k_raw_tail, int lane) {
+                                                   float* __restrict__ k_raw_tail, int lane,
+                                                   const int8_t* __restrict__ path = nullptr) {
     const int64_t n_end = p0 + tokens;
     const int64_t tail_start = (n_end / compress_ratio) * compress_ratio;
     const int64_t write_lo = p0 > tail_start ? p0 : tail_start;
     for (int64_t t = write_lo; t < n_end; ++t) {
+        const int dt = static_cast<int>(t - p0);
+        const int row_off = path != nullptr ? static_cast<int>(path[dt]) : dt;
         float v[4];
-        load_bf16x4(k_raw + static_cast<std::size_t>(t - p0) * k_qsa_head_dim + 4 * lane, v);
+        load_bf16x4(k_raw + static_cast<std::size_t>(row_off) * k_qsa_head_dim + 4 * lane, v);
         const int slot = static_cast<int>(t % compress_ratio);
         *reinterpret_cast<float4*>(
             k_raw_tail + static_cast<std::size_t>(slot) * k_qsa_head_dim + 4 * lane) =
@@ -196,15 +198,16 @@ qsa_save_tail_batch_kernel(QsaIndexAppendBatch args) {
                        args.k_raw_tail[f], lane);
 }
 
-enum class PackAppendKind : int { bf16 = 0, fp8 = 1, seal = 2 };
+enum class PackAppendKind : int { bf16 = 0, fp8 = 1, int8 = 2, seal = 3 };
 
 template <PackAppendKind Kind>
 __global__ void __launch_bounds__(k_append_nt)
 gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
                                  const uint16_t* __restrict__ v_src, int kv_heads,
                                  void* __restrict__ k_dst_raw, void* __restrict__ v_dst_raw,
-                                 uint16_t* __restrict__ k_sink, uint16_t* __restrict__ v_sink,
-                                 uint16_t* __restrict__ k_win, uint16_t* __restrict__ v_win,
+                                 void* __restrict__ aux_dst_raw, uint16_t* __restrict__ k_sink,
+                                 uint16_t* __restrict__ v_sink, uint16_t* __restrict__ k_win,
+                                 uint16_t* __restrict__ v_win,
                                  const uint16_t* __restrict__ k_idx_raw,
                                  const float* __restrict__ k_norm_weight, float norm_eps,
                                  int rotary_dim, float neg_2_log_theta_over_d, int compress_ratio,
@@ -221,6 +224,7 @@ gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
     if constexpr (Kind == PackAppendKind::seal) {
         (void)k_dst_raw;
         (void)v_dst_raw;
+        (void)aux_dst_raw;
         const int kv_items = tokens * kv_heads * k_gqa_seal_halves;
         for (int item = warp; item < kv_items; item += k_append_nw) {
             const int h = item % k_gqa_seal_halves;
@@ -265,25 +269,23 @@ gqa_pack_and_index_append_kernel(const uint16_t* __restrict__ k_src,
             const int64_t ptok = qsa_map_tok64(block_table, max_pages, p0 + tok);
             const std::size_t src_off =
                 (static_cast<std::size_t>(tok) * kv_heads + g) * k_gqa_head_dim;
-            const std::size_t dst_off =
-                (static_cast<std::size_t>(ptok) * kv_heads + g) * k_gqa_head_dim;
+            const std::size_t dst_tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+            const std::size_t dst_off = dst_tok_h * k_gqa_head_dim;
             if constexpr (Kind == PackAppendKind::fp8) {
-                auto* k_dst = static_cast<uint8_t*>(k_dst_raw);
-                auto* v_dst = static_cast<uint8_t*>(v_dst_raw);
-                float k0[4], k1[4], v0[4], v1[4];
-                load_bf16x4(k_src + src_off + 4 * lane, k0);
-                load_bf16x4(k_src + src_off + 128 + 4 * lane, k1);
-                load_bf16x4(v_src + src_off + 4 * lane, v0);
-                load_bf16x4(v_src + src_off + 128 + 4 * lane, v1);
-                *reinterpret_cast<uint32_t*>(k_dst + dst_off + 4 * lane) =
-                    fp8x::f32x4_to_e4m3x4(k0[0], k0[1], k0[2], k0[3]);
-                *reinterpret_cast<uint32_t*>(k_dst + dst_off + 128 + 4 * lane) =
-                    fp8x::f32x4_to_e4m3x4(k1[0], k1[1], k1[2], k1[3]);
-                *reinterpret_cast<uint32_t*>(v_dst + dst_off + 4 * lane) =
-                    fp8x::f32x4_to_e4m3x4(v0[0], v0[1], v0[2], v0[3]);
-                *reinterpret_cast<uint32_t*>(v_dst + dst_off + 128 + 4 * lane) =
-                    fp8x::f32x4_to_e4m3x4(v1[0], v1[1], v1[2], v1[3]);
+                auto* const k_dst = static_cast<uint8_t*>(k_dst_raw) + dst_off;
+                auto* const v_dst = static_cast<uint8_t*>(v_dst_raw) + dst_off;
+                auto* const aux_dst = static_cast<float2*>(aux_dst_raw) + dst_tok_h;
+                gqa_fp8_pack_warp_token(k_src + src_off, v_src + src_off, lane, k_dst, v_dst,
+                                        aux_dst);
+            } else if constexpr (Kind == PackAppendKind::int8) {
+                auto* const k_dst = static_cast<int8_t*>(k_dst_raw) + dst_off;
+                auto* const v_dst = static_cast<int8_t*>(v_dst_raw) + dst_off;
+                auto* const aux_dst =
+                    static_cast<uint16_t*>(aux_dst_raw) + dst_tok_h * (2 * k_gqa_i8_groups);
+                gqa_i8_pack_warp_token(k_src + src_off, v_src + src_off, lane, k_dst, v_dst,
+                                       aux_dst);
             } else {
+                (void)aux_dst_raw;
                 auto* k_dst = static_cast<uint16_t*>(k_dst_raw);
                 auto* v_dst = static_cast<uint16_t*>(v_dst_raw);
                 *reinterpret_cast<uint4*>(k_dst + dst_off + 8 * lane) =
@@ -310,7 +312,8 @@ __device__ __forceinline__ void qsa_append_one_block_paged(
     const uint16_t* __restrict__ k_raw, const float* __restrict__ k_norm_weight, float norm_eps,
     int rotary_dim, float neg_2_log_theta_over_d, int compress_ratio, int64_t p0, int64_t b,
     const int32_t* __restrict__ block_table, int max_pages, const float* __restrict__ k_raw_tail,
-    uint8_t* __restrict__ k_pool_fp8, float* s_vec_w, int lane) {
+    uint8_t* __restrict__ k_pool_fp8, float* s_vec_w, int lane,
+    const int8_t* __restrict__ path = nullptr) {
     const int blocks_per_page = k_kv_page_tokens / compress_ratio;
     const int bpp_shift = __ffs(blocks_per_page) - 1;
     const int lp = static_cast<int>(b >> bpp_shift);
@@ -329,8 +332,10 @@ __device__ __forceinline__ void qsa_append_one_block_paged(
             mu[2] += v.z;
             mu[3] += v.w;
         } else {
+            const int dt = static_cast<int>(t - p0);
+            const int row_off = path != nullptr ? static_cast<int>(path[dt]) : dt;
             float v[4];
-            load_bf16x4(k_raw + static_cast<int64_t>(t - p0) * k_qsa_head_dim + 4 * lane, v);
+            load_bf16x4(k_raw + static_cast<int64_t>(row_off) * k_qsa_head_dim + 4 * lane, v);
 #pragma unroll
             for (int e = 0; e < 4; ++e) mu[e] += v[e];
         }
@@ -425,6 +430,8 @@ qsa_append_slots_kernel(QsaIndexAppendSlots args, float neg_2_log_theta_over_d,
         return;
     }
 
+    const int8_t* const path =
+        args.slot_commits_dev != nullptr ? args.slot_commits_dev[b_slot].path : nullptr;
     const int64_t p0 = s.seq_tokens;
     const int64_t b_start = p0 / args.compress_ratio;
     const int64_t b_end = (p0 + acc) / args.compress_ratio;
@@ -439,7 +446,7 @@ qsa_append_slots_kernel(QsaIndexAppendSlots args, float neg_2_log_theta_over_d,
         qsa_append_one_block_paged(k_raw, args.k_norm_weight[f], args.norm_eps, args.rotary_dim,
                                    neg_2_log_theta_over_d, args.compress_ratio, p0, b, bt,
                                    args.max_pages_per_slot, k_raw_tail, args.k_pool_fp8[f],
-                                   s_vec[warp], lane);
+                                   s_vec[warp], lane, path);
     }
     __syncthreads();
     if (warp == 0) {
@@ -448,7 +455,7 @@ qsa_append_slots_kernel(QsaIndexAppendSlots args, float neg_2_log_theta_over_d,
         float* const k_raw_tail =
             args.k_raw_tail_base[f] +
             static_cast<int64_t>(s.slot_id) * args.tail_slot_stride_elems;
-        qsa_save_tail_warp(k_raw, args.compress_ratio, acc, p0, k_raw_tail, lane);
+        qsa_save_tail_warp(k_raw, args.compress_ratio, acc, p0, k_raw_tail, lane, path);
     }
     pdl_launch_dependents();
 }
@@ -581,8 +588,10 @@ void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& appe
         is_sealed_pack
             ? (seal_no_blocks && pack.k_sink != nullptr && pack.v_sink != nullptr &&
                pack.k_win != nullptr && pack.v_win != nullptr)
-            : ((pack.format == kv::Format::bf16 || pack.format == kv::Format::fp8) &&
-               pack.k_cache != nullptr && pack.v_cache != nullptr);
+            : ((pack.format == kv::Format::bf16 && pack.k_cache != nullptr &&
+                pack.v_cache != nullptr) ||
+               ((pack.format == kv::Format::fp8 || pack.format == kv::Format::int8) &&
+                pack.k_cache != nullptr && pack.v_cache != nullptr && pack.aux_cache != nullptr));
     const bool can_fuse =
         kv_ptrs_ok && pack.tokens > 0 && pack.tokens == append.tokens && pack.pos0 == append.pos0 &&
         pack.pos_dev == append.pos_dev && pack.block_table == append.block_table &&
@@ -610,7 +619,7 @@ void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& appe
     if (is_sealed_pack) {
         gqa_pack_and_index_append_kernel<PackAppendKind::seal><<<1u, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(pack.k), static_cast<const uint16_t*>(pack.v),
-            pack.shape.kv_heads, nullptr, nullptr, static_cast<uint16_t*>(pack.k_sink),
+            pack.shape.kv_heads, nullptr, nullptr, nullptr, static_cast<uint16_t*>(pack.k_sink),
             static_cast<uint16_t*>(pack.v_sink), static_cast<uint16_t*>(pack.k_win),
             static_cast<uint16_t*>(pack.v_win), static_cast<const uint16_t*>(append.k_raw),
             append.k_norm_weight, append.norm_eps, append.rotary_dim, neg_2_log_theta_over_d,
@@ -619,19 +628,27 @@ void gqa_pack_and_index_append(const GqaPackKv& pack, const QsaIndexAppend& appe
     } else if (pack.format == kv::Format::fp8) {
         gqa_pack_and_index_append_kernel<PackAppendKind::fp8><<<1u, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(pack.k), static_cast<const uint16_t*>(pack.v),
-            pack.shape.kv_heads, pack.k_cache, pack.v_cache, nullptr, nullptr, nullptr, nullptr,
-            static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight, append.norm_eps,
-            append.rotary_dim, neg_2_log_theta_over_d, append.compress_ratio, append.tokens,
-            append.pos0, append.pos_dev, append.block_table, append.max_pages, append.k_raw_tail,
-            append.k_pool_fp8);
+            pack.shape.kv_heads, pack.k_cache, pack.v_cache, pack.aux_cache, nullptr, nullptr,
+            nullptr, nullptr, static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight,
+            append.norm_eps, append.rotary_dim, neg_2_log_theta_over_d, append.compress_ratio,
+            append.tokens, append.pos0, append.pos_dev, append.block_table, append.max_pages,
+            append.k_raw_tail, append.k_pool_fp8);
+    } else if (pack.format == kv::Format::int8) {
+        gqa_pack_and_index_append_kernel<PackAppendKind::int8><<<1u, k_append_nt, 0, s>>>(
+            static_cast<const uint16_t*>(pack.k), static_cast<const uint16_t*>(pack.v),
+            pack.shape.kv_heads, pack.k_cache, pack.v_cache, pack.aux_cache, nullptr, nullptr,
+            nullptr, nullptr, static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight,
+            append.norm_eps, append.rotary_dim, neg_2_log_theta_over_d, append.compress_ratio,
+            append.tokens, append.pos0, append.pos_dev, append.block_table, append.max_pages,
+            append.k_raw_tail, append.k_pool_fp8);
     } else {
         gqa_pack_and_index_append_kernel<PackAppendKind::bf16><<<1u, k_append_nt, 0, s>>>(
             static_cast<const uint16_t*>(pack.k), static_cast<const uint16_t*>(pack.v),
             pack.shape.kv_heads, pack.k_cache, pack.v_cache, nullptr, nullptr, nullptr, nullptr,
-            static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight, append.norm_eps,
-            append.rotary_dim, neg_2_log_theta_over_d, append.compress_ratio, append.tokens,
-            append.pos0, append.pos_dev, append.block_table, append.max_pages, append.k_raw_tail,
-            append.k_pool_fp8);
+            nullptr, static_cast<const uint16_t*>(append.k_raw), append.k_norm_weight,
+            append.norm_eps, append.rotary_dim, neg_2_log_theta_over_d, append.compress_ratio,
+            append.tokens, append.pos0, append.pos_dev, append.block_table, append.max_pages,
+            append.k_raw_tail, append.k_pool_fp8);
     }
     CUDA_CHECK(cudaGetLastError());
 }

@@ -50,20 +50,19 @@ __device__ __forceinline__ void finalize_part_argmax(int r, int b, int parts, fl
     float* pv = part.v + static_cast<std::size_t>(r) * k_fast_parts;
     int32_t* pi = part.i + static_cast<std::size_t>(r) * k_fast_parts;
     if (threadIdx.x == 0) {
-        pv[b] = bv;
-        pi[b] = bi;
+        __stcg(&pv[b], bv);
+        __stcg(&pi[b], bi);
     }
     if (!finish_nparts(&done[r], parts, red)) return;
     bv = -CUDART_INF_F;
     bi = INT_MAX;
     if (threadIdx.x < parts) {
-        bv = const_cast<volatile float&>(pv[threadIdx.x]);
-        bi = const_cast<volatile int32_t&>(pi[threadIdx.x]);
+        bv = __ldcg(&pv[threadIdx.x]);
+        bi = __ldcg(&pi[threadIdx.x]);
     }
     fast_argmax(bv, bi, red);
     if (threadIdx.x == 0) {
         out[r] = bi == INT_MAX ? 0 : bi;
-        done[r] = 0u;
     }
 }
 

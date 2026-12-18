@@ -85,7 +85,9 @@ int main() {
     const Facts f5090_no120a = make_5090(false);
 
     SEPPIA_TEST_CHECK(is_supported(kv::Format::fp8, f3090));
-    SEPPIA_TEST_CHECK(is_supported(weights::DenseFormat::fp8, f3090));
+    SEPPIA_TEST_CHECK(!is_supported(weights::DenseFormat::fp8, f3090));
+    SEPPIA_TEST_CHECK(is_supported(weights::DenseFormat::fp8, f4090));
+    SEPPIA_TEST_CHECK(is_supported(weights::DenseFormat::int8, f3090));
     SEPPIA_TEST_CHECK(is_supported(weights::ExpertFormat::nvfp4, f3090));
 
     {
@@ -128,7 +130,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::fp8);
         SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::fp8);
         SEPPIA_TEST_CHECK(p.ctx == (CtxLimit{CtxMode::fixed, 262144}));
-        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 4096);
+        SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 8192);
         SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
         SEPPIA_TEST_CHECK(!p.is_embed_host);
         SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::resident);
@@ -249,6 +251,11 @@ int main() {
         Overrides bad_pdl{};
         bad_pdl.paths.pdl = PdlMode::on;
         SEPPIA_TEST_THROWS((void)pick(f3090, Preset::rtx_3090, bad_pdl);, std::invalid_argument);
+
+        Overrides bad_dense_fp8{};
+        bad_dense_fp8.dense = weights::DenseFormat::fp8;
+        SEPPIA_TEST_THROWS((void)pick(f3090, Preset::rtx_3090, bad_dense_fp8);,
+                           std::invalid_argument);
 
         Paths bad_l2_persist = pick(f3090, Preset::rtx_3090).precision.paths;
         bad_l2_persist.l2_persist = L2PersistMode::active_state;

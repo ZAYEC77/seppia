@@ -100,21 +100,6 @@ __device__ __forceinline__ void mma_m16n8k64_nvfp4(float (&d)[4], const uint32_t
 }
 #endif
 
-__device__ __forceinline__ void amax_to_ue8m0(float amax, uint8_t& ue8m0, float& inv) {
-    if (isfinite(amax) && amax > 0.0f) {
-        const float req = amax * (1.0f / 448.0f);
-        const uint32_t u = __float_as_uint(req);
-        int e = static_cast<int>((u >> 23) & 0xFFu) - 127;
-        if ((u & 0x007FFFFFu) != 0u) ++e;
-        e = max(-126, min(126, e));
-        ue8m0 = static_cast<uint8_t>(e + 127);
-        inv = __uint_as_float(static_cast<uint32_t>(127 - e) << 23);
-    } else {
-        ue8m0 = 0x7Fu;
-        inv = 0.0f;
-    }
-}
-
 __global__ void __launch_bounds__(256)
 quantize_mxfp8_bf16_kernel(const uint16_t* __restrict__ x_bf16, int rows, int cols,
                            uint8_t* __restrict__ out_codes, uint8_t* __restrict__ out_scales) {
@@ -132,7 +117,7 @@ quantize_mxfp8_bf16_kernel(const uint16_t* __restrict__ x_bf16, int rows, int co
 
     const std::size_t base = static_cast<std::size_t>(r) * static_cast<std::size_t>(cols) +
                              static_cast<std::size_t>(kb) * 32u + static_cast<std::size_t>(sub) * 8u;
-    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x_bf16 + base));
+    const uint4 raw = pdl_load_gpu_relaxed_u4(x_bf16 + base);
     float v[8];
     unpack_bf16x8(raw, v);
     float amax = 0.0f;
@@ -141,12 +126,13 @@ quantize_mxfp8_bf16_kernel(const uint16_t* __restrict__ x_bf16, int rows, int co
         v[i] = isfinite(v[i]) ? v[i] : 0.0f;
         amax = fmaxf(amax, fabsf(v[i]));
     }
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    const unsigned group_mask = 0xFu << ((tid & 31) & ~3);
+    amax = fmaxf(amax, __shfl_xor_sync(group_mask, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(group_mask, amax, 2));
 
     uint8_t ue8m0 = 0x7Fu;
     float inv = 0.0f;
-    amax_to_ue8m0(amax, ue8m0, inv);
+    fp8x::amax_to_ue8m0(amax, ue8m0, inv);
 
     const uint32_t p0 = fp8x::f32x4_to_e4m3x4(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
     const uint32_t p1 = fp8x::f32x4_to_e4m3x4(v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
@@ -182,7 +168,7 @@ template <int k_tm>
 struct Nvfp4GemmCfg {
     static constexpr int k_bk = 128;
     static constexpr int k_stages = k_tm <= 32 ? 3 : 4;
-    static constexpr int k_min_blocks = 2;
+    static constexpr int k_min_blocks = k_tm <= 32 ? 2 : 1;
     static constexpr int k_warp_m = k_tm / 2;
     static constexpr int k_mt = k_warp_m / 16;
     static constexpr int k_a_bytes = k_tm * (k_bk / 2);
@@ -299,16 +285,18 @@ __device__ __forceinline__ void store_dense_epilogue(
         for (int half = 0; half < 2; ++half) {
             const int r_loc = m_base + mt * 16 + g_id + half * 8;
             if (r_loc >= m_lim) continue;
-            const float rs = (row_scales != nullptr ? __ldg(row_scales + m0 + r_loc) : 1.0f) *
-                             scalar_scale;
+            const float rs =
+                (row_scales != nullptr ? pdl_load_gpu_relaxed_f32(row_scales + m0 + r_loc) : 1.0f) *
+                scalar_scale;
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int cl = n_base + nt * 8 + c * 2;
                 float c0 = acc[mt][nt][2 * half] * rs;
                 float c1 = acc[mt][nt][2 * half + 1] * rs;
                 if (col_scales != nullptr) {
-                    const float cs0 = (cl < n_lim) ? __ldg(col_scales + n0 + cl) : 0.0f;
-                    const float cs1 = (cl + 1 < n_lim) ? __ldg(col_scales + n0 + cl + 1) : 0.0f;
+                    const float cs0 = (cl < n_lim) ? ld_ro_weight_f32(col_scales + n0 + cl) : 0.0f;
+                    const float cs1 =
+                        (cl + 1 < n_lim) ? ld_ro_weight_f32(col_scales + n0 + cl + 1) : 0.0f;
                     c0 *= cs0;
                     c1 *= cs1;
                 }
@@ -342,8 +330,8 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
     using C = Mxfp8GemmCfg<k_tm>;
     const int n0 = static_cast<int>(blockIdx.x) * k_tn;
     const int m0 = static_cast<int>(blockIdx.y) * k_tm;
-    pdl_wait();
     if (m0 >= g.m || n0 >= g.n) {
+        pdl_wait();
         pdl_trigger();
         return;
     }
@@ -368,7 +356,7 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
     const int ch_ld = tid & 7;
     const uint32_t dst0 = swizzle_128(r_ld, ch_ld);
 
-    auto load_stage = [&](int ks, uint32_t stage_off) {
+    auto load_w_stage = [&](int ks, uint32_t stage_off) {
         const uint32_t base = smem_base + stage_off;
         const std::size_t k_off = static_cast<std::size_t>(ks) * C::k_bk +
                                   static_cast<std::size_t>(ch_ld) * 16u;
@@ -381,17 +369,6 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
                          g.w_codes + static_cast<std::size_t>(wr) * static_cast<std::size_t>(g.k) +
                              k_off,
                          w_valid);
-        }
-        constexpr int k_a_iters = k_tm / 32;
-#pragma unroll
-        for (int i = 0; i < k_a_iters; ++i) {
-            const int r = r_ld + i * 32;
-            const int a_valid = r < m_lim ? 16 : 0;
-            const int ar = r < m_lim ? (m0 + r) : m0;
-            cp_async16_z(base + dst0 + static_cast<uint32_t>(i * 4096),
-                         g.a_codes + static_cast<std::size_t>(ar) * static_cast<std::size_t>(g.k) +
-                             k_off,
-                         a_valid);
         }
         if (tid < k_tn) {
             if constexpr (k_fmt == DenseFormat::mxfp8) {
@@ -409,7 +386,24 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
                 cp_async4_z_u32(base + C::k_off_w_sc + static_cast<uint32_t>(tid * 4), sp,
                                 tid < n_lim ? 4 : 0);
             }
-        } else if (tid < k_tn + k_tm) {
+        }
+    };
+    auto load_a_stage = [&](int ks, uint32_t stage_off) {
+        const uint32_t base = smem_base + stage_off;
+        const std::size_t k_off = static_cast<std::size_t>(ks) * C::k_bk +
+                                  static_cast<std::size_t>(ch_ld) * 16u;
+        constexpr int k_a_iters = k_tm / 32;
+#pragma unroll
+        for (int i = 0; i < k_a_iters; ++i) {
+            const int r = r_ld + i * 32;
+            const int a_valid = r < m_lim ? 16 : 0;
+            const int ar = r < m_lim ? (m0 + r) : m0;
+            cp_async16_z(base + dst0 + static_cast<uint32_t>(i * 4096),
+                         g.a_codes + static_cast<std::size_t>(ar) * static_cast<std::size_t>(g.k) +
+                             k_off,
+                         a_valid);
+        }
+        if (tid >= k_tn && tid < k_tn + k_tm) {
             const int r = tid - k_tn;
             const int ar = r < m_lim ? (m0 + r) : m0;
             const uint8_t* sp = g.a_scales +
@@ -419,9 +413,18 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
                             r < m_lim ? 4 : 0);
         }
     };
+    auto load_stage = [&](int ks, uint32_t stage_off) {
+        load_w_stage(ks, stage_off);
+        load_a_stage(ks, stage_off);
+    };
 
+    if (0 < n_ks) load_w_stage(0, 0u);
+    pdl_wait();
+    pdl_trigger();
+    if (0 < n_ks) load_a_stage(0, 0u);
+    cp_async_commit();
 #pragma unroll
-    for (int s = 0; s < C::k_stages - 1; ++s) {
+    for (int s = 1; s < C::k_stages - 1; ++s) {
         if (s < n_ks) load_stage(s, static_cast<uint32_t>(s * C::k_stage_bytes));
         cp_async_commit();
     }
@@ -504,7 +507,7 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
             }
 
             if constexpr (k_fmt == DenseFormat::fp8_block) {
-                const float ws = __ldg(static_cast<const float*>(g.w_scales) +
+                const float ws = ld_ro_weight_f32(static_cast<const float*>(g.w_scales) +
                                        static_cast<std::size_t>(n0 >> 7) *
                                            static_cast<std::size_t>(n_k128) +
                                        ks);
@@ -530,7 +533,6 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
         (k_fmt == DenseFormat::fp8) ? static_cast<const float*>(g.w_scales) : nullptr;
     store_dense_epilogue<k_tm, C::k_mt>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n, lane,
                                         nullptr, col_scales, 1.0f, g.out_bf16);
-    pdl_trigger();
 }
 
 template <int k_tm>
@@ -539,8 +541,8 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
     using C = Nvfp4GemmCfg<k_tm>;
     const int n0 = static_cast<int>(blockIdx.x) * k_tn;
     const int m0 = static_cast<int>(blockIdx.y) * k_tm;
-    pdl_wait();
     if (m0 >= g.m || n0 >= g.n) {
+        pdl_wait();
         pdl_trigger();
         return;
     }
@@ -565,7 +567,7 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
     const int ch_ld = tid & 3;
     const uint32_t dst0 = swizzle_64(r_ld, ch_ld);
 
-    auto load_stage = [&](int ks, uint32_t stage_off) {
+    auto load_w_stage = [&](int ks, uint32_t stage_off) {
         const uint32_t base = smem_base + stage_off;
         const std::size_t k_off = static_cast<std::size_t>(ks) * 64u +
                                   static_cast<std::size_t>(ch_ld) * 16u;
@@ -579,6 +581,20 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
                              k_off,
                          r < n_lim ? 16 : 0);
         }
+        if (tid < k_tn) {
+            const int wr = tid < n_lim ? (n0 + tid) : n0;
+            const uint8_t* sp = static_cast<const uint8_t*>(g.w_scales) +
+                                static_cast<std::size_t>(wr) *
+                                    static_cast<std::size_t>(scale_row_bytes) +
+                                ks * 8;
+            cp_async8_z(base + C::k_off_w_sc + static_cast<uint32_t>(tid * 8), sp,
+                        tid < n_lim ? 8 : 0);
+        }
+    };
+    auto load_a_stage = [&](int ks, uint32_t stage_off) {
+        const uint32_t base = smem_base + stage_off;
+        const std::size_t k_off = static_cast<std::size_t>(ks) * 64u +
+                                  static_cast<std::size_t>(ch_ld) * 16u;
         if constexpr (k_tm == 32) {
             if (tid < 128) {
                 const int ar = r_ld < m_lim ? (m0 + r_ld) : m0;
@@ -602,15 +618,7 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
                     r < m_lim ? 16 : 0);
             }
         }
-        if (tid < k_tn) {
-            const int wr = tid < n_lim ? (n0 + tid) : n0;
-            const uint8_t* sp = static_cast<const uint8_t*>(g.w_scales) +
-                                static_cast<std::size_t>(wr) *
-                                    static_cast<std::size_t>(scale_row_bytes) +
-                                ks * 8;
-            cp_async8_z(base + C::k_off_w_sc + static_cast<uint32_t>(tid * 8), sp,
-                        tid < n_lim ? 8 : 0);
-        } else if (tid < k_tn + k_tm) {
+        if (tid >= k_tn && tid < k_tn + k_tm) {
             const int r = tid - k_tn;
             const int ar = r < m_lim ? (m0 + r) : m0;
             const uint8_t* sp = g.a_scales +
@@ -621,9 +629,18 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
                         r < m_lim ? 8 : 0);
         }
     };
+    auto load_stage = [&](int ks, uint32_t stage_off) {
+        load_w_stage(ks, stage_off);
+        load_a_stage(ks, stage_off);
+    };
 
+    if (0 < n_ks) load_w_stage(0, 0u);
+    pdl_wait();
+    pdl_trigger();
+    if (0 < n_ks) load_a_stage(0, 0u);
+    cp_async_commit();
 #pragma unroll
-    for (int s = 0; s < C::k_stages - 1; ++s) {
+    for (int s = 1; s < C::k_stages - 1; ++s) {
         if (s < n_ks) load_stage(s, static_cast<uint32_t>(s * C::k_stage_bytes));
         cp_async_commit();
     }
@@ -694,8 +711,6 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
                     ldmatrix_x4(a1, a_k + 3072u);
                     mma_nvfp4_row_x4<0>(acc[2], a0, b0, b1, sfa1_k, sfb_k);
                     mma_nvfp4_row_x4<1>(acc[3], a1, b0, b1, sfa1_k, sfb_k);
-                    asm volatile("" : "+f"(acc[0][0][0]), "+f"(acc[1][0][0]), "+f"(acc[2][0][0]),
-                                      "+f"(acc[3][0][0]));
                 }
             }
         }
@@ -707,7 +722,6 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
 
     store_dense_epilogue<k_tm, C::k_mt>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n, lane,
                                         g.a_factors, nullptr, g.global_scale, g.out_bf16);
-    pdl_trigger();
 }
 
 template <DenseFormat k_fmt>
@@ -753,10 +767,11 @@ bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& 
     } else if (w.format == DenseFormat::mxfp8 || w.format == DenseFormat::mxfp8_block32) {
         if ((reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) return false;
         if (m <= k_max_decode_m) return false;
+        if (supports_mxfp8_cublaslt_shape(w, m, facts)) return false;
     } else if (w.format == DenseFormat::fp8_block) {
         if (m <= k_max_decode_m) return false;
     } else {
-        if (m < 32) return false;
+        if (m <= k_fp8_a16_max_m || m >= 64) return false;
     }
     const int limit_bytes =
         facts.smem_block_optin_bytes > 0 ? facts.smem_block_optin_bytes : 101376;

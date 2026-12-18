@@ -703,16 +703,27 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
 
     const std::size_t row_bytes = q4::storage_row_bytes(storage, head_dim);
     const std::size_t blk_bytes =
-        storage == weights::Storage::fp8_e4m3
-            ? 32u
-            : (storage == weights::Storage::q8_0 ? 34u
-                                                 : (storage == weights::Storage::q4_1 ? 20u : 18u));
+        storage == weights::Storage::bf16
+            ? 64u
+            : (storage == weights::Storage::fp8_e4m3
+                   ? 32u
+                   : (storage == weights::Storage::q8_0
+                          ? 34u
+                          : (storage == weights::Storage::q4_1 ? 20u : 18u)));
     const int n_blocks = head_dim / 32;
     std::vector<uint8_t> table(static_cast<std::size_t>(pp.total_rows) * row_bytes);
     if (storage == weights::Storage::fp8_e4m3) {
         for (std::size_t i = 0; i < table.size(); ++i) {
             const uint32_t idx = static_cast<uint32_t>(i % 254u);
             table[i] = static_cast<uint8_t>(idx < 127u ? idx : (idx + 1u));
+        }
+    } else if (storage == weights::Storage::bf16) {
+        for (std::size_t i = 0; i + 1 < table.size(); i += 2) {
+            const float v =
+                static_cast<float>(static_cast<int>(rng.next() % 2048u) - 1024) / 64.0f;
+            const uint16_t bits = f32_to_bf16(v);
+            table[i] = static_cast<uint8_t>(bits & 0xFFu);
+            table[i + 1] = static_cast<uint8_t>(bits >> 8);
         }
     } else {
         for (uint64_t r = 0; r < pp.total_rows; ++r) {
@@ -767,8 +778,9 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
     q4::hash_tokens(pp, tok_h, prev_h, row_ids);
 
     const bool is_fp8 = (storage == weights::Storage::fp8_e4m3);
-    const double rel_bar = is_fp8 ? (1.0 / 128.0) : 2e-2;
-    const double abs_bar = is_fp8 ? 1e-6 : 1e-2;
+    const bool is_bf16 = (storage == weights::Storage::bf16);
+    const double rel_bar = is_fp8 ? (1.0 / 128.0) : (is_bf16 ? 0.0 : 2e-2);
+    const double abs_bar = is_fp8 ? 1e-6 : (is_bf16 ? 0.0 : 1e-2);
 
     const std::size_t out_elems = static_cast<std::size_t>(tokens) * pp.embed_dim;
     std::vector<double> ref(out_elems);
@@ -779,6 +791,13 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
             for (int d = 0; d < head_dim; ++d) {
                 dst_row[d] = static_cast<double>(
                     bf16_to_f32(f32_to_bf16(fp8_e4m3_to_f32(src_row[d]) * fp8_scale)));
+            }
+        } else if (is_bf16) {
+            for (int d = 0; d < head_dim; ++d) {
+                const uint16_t bits = static_cast<uint16_t>(
+                    static_cast<uint16_t>(src_row[2 * d]) |
+                    (static_cast<uint16_t>(src_row[2 * d + 1]) << 8));
+                dst_row[d] = static_cast<double>(bf16_to_f32(bits));
             }
         } else {
             model::dequant_row_f32(storage, src_row, head_dim, row_f32.data());
@@ -1138,7 +1157,7 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
     DeviceArray<int32_t> d_ids(h_ids);
     DeviceArray<float> d_vals(h_vals);
 
-    model::GraphCache<models::qwen4::SoloMegaGraphKey, std::monostate, 64> mega_cache;
+    model::GraphCache<models::qwen4::StepGraphKey, std::monostate, 24> mega_cache;
     kernels::head::SamplingParams sparams{};
     sparams.temperature = 0.7f;
     sparams.top_p = 0.95f;
@@ -1164,18 +1183,12 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
         CUDA_CHECK(cudaMemcpyAsync(d_args.get(), &h_args, sizeof(h_args), cudaMemcpyHostToDevice,
                                    ctx.stream.get()));
 
-        const models::qwen4::SoloMegaGraphKey key{
-            .prev_acc = 0,
-            .sparse_qsa = round >= 8,
-            .head_mode = models::HeadPath::pruned_topk,
-            .pruned_top_k = k_top_k,
-            .paged = (round % 2) == 0,
-            .moe_cache_active = false,
-            .drafter_tier = round / 6,
-            .use_uva_ple = true,
-            .need_dflash_taps = false,
-            .d2h_in_graph = false,
-            .stochastic = true,
+        const models::qwen4::StepGraphKey key{
+            .bucket_rows = static_cast<uint8_t>(k_nodes),
+            .head_kind = models::qwen4::StepHeadKind::pruned_topk,
+            .mode = models::qwen4::StepKind::solo_drafter_mega,
+            .flags = static_cast<uint8_t>(((round % 2) == 0 ? models::qwen4::k_step_flag_paged : 0u) |
+                                          (round >= 8 ? models::qwen4::k_step_flag_cvec_steer : 0u)),
         };
         const auto replay = model::capture_or_replay(mega_cache, key, ctx.stream.get(), [&] {
             q4k::apply_solo_step_args(d_args.get(), d_pos.get(), d_ple_prev.get(), 2,
@@ -1211,7 +1224,7 @@ bool test_solo_mega_graph_invariants(const GpuContext& ctx, Rng& rng) {
         }
         rng_counter += static_cast<uint64_t>(acc_r.accepted + 1);
     }
-    ok &= (mega_cache.entries.size() >= 4u);
+    ok &= (mega_cache.entries.size() == 4u);
     mega_cache.clear(ctx.stream.get());
     std::printf("%s solo_mega_graph_invariants\n", ok ? "PASS" : "FAIL");
     return ok;
@@ -1613,9 +1626,9 @@ int main() {
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::q4_1));
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::q8_0));
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::fp8_e4m3));
-        static_assert(!q4k::supports_ple_uva_storage(weights::Storage::bf16));
-        for (weights::Storage st :
-             {weights::Storage::iq4_nl, weights::Storage::q4_1, weights::Storage::q8_0}) {
+        static_assert(q4k::supports_ple_uva_storage(weights::Storage::bf16));
+        for (weights::Storage st : {weights::Storage::iq4_nl, weights::Storage::q4_1,
+                                    weights::Storage::q8_0, weights::Storage::bf16}) {
             for (int hd : {128, 64}) {
                 for (int m : {1, 8}) {
                     ok &= test_ple_uva_gather_dequant(ctx, rng, st, hd, m);

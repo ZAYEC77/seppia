@@ -4,6 +4,7 @@
 #include "core/perf.h"
 #include "pack_v3_writer.h"
 #include "engine/fake.h"
+#include "engine/kv_pool.h"
 #include "engine/scheduler.h"
 #include "inkling2_chat_fixture.h"
 #include "kernels/common/attr_cache.h"
@@ -16,6 +17,7 @@
 #include "test_support.h"
 #include "text/grammar.h"
 #include "tier/disk.h"
+#include "tier/slab.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -1430,6 +1432,109 @@ void test_perf_engine_notes_and_nvml_load_stress() {
     log::set_console_echo(true);
 }
 
+void test_kv_l123_tier_concurrent_stress() {
+    test::TempDir tmp("seppia_conc_kv_l123");
+    tier::Fingerprint fp{};
+    fp.model_hash = 0x5E991A1234567890ULL;
+    fp.kv_format = kv::Format::fp8;
+    auto disk = tier::disk::open(tmp.path(), 8192, fp);
+
+    KvPoolConfig pool_cfg{};
+    pool_cfg.page_tokens = 16;
+    pool_cfg.min_prefix_align_tokens = 16;
+    pool_cfg.max_slots = 8;
+    pool_cfg.reserved_max_pages = 128;
+    pool_cfg.mapped_pages = 128;
+    pool_cfg.grow_step_pages = 32;
+    pool_cfg.checkpoint_slots = 4;
+    pool_cfg.branch_mode = models::BranchMode::checkpointed;
+    pool_cfg.isolation = tier::CacheIsolation::tenant;
+    KvPool pool(pool_cfg);
+
+    std::mutex slab_mu;
+    tier::Slab slab(2048, 256);
+
+    constexpr int k_threads = 8;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            try {
+                gate.arrive_and_wait();
+                const uint64_t tenant = static_cast<uint64_t>(1 + (t % 3));
+                const std::byte tag = static_cast<std::byte>(t + 1);
+                std::vector<std::byte> blob(512, tag);
+                std::vector<std::byte> out(512);
+                for (int i = 0; i < 16; ++i) {
+                    std::vector<int32_t> toks(32);
+                    for (int k = 0; k < 32; ++k) {
+                        toks[static_cast<std::size_t>(k)] = 500 + t * 64 + (i % 4) * 8 + k;
+                    }
+                    const KvMatchResult m = pool.match_prefix(toks, {}, tenant);
+                    const int need = std::max(0, 2 - static_cast<int>(m.page_ids.size()));
+                    const int32_t sid =
+                        pool.admit_slot(static_cast<uint64_t>(t * 100 + i + 1), m, need, tenant);
+                    if (sid >= 0) {
+                        (void)pool.seal_pages(sid, toks);
+                        (void)pool.attach_checkpoint(sid, toks);
+                        pool.release_slot(sid);
+                    }
+
+                    tier::Entry entry{};
+                    entry.tokens = toks;
+                    entry.tenant_ns = tenant;
+                    std::vector<tier::SlabEvicted> evicted;
+                    uint64_t slab_id = 0;
+                    {
+                        std::lock_guard lock(slab_mu);
+                        if (auto alloc = slab.alloc(entry, blob.size(), &evicted)) {
+                            slab_id = alloc->id;
+                        }
+                        if (slab.usage().used_bytes > slab.budget_bytes()) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    if (slab_id != 0) (void)pool.attach_tier_entry(toks, {}, tenant, slab_id);
+
+                    for (const tier::SlabEvicted& ev : evicted) {
+                        pool.detach_tier_entry(ev.id);
+                        if (!ev.superseded && ev.meta) {
+                            if (auto did = disk->park_bytes(ev.meta->entry, blob)) {
+                                const uint64_t wrapped = *did | (uint64_t{1} << 63);
+                                (void)pool.attach_tier_entry(ev.meta->entry.tokens,
+                                                             ev.meta->entry.image_digests,
+                                                             ev.meta->entry.tenant_ns, wrapped);
+                                if (disk->restore_bytes(*did, out) && out.size() != blob.size()) {
+                                    failures.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            }
+                        }
+                    }
+
+                    (void)disk->find_prefix(toks, 16, tenant);
+                    (void)disk->list_entries();
+                    const tier::Stats ds = disk->stats();
+                    if (!ds.disk.has_value() || ds.disk->used_bytes > ds.disk->budget_bytes) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (t == 0 && (i % 7) == 0) {
+                        disk->clear(tier::TierMask::l3_disk);
+                        pool.clear_tier_entries();
+                    }
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(workers);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+    pool.verify_invariants();
+}
+
 }  // namespace
 
 int main() {
@@ -1442,6 +1547,7 @@ int main() {
         test_log_and_telemetry_stress();
         test_resolve_seed_stress();
         test_disk_tier_concurrent_stress();
+        test_kv_l123_tier_concurrent_stress();
         test_ple_prefetch_worker_concurrent_stress();
         test_r5_perf_engine_notes_and_pack_stress();
         test_request_scope_16_thread_and_overflow();

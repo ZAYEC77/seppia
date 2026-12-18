@@ -5,10 +5,12 @@
 #include "tier/slab.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -196,6 +198,106 @@ void test_auto_host_budget_and_retry() {
     }
 }
 
+void test_slab_churn_longest_prefix_and_bounds() {
+    using namespace seppia::tier;
+
+    {
+        Slab zero_slab(0, 256);
+        Entry e = make_entry({1, 2, 3});
+        SEPPIA_TEST_CHECK(!zero_slab.alloc(e, 1).has_value());
+        SEPPIA_TEST_EQ(e.tokens.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(zero_slab.usage().slots_used, 0);
+        SEPPIA_TEST_EQ(zero_slab.usage().used_bytes, std::size_t{0});
+    }
+
+    {
+        Slab slab(2048, 256);
+        SEPPIA_TEST_THROWS((void)Slab(1024, 300), std::invalid_argument);
+        Entry overflow_entry = make_entry({9, 9});
+        SEPPIA_TEST_CHECK(
+            !slab.alloc(overflow_entry, std::numeric_limits<std::size_t>::max()).has_value());
+        SEPPIA_TEST_EQ(overflow_entry.tokens.size(), std::size_t{2});
+
+        const auto p3 = slab.alloc(make_entry({1, 2, 3}), 256);
+        const auto p6 = slab.alloc(make_entry({1, 2, 3, 4, 5, 6}), 256);
+        SEPPIA_TEST_CHECK(p3.has_value() && p6.has_value());
+        SEPPIA_TEST_CHECK(slab.meta(p3->id) == nullptr);
+
+        const auto branch_a = slab.alloc(make_entry({1, 2, 3, 4, 5, 6, 7, 8, 9}), 256);
+        const auto branch_b = slab.alloc(make_entry({1, 2, 3, 99, 100}), 256);
+        SEPPIA_TEST_CHECK(branch_a.has_value() && branch_b.has_value());
+
+        const std::vector<int32_t> query_long{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        const auto hit_long = slab.find_prefix(query_long, 3);
+        SEPPIA_TEST_CHECK(hit_long.has_value());
+        SEPPIA_TEST_EQ(hit_long->id, branch_a->id);
+        SEPPIA_TEST_EQ(hit_long->matched_tokens, 9);
+
+        const std::vector<int32_t> query_branch{1, 2, 3, 99, 100, 101};
+        const auto hit_branch = slab.find_prefix(query_branch, 3);
+        SEPPIA_TEST_CHECK(hit_branch.has_value());
+        SEPPIA_TEST_EQ(hit_branch->id, branch_b->id);
+        SEPPIA_TEST_EQ(hit_branch->matched_tokens, 5);
+
+        Entry img_entry = make_entry({50, 51, 52, 53});
+        img_entry.image_digests.push_back(ImageDigest{1, 2, {1ULL, 2ULL, 3ULL, 4ULL}});
+        const auto img_alloc = slab.alloc(img_entry, 256);
+        SEPPIA_TEST_CHECK(img_alloc.has_value());
+        const std::vector<int32_t> img_query{50, 51, 52, 53, 54};
+        SEPPIA_TEST_CHECK(!slab.find_prefix(img_query, 2).has_value());
+        const ImageDigest wrong_img{1, 2, {9ULL, 8ULL, 7ULL, 6ULL}};
+        SEPPIA_TEST_CHECK(
+            !slab.find_prefix(img_query, 2, 0, std::span<const ImageDigest>(&wrong_img, 1))
+                 .has_value());
+        const ImageDigest right_img{1, 2, {1ULL, 2ULL, 3ULL, 4ULL}};
+        const auto img_hit =
+            slab.find_prefix(img_query, 2, 0, std::span<const ImageDigest>(&right_img, 1));
+        SEPPIA_TEST_CHECK(img_hit.has_value() && img_hit->id == img_alloc->id);
+    }
+
+    {
+        Slab churn(2048, 256);
+        std::vector<uint64_t> live_ids;
+        for (int step = 0; step < 64; ++step) {
+            const std::size_t payload_bytes = 128u + static_cast<std::size_t>((step % 4) * 192u);
+            Entry e = make_entry({1000 + step, 2000 + step, 3000 + step});
+            std::vector<SlabEvicted> evicted;
+            const auto alloc = churn.alloc(e, payload_bytes, &evicted);
+            SEPPIA_TEST_CHECK(alloc.has_value());
+            SEPPIA_TEST_CHECK(alloc->offset_bytes % 256u == 0u);
+            SEPPIA_TEST_CHECK(alloc->offset_bytes + alloc->aligned_bytes <= churn.budget_bytes());
+            SEPPIA_TEST_CHECK(churn.usage().used_bytes <= churn.budget_bytes());
+
+            live_ids.push_back(alloc->id);
+            for (const SlabEvicted& ev : evicted) {
+                live_ids.erase(std::remove(live_ids.begin(), live_ids.end(), ev.id),
+                               live_ids.end());
+            }
+
+            if ((step % 5) == 0 && !live_ids.empty()) {
+                churn.touch(live_ids.front());
+                const auto mru = churn.list_mru();
+                SEPPIA_TEST_CHECK(!mru.empty());
+                SEPPIA_TEST_EQ(mru.front().id, live_ids.front());
+            }
+
+            const auto mru = churn.list_mru();
+            std::vector<std::pair<std::size_t, std::size_t>> ranges;
+            ranges.reserve(mru.size());
+            std::size_t sum_bytes = 0;
+            for (const SlabAllocation& a : mru) {
+                ranges.emplace_back(a.offset_bytes, a.offset_bytes + a.aligned_bytes);
+                sum_bytes += a.aligned_bytes;
+            }
+            SEPPIA_TEST_EQ(sum_bytes, churn.usage().used_bytes);
+            std::sort(ranges.begin(), ranges.end());
+            for (std::size_t i = 1; i < ranges.size(); ++i) {
+                SEPPIA_TEST_CHECK(ranges[i - 1].second <= ranges[i].first);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -356,6 +458,7 @@ int main() {
     }
 
     test_auto_host_budget_and_retry();
+    test_slab_churn_longest_prefix_and_bounds();
 
     {
         SEPPIA_TEST_EQ(seppia::tier::parse_tier_mask("l1_vram"), seppia::tier::TierMask::l1_vram);
@@ -364,9 +467,9 @@ int main() {
         SEPPIA_TEST_EQ(seppia::tier::parse_tier_mask("all"), seppia::tier::TierMask::all);
         SEPPIA_TEST_CHECK(!seppia::tier::parse_tier_mask("bogus").has_value());
 
-        const auto tmp = std::filesystem::temp_directory_path() / "seppia_tier_mask_test";
-        std::filesystem::remove_all(tmp);
-        auto disk = seppia::tier::disk::open(tmp, std::size_t{4} << 20, seppia::tier::Fingerprint{});
+        seppia::test::TempDir mask_tmp("seppia_tier_mask_test");
+        auto disk =
+            seppia::tier::disk::open(mask_tmp.path(), std::size_t{4} << 20, seppia::tier::Fingerprint{});
         const std::vector<std::byte> payload(4096, std::byte{0x42});
         const auto id = disk->park_bytes(make_entry({1, 2, 3, 4}), payload, 0);
         SEPPIA_TEST_CHECK(id.has_value());
@@ -375,7 +478,6 @@ int main() {
         SEPPIA_TEST_EQ(disk->stats().disk->slots_used, 1);
         disk->clear(seppia::tier::TierMask::l3_disk);
         SEPPIA_TEST_EQ(disk->stats().disk->slots_used, 0);
-        std::filesystem::remove_all(tmp);
     }
 
     });

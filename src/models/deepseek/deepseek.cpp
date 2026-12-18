@@ -7,6 +7,7 @@
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
 #include "models/common/registry.h"
+#include "models/common/spec_helpers.h"
 #include "models/deepseek/engram.h"
 #include "models/deepseek/forward.h"
 #include "nn/ctx.h"
@@ -30,13 +31,6 @@ namespace seppia::models::deepseek {
 namespace {
 
 constexpr int k_prefill_chunk_tokens = 256;
-
-bool is_stop_token(int32_t tok, std::span<const int32_t> stops) noexcept {
-    for (int32_t s : stops) {
-        if (tok == s) return true;
-    }
-    return false;
-}
 
 std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<DeepSeekRuntime>(cfg, std::move(edit_plan));
@@ -65,8 +59,8 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     const std::size_t scratch_bytes =
         measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
                               k_prefill_chunk_tokens, max_ctx_);
-    state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, max_ctx_, 8,
-                                            scratch_bytes, stream_.get());
+    state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, cfg_.profile.precision.kv,
+                                            max_ctx_, 8, scratch_bytes, stream_.get());
     reserve_state_engram_stages();
 
     ckpt_logits_dev_ =

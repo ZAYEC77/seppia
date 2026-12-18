@@ -101,6 +101,11 @@ std::optional<weights::Dense> try_slice_dense_rows(const weights::Dense& w, int 
             row_bytes = static_cast<std::size_t>(w.cols);
             scale_row_bytes = sizeof(float);
             break;
+        case weights::DenseFormat::mxfp8:
+            if (w.scales == nullptr || (w.cols % 32) != 0) return std::nullopt;
+            row_bytes = static_cast<std::size_t>(w.cols);
+            scale_row_bytes = static_cast<std::size_t>(w.cols / 32);
+            break;
         case weights::DenseFormat::q2_k:
             if (w.scales != nullptr || (w.cols % 256) != 0) return std::nullopt;
             row_bytes = static_cast<std::size_t>(w.cols / 256) * 84u;
@@ -138,6 +143,7 @@ std::optional<weights::Dense> try_slice_dense_rows(const weights::Dense& w, int 
     weights::Dense out = w;
     out.data = base + byte_off;
     out.rows = rows;
+    out.swizzled_scales = nullptr;
     if (scale_row_bytes > 0) {
         out.scales = static_cast<const std::byte*>(w.scales) +
                      static_cast<std::size_t>(row_off) * scale_row_bytes;
@@ -279,19 +285,27 @@ void MtpDrafter::allocate_scratch() {
 void MtpDrafter::ensure_allocated(int ctx_tokens) {
     SEPPIA_CHECK(ctx_tokens >= 16, "qwen4::MtpDrafter: ctx_tokens must be >= 16");
     const int capped_ctx = std::min(ctx_tokens, k_mtp_max_ctx_tokens);
-    if (max_ctx_tokens_ == capped_ctx && kv_k_ != nullptr && kv_v_ != nullptr) return;
+    if (max_ctx_tokens_ == capped_ctx && kv_k_ != nullptr && kv_v_ != nullptr &&
+        (kv_aux_bytes_ == 0 || kv_aux_ != nullptr)) {
+        return;
+    }
 
     draft_graphs_.clear(rt_.stream());
     max_ctx_tokens_ = capped_ctx;
-    kv_k_bytes_ = kv::k_bytes(kv_fmt_, max_ctx_tokens_, rt_.model_);
-    kv_v_bytes_ = kv::v_bytes(kv_fmt_, max_ctx_tokens_, rt_.model_);
+    const int kv_heads = rt_.model_.kv_heads;
+    const int head_dim = rt_.model_.head_dim;
+    kv_k_bytes_ = kernels::attn::gqa_k_bytes(kv_fmt_, max_ctx_tokens_, kv_heads, head_dim);
+    kv_v_bytes_ = kernels::attn::gqa_v_bytes(kv_fmt_, max_ctx_tokens_, kv_heads, head_dim);
+    kv_aux_bytes_ = kernels::attn::gqa_aux_bytes(kv_fmt_, max_ctx_tokens_, kv_heads, head_dim);
 
     Bump b = Bump::measure();
     const std::size_t o_k = model::bump_offset(b, kv_k_bytes_);
     const std::size_t o_v = model::bump_offset(b, kv_v_bytes_);
+    const std::size_t o_aux = kv_aux_bytes_ > 0 ? model::bump_offset(b, kv_aux_bytes_) : 0;
     kv_arena_.resize(b.used_bytes(k_align_bytes));
     kv_k_ = kv_arena_.at(o_k);
     kv_v_ = kv_arena_.at(o_v);
+    kv_aux_ = kv_aux_bytes_ > 0 ? kv_arena_.at(o_aux) : nullptr;
 
     allocate_scratch();
     window_.max_ctx = max_ctx_tokens_;
@@ -532,6 +546,7 @@ void MtpDrafter::emit_kv_only(nn::Ctx& c, int tokens, const int32_t* tok_dev,
         pk.pos_dev = pos_dev;
         pk.k_cache = kv_k_;
         pk.v_cache = kv_v_;
+        pk.aux_cache = kv_aux_;
         pk.shape = kernels::attn::GqaShape{
             .q_heads = rt_.model_.q_heads,
             .kv_heads = kv_heads,
@@ -729,6 +744,7 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
             pk.pos_dev = pos_dev;
             pk.k_cache = kv_k_;
             pk.v_cache = kv_v_;
+            pk.aux_cache = kv_aux_;
             pk.shape = shape;
             kernels::attn::gqa_pack_kv(pk, c.stream);
 
@@ -745,6 +761,7 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
             dec.format = kv_fmt_;
             dec.k_cache = kv_k_;
             dec.v_cache = kv_v_;
+            dec.aux_cache = kv_aux_;
             dec.pos0 = 0;
             dec.pos_dev = pos_dev;
             dec.max_ctx_tokens = max_ctx_tokens_;
@@ -1413,6 +1430,9 @@ std::vector<ConstDeviceSpan> MtpDrafter::checkpoint_read_spans() const {
     }
     if (kv_v_ != nullptr && kv_v_bytes_ > 0) {
         spans.push_back(ConstDeviceSpan{kv_v_, kv_v_bytes_, 0, 1});
+    }
+    if (kv_aux_ != nullptr && kv_aux_bytes_ > 0) {
+        spans.push_back(ConstDeviceSpan{kv_aux_, kv_aux_bytes_, 0, 1});
     }
     return spans;
 }

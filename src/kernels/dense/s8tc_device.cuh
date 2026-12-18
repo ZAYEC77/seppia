@@ -1,9 +1,11 @@
 #pragma once
 
 #include "core/check.h"
+#include "kernels/common/atomic.cuh"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"
+#include "kernels/common/q8_emit.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/s8tc_tiles.cuh"
 
@@ -496,46 +498,9 @@ __device__ __forceinline__ void mma_raw_tile_step(const RawTile<Fmt>& rt,
     }
 }
 
-__device__ __forceinline__ void emit_q8_warp32(uint16_t bf_bits, int32_t* q8_qs_out,
-                                               float2* q8_ds_out, std::size_t blk, int lane) {
-    const float v = bf16_bits_to_f32(bf_bits);
-    float amax = fabsf(v);
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
-    }
-    const float d = amax * (1.0f / 127.0f);
-    const float inv_d = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
-    const int32_t q = max(-127, min(127, __float2int_rn(v * inv_d)));
-    int32_t sum_q = q;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        sum_q += __shfl_xor_sync(0xFFFFFFFFu, sum_q, off);
-    }
-    const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
-    const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
-    const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
-    const uint32_t b3 = __shfl_xor_sync(0xFFFFFFFFu, b1, 2);
-    if ((lane & 3) == 0) {
-        q8_qs_out[blk * 8u + static_cast<std::size_t>(lane >> 2)] =
-            static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
-    }
-    if (lane == 0) {
-        q8_ds_out[blk] = make_float2(d, d * static_cast<float>(sum_q));
-    }
-}
-
 __device__ __forceinline__ uint32_t splitk_arrive_last(uint32_t* split_done, int tile_idx,
                                                        int split_k) {
-    uint32_t ticket = 0u;
-    // Acquire-release atomic orders prior split_partial stores before last-CTA reduction.
-    asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
-                 : "=r"(ticket)
-                 : "l"(split_done + tile_idx)
-                 : "memory");
-    const uint32_t is_last = (ticket == static_cast<uint32_t>(split_k - 1)) ? 1u : 0u;
-    if (is_last != 0u) split_done[tile_idx] = 0u;
-    return is_last;
+    return splitk_arrive_last_u32(split_done, tile_idx, split_k);
 }
 
 __device__ __forceinline__ float sum_splitk_partials_cg(const float* base, int split_k,
@@ -595,6 +560,19 @@ __device__ __forceinline__ void accumulate_s8tc_k_loop(
             mma_raw_tile_step<Fmt, BT>(r1, q8_qs_sub, q8_ds_sub, 8, 5, loc_m, gid, gth, acc);
             mma_raw_tile_step<Fmt, BT>(r2, q8_qs_sub, q8_ds_sub, 8, 6, loc_m, gid, gth, acc);
             mma_raw_tile_step<Fmt, BT>(r3, q8_qs_sub, q8_ds_sub, 8, 7, loc_m, gid, gth, acc);
+        } else if constexpr (BT <= 4) {
+            RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(tp + 0u * k_tb, lane, gid, wpol);
+            pdl_wait();
+#pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                RawTile<Fmt> nxt{};
+                if (blk + 1 < 8) {
+                    nxt = fetch_raw_tile<Fmt, Evict>(tp + static_cast<std::size_t>(blk + 1) * k_tb,
+                                                     lane, gid, wpol);
+                }
+                mma_raw_tile_step<Fmt, BT>(cur, q8_qs_sub, q8_ds_sub, 8, blk, loc_m, gid, gth, acc);
+                cur = nxt;
+            }
         } else {
             RawTile<Fmt> r0 = fetch_raw_tile<Fmt, Evict>(tp + 0u * k_tb, lane, gid, wpol);
             pdl_wait();
@@ -607,7 +585,7 @@ __device__ __forceinline__ void accumulate_s8tc_k_loop(
             }
         }
     } else if (n_blks > 0) {
-        if constexpr (BT >= 2) {
+        if constexpr (BT > 4) {
             RawTile<Fmt> cur = fetch_raw_tile<Fmt, Evict>(tp, lane, gid, wpol);
             pdl_wait();
             mma_raw_tile_step<Fmt, BT>(cur, q8_qs_sub, q8_ds_sub, n_blks, 0, loc_m, gid, gth, acc);

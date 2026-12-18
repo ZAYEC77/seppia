@@ -1,3 +1,4 @@
+#include "kernels/common/fp8x.cuh"
 #include "kernels/gdn/gdn_device.cuh"
 
 #include "core/cuda_check.h"
@@ -134,6 +135,128 @@ inline bool is_strided_128_aligned(const __nv_bfloat16* x, const __nv_bfloat16* 
            ((reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u);
 }
 
+__device__ __forceinline__ uint32_t pack_s8x4_f32(float4 v, float inv_s) {
+    const int32_t q0 = max(-127, min(127, __float2int_rn(v.x * inv_s)));
+    const int32_t q1 = max(-127, min(127, __float2int_rn(v.y * inv_s)));
+    const int32_t q2 = max(-127, min(127, __float2int_rn(v.z * inv_s)));
+    const int32_t q3 = max(-127, min(127, __float2int_rn(v.w * inv_s)));
+    return (static_cast<uint32_t>(q0) & 0xFFu) | ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+           ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+           ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+}
+
+template <bool k_is_fp8, int k_heads_per_warp>
+__global__ void __launch_bounds__(256)
+gdn_out_norm_token_kernel(const __nv_bfloat16* __restrict__ x,
+                          const __nv_bfloat16* __restrict__ z, int z_row_stride,
+                          const float* __restrict__ weight, int tokens, int v_heads, float eps,
+                          uint8_t* __restrict__ out_q, float* __restrict__ out_scales) {
+    constexpr int k_warps = 8;
+    __shared__ float s_max[k_warps];
+
+    const int tok = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int val_dim = v_heads * 128;
+
+    if (tok >= tokens) {
+        if (tid == 0) out_scales[tok] = 0.0f;
+        const int cols16 = val_dim >> 4;
+        auto* qr = reinterpret_cast<uint4*>(out_q + static_cast<std::size_t>(tok) * val_dim);
+        for (int i = tid; i < cols16; i += 256) qr[i] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+
+    const std::size_t col = static_cast<std::size_t>(lane) * 4;
+    const float4 wv = detail::load4_f32(weight + col);
+    const std::size_t x_tok_base = static_cast<std::size_t>(tok) * val_dim;
+    const std::size_t z_tok_base = static_cast<std::size_t>(tok) * z_row_stride;
+
+    float4 yv[k_heads_per_warp];
+    float amax = 0.0f;
+#pragma unroll
+    for (int hi = 0; hi < k_heads_per_warp; ++hi) {
+        const int h = wid + hi * k_warps;
+        const std::size_t h_off = static_cast<std::size_t>(h) * 128 + col;
+        const float4 xv = load_bf16x4(x + x_tok_base + h_off);
+        const float4 zv = load_bf16x4(z + z_tok_base + h_off);
+        const float ss = warp_reduce_sum(dot4(xv, xv));
+        const float inv = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        const float4 y = make_float4(xv.x * inv * wv.x * sigmoid_f32(zv.x),
+                                     xv.y * inv * wv.y * sigmoid_f32(zv.y),
+                                     xv.z * inv * wv.z * sigmoid_f32(zv.z),
+                                     xv.w * inv * wv.w * sigmoid_f32(zv.w));
+        yv[hi] = y;
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w))));
+    }
+
+    amax = warp_reduce_max(amax);
+    if (lane == 0) s_max[wid] = amax;
+    __syncthreads();
+
+    float row_max = 0.0f;
+#pragma unroll
+    for (int w = 0; w < k_warps; ++w) row_max = fmaxf(row_max, s_max[w]);
+
+    constexpr float k_qmax = k_is_fp8 ? 448.0f : 127.0f;
+    const bool valid = (row_max > 1e-30f) && isfinite(row_max);
+    const float scale = valid ? (row_max * (1.0f / k_qmax)) : 0.0f;
+    const float inv_s = valid ? (k_qmax / row_max) : 0.0f;
+    if (tid == 0) out_scales[tok] = scale;
+
+#pragma unroll
+    for (int hi = 0; hi < k_heads_per_warp; ++hi) {
+        const int h = wid + hi * k_warps;
+        const std::size_t dst_off = x_tok_base + static_cast<std::size_t>(h) * 128 + col;
+        const uint32_t packed =
+            k_is_fp8 ? fp8x::f32x4_to_e4m3x4(yv[hi].x * inv_s, yv[hi].y * inv_s,
+                                             yv[hi].z * inv_s, yv[hi].w * inv_s)
+                     : pack_s8x4_f32(yv[hi], inv_s);
+        *reinterpret_cast<uint32_t*>(out_q + dst_off) = packed;
+    }
+}
+
+template <bool k_is_fp8>
+void launch_out_norm_token_quant(const __nv_bfloat16* x, const __nv_bfloat16* z, int z_row_stride,
+                                 const float* weight, int tokens, int padded_tokens, int v_heads,
+                                 int head_dim, float eps, uint8_t* out_q, float* out_scales,
+                                 cudaStream_t stream, const char* tag) {
+    SEPPIA_CHECK(tokens >= 0 && padded_tokens >= tokens && v_heads > 0 && head_dim == 128 &&
+                     (v_heads == 8 || v_heads == 16 || v_heads == 32 || v_heads == 64) &&
+                     z_row_stride >= v_heads * head_dim && (z_row_stride & 3) == 0,
+                 tag);
+    if (padded_tokens == 0) return;
+    SEPPIA_CHECK(x && z && weight && out_q && out_scales, tag);
+    SEPPIA_CHECK(((reinterpret_cast<std::uintptr_t>(x) & 7u) == 0u) &&
+                     ((reinterpret_cast<std::uintptr_t>(z) & 7u) == 0u) &&
+                     ((reinterpret_cast<std::uintptr_t>(weight) & 15u) == 0u) &&
+                     ((reinterpret_cast<std::uintptr_t>(out_q) & 15u) == 0u),
+                 tag);
+    const unsigned grid = static_cast<unsigned>(padded_tokens);
+    switch (v_heads) {
+        case 8:
+            gdn_out_norm_token_kernel<k_is_fp8, 1><<<grid, 256, 0, stream>>>(
+                x, z, z_row_stride, weight, tokens, v_heads, eps, out_q, out_scales);
+            break;
+        case 16:
+            gdn_out_norm_token_kernel<k_is_fp8, 2><<<grid, 256, 0, stream>>>(
+                x, z, z_row_stride, weight, tokens, v_heads, eps, out_q, out_scales);
+            break;
+        case 32:
+            gdn_out_norm_token_kernel<k_is_fp8, 4><<<grid, 256, 0, stream>>>(
+                x, z, z_row_stride, weight, tokens, v_heads, eps, out_q, out_scales);
+            break;
+        case 64:
+            gdn_out_norm_token_kernel<k_is_fp8, 8><<<grid, 256, 0, stream>>>(
+                x, z, z_row_stride, weight, tokens, v_heads, eps, out_q, out_scales);
+            break;
+        default:
+            SEPPIA_CHECK(false, tag);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 }  // namespace
 
 void rms_norm_gated_sigmoid(const float* x, const __nv_bfloat16* z, const float* weight, int rows,
@@ -216,6 +339,25 @@ bool rms_norm_gated_sigmoid_strided_q8(const __nv_bfloat16* x, const __nv_bfloat
     rms_norm_gated_sigmoid_strided(x, z, z_row_stride, weight, tokens, v_heads, head_dim, eps, out,
                                    stream);
     return false;
+}
+
+void rms_norm_gated_sigmoid_quant_fp8(const __nv_bfloat16* x, const __nv_bfloat16* z,
+                                      int z_row_stride, const float* weight, int tokens,
+                                      int padded_tokens, int v_heads, int head_dim, float eps,
+                                      uint8_t* out_fp8, float* out_scales, cudaStream_t stream) {
+    launch_out_norm_token_quant<true>(x, z, z_row_stride, weight, tokens, padded_tokens, v_heads,
+                                      head_dim, eps, out_fp8, out_scales, stream,
+                                      "gdn::rms_norm_gated_sigmoid_quant_fp8: invalid arguments");
+}
+
+void rms_norm_gated_sigmoid_quant_int8(const __nv_bfloat16* x, const __nv_bfloat16* z,
+                                       int z_row_stride, const float* weight, int tokens,
+                                       int v_heads, int head_dim, float eps, int8_t* out_i8,
+                                       float* out_scales, cudaStream_t stream) {
+    launch_out_norm_token_quant<false>(x, z, z_row_stride, weight, tokens, tokens, v_heads,
+                                       head_dim, eps, reinterpret_cast<uint8_t*>(out_i8),
+                                       out_scales, stream,
+                                       "gdn::rms_norm_gated_sigmoid_quant_int8: invalid arguments");
 }
 
 }  // namespace seppia::kernels::gdn

@@ -2,6 +2,7 @@
 
 #include "models/common/footprint_helpers.h"
 #include "models/common/probe_helpers.h"
+#include "models/qwen4/arch.h"
 #include "models/qwen4/prompt.h"
 
 #include <cstdint>
@@ -93,11 +94,52 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
 
 gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
-    gpu::ModelFootprint fp = probe_standard_footprint(in.model_path, cfg, in.profile, in.loras,
-                                                      in.vision_path, in.ple_path);
-    fill_gqa_kv_footprints(cfg, fp, kv::Format::fp8, true);
-    fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)] = gpu::KvFormatFootprint{};
-    fp.kv_fallback[static_cast<std::size_t>(kv::Format::k8v4)] = kv::Format::fp8;
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(in.model_path, cfg, in.profile, in.loras, in.vision_path,
+                                 in.ple_path, in.drafter_path, in.has_drafter);
+    fp.supports_nvme_experts = false;
+    const weights::DenseFormat dense_fmt = in.profile.precision.dense;
+    if (!in.model_path.empty() &&
+        (dense_fmt == weights::DenseFormat::fp8 || dense_fmt == weights::DenseFormat::mxfp8 ||
+         dense_fmt == weights::DenseFormat::int8 || dense_fmt == weights::DenseFormat::int4)) {
+        const int hidden = cfg.hidden > 0 ? cfg.hidden : k_hidden;
+        const int idx_qh = cfg.indexer_q_heads > 0 ? cfg.indexer_q_heads : k_idx_q_heads;
+        const int idx_kvh = cfg.indexer_kv_heads > 0 ? cfg.indexer_kv_heads : k_idx_kv_heads;
+        const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
+        const std::size_t idx_elems =
+            static_cast<std::size_t>(num_full_layers(cfg)) *
+            static_cast<std::size_t>((idx_qh + idx_kvh) * idx_hd) *
+            static_cast<std::size_t>(hidden);
+        std::size_t ple_elems = 0;
+        if (cfg.ple_layer_idx >= 0) {
+            const int hc = cfg.hc_count > 0 ? cfg.hc_count : k_hc_count;
+            const int ple_dim = cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim;
+            ple_elems = static_cast<std::size_t>(hc * hidden + hidden) *
+                        static_cast<std::size_t>(ple_dim);
+        }
+        const std::size_t bf16_bytes = (idx_elems + ple_elems) * sizeof(uint16_t);
+        fp.static_dense_bytes +=
+            (dense_fmt == weights::DenseFormat::int4) ? (bf16_bytes * 3u / 4u) : (bf16_bytes / 2u);
+    }
+    fp.default_kv_format = kv::Format::int8;
+    fp.prefer_default_kv_format = true;
+    const std::size_t full_layers = static_cast<std::size_t>(num_full_layers(cfg));
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto fmt = static_cast<kv::Format>(i);
+        fp.kv_fallback[i] = kv::Format::int8;
+        if (!is_supported_kv_format(fmt)) {
+            fp.kv_by_format[i] = gpu::KvFormatFootprint{};
+            continue;
+        }
+        const int page_tokens = kernels::attn::k_kv_page_tokens;
+        const std::size_t page_bytes =
+            full_layers * single_layer_kv_bytes(fmt, page_tokens, cfg).sum();
+        fp.kv_by_format[i] = gpu::KvFormatFootprint{
+            .page_tokens = page_tokens,
+            .bytes_per_page = page_bytes,
+            .fixed_bytes = kv::fixed_bytes(fmt, cfg),
+        };
+    }
     fp.has_slot_checkpoints = true;
     fp.bytes_per_checkpoint = std::size_t{64} << 20;
     return fp;

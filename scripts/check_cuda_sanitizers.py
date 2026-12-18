@@ -149,7 +149,7 @@ def build_sanitizer_cmd(
     if tool == "memcheck":
         cmd += ["--leak-check", "full" if full else "no"]
     elif tool == "initcheck":
-        cmd += ["--initcheck-track-filtered-global-memory", "no"]
+        cmd += ["--initcheck-address-space", "all"]
     cmd.extend(test.command)
     if use_fast and test.supports_fast and "--fast" not in test.command:
         cmd.append("--fast")
@@ -209,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--full",
         action="store_true",
-        help="Full sweep: add initcheck (--initcheck-track-filtered-global-memory no), memcheck --leak-check full, disable --fast",
+        help="Full sweep: add initcheck (--initcheck-address-space all), memcheck --leak-check full, disable --fast",
     )
     ap.add_argument("--filter", dest="pattern", help="Regex filter over CTest names or binary names")
     ap.add_argument("--fast", dest="fast", action="store_true", default=None, help="Pass --fast to tests declaring sanitizer_fast")

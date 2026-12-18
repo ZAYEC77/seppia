@@ -577,14 +577,15 @@ gemv_mma_q8_split_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
         if (pm < M) {
             const float sum =
                 sm.red[0][pm][pr] + sm.red[1][pm][pr] + sm.red[2][pm][pr] + sm.red[3][pm][pr];
-            split_partial[(static_cast<std::size_t>(bx) * SplitK + static_cast<std::size_t>(sk)) *
-                              16 * M +
-                          pm * 16 + pr] = sum;
+            __stcg(&split_partial[(static_cast<std::size_t>(bx) * SplitK +
+                                   static_cast<std::size_t>(sk)) *
+                                      16 * M +
+                                  pm * 16 + pr],
+                   sum);
         }
-        __threadfence();
         __syncthreads();
         if (tid == 0) {
-            sm_is_last = (atomicAdd(split_done + bx, 1u) == static_cast<uint32_t>(SplitK - 1));
+            sm_is_last = (splitk_arrive_last_u32(split_done, bx, SplitK) != 0u);
         }
         __syncthreads();
         if (!sm_is_last) return;
@@ -594,27 +595,26 @@ gemv_mma_q8_split_kernel(weights::Dense w, const int32_t* __restrict__ q8_qs,
                                          static_cast<std::size_t>(pm) * 16 + pr;
 #pragma unroll
             for (int k = 0; k < SplitK; ++k) {
-                total += split_partial[base_off + static_cast<std::size_t>(k) * 16 * M];
+                total += __ldcg(&split_partial[base_off + static_cast<std::size_t>(k) * 16 * M]);
             }
             epi.store1(r0 + pr, pm, total);
         }
-        __syncthreads();
-        if (tid == 0) split_done[bx] = 0u;
     }
 }
 
 template <weights::DenseFormat Fmt, int M, int Chunks, class Epi, bool Gather, l2::Evict Evict>
 void launch_mma_cpasync(dim3 grid, bool use_pdl, cudaStream_t stream, const weights::Dense& w,
                         const Q8ScratchDev& q8, Epi epi) {
+    (void)use_pdl;
     if constexpr (Fmt == weights::DenseFormat::q5_k) {
         constexpr auto k_fn = gemv_mma_q5k_cpasync_kernel<M, Chunks, Epi, Gather, Evict>;
         set_smem_carveout_once(k_fn, 100);
-        launch_dense(k_fn, grid, Chunks * 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u,
+        launch_dense(k_fn, grid, Chunks * 128, 0, 1, false, false, stream, w, q8.qs, q8.ds, 0u,
                      epi);
     } else {
         constexpr auto k_fn = gemv_mma_q6k_cpasync_kernel<M, Chunks, Epi, Gather, Evict>;
         set_smem_carveout_once(k_fn, 100);
-        launch_dense(k_fn, grid, Chunks * 128, 0, 1, false, use_pdl, stream, w, q8.qs, q8.ds, 0u,
+        launch_dense(k_fn, grid, Chunks * 128, 0, 1, false, false, stream, w, q8.qs, q8.ds, 0u,
                      epi);
     }
 }
@@ -633,7 +633,8 @@ void launch_mma_q5q6_fmt(const weights::Dense& w, const Q8ScratchDev& q8, int sm
         }
         return;
     }
-    launch_dense(gemv_mma_q5q6_kernel<Fmt, M, Epi, Gather, Evict>, grid, 128, 0, 1, false, use_pdl,
+    (void)use_pdl;
+    launch_dense(gemv_mma_q5q6_kernel<Fmt, M, Epi, Gather, Evict>, grid, 128, 0, 1, false, false,
                  stream, w, q8.qs, q8.ds, 0u, epi);
 }
 
@@ -656,10 +657,11 @@ bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, bo
             return true;
         }
     }
+    (void)use_pdl;
     if (n_tiles >= 64) {
         const dim3 grid(static_cast<unsigned>(n_tiles));
         launch_dense(gemv_mma_q8_split_kernel<M, 1, Epi, Gather, Evict>, grid, 128, 0, 1, false,
-                     use_pdl, stream, w, q8.qs, q8.ds, nullptr, nullptr, 0u, epi);
+                     false, stream, w, q8.qs, q8.ds, nullptr, nullptr, 0u, epi);
         return true;
     }
     return false;
@@ -668,12 +670,13 @@ bool try_launch_mma_q8_split(const weights::Dense& w, const Q8ScratchDev& q8, bo
 template <int M, int WarpsPerRow, class Epi, l2::Evict Evict>
 void launch_dp4a_gemv_wpr(const weights::Dense& w, const Q8ScratchDev& q8, bool use_pdl,
                           cudaStream_t stream, Epi epi) {
+    (void)use_pdl;
     constexpr int k_rpc = 8 / WarpsPerRow;
     const dim3 grid(static_cast<unsigned>((w.rows + k_rpc - 1) / k_rpc));
     dispatch_dp4a_format(w.format, "dense: unsupported dp4a format", [&](auto fmt_tag) {
         constexpr weights::DenseFormat k_fmt = std::decay_t<decltype(fmt_tag)>::value;
         launch_dense(gemv_dp4a_kernel<k_fmt, M, WarpsPerRow, Epi, Evict>, grid, 256, 0, 1, false,
-                     use_pdl, stream, w, q8.qs, q8.ds, 0u, epi);
+                     false, stream, w, q8.qs, q8.ds, 0u, epi);
     });
 }
 

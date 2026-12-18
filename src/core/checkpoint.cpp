@@ -251,18 +251,202 @@ bool is_checkpoint_file(const std::filesystem::path& path) noexcept {
     }
 }
 
+std::filesystem::path expand_tilde_path(std::string_view raw) {
+    namespace fs = std::filesystem;
+    if (raw.empty()) return {};
+    if (raw == "~" || (raw.size() >= 2 && raw[0] == '~' && (raw[1] == '/' || raw[1] == '\\'))) {
+        const fs::path home = os::home_dir();
+        if (!home.empty()) {
+            return raw.size() == 1 ? home : (home / os::path_from_utf8(raw.substr(2)));
+        }
+    }
+    return os::path_from_utf8(raw);
+}
+
+std::string trim_ascii(std::string_view s) {
+    std::size_t b = 0;
+    std::size_t e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) {
+        --e;
+    }
+    return std::string(s.substr(b, e - b));
+}
+
+bool is_disabled_env(std::string_view v) {
+    if (v.size() != 3 && v.size() != 4) return false;
+    const std::string low = parse::ascii_lower(v);
+    return low == "off" || low == "none";
+}
+
+bool is_explicit_relative_spec(std::string_view raw) noexcept {
+    if (raw == "." || raw == "..") return true;
+    if (raw.size() >= 2 && raw[0] == '.' && (raw[1] == '/' || raw[1] == '\\')) return true;
+    if (raw.size() >= 3 && raw[0] == '.' && raw[1] == '.' && (raw[2] == '/' || raw[2] == '\\')) {
+        return true;
+    }
+    return false;
+}
+
+std::vector<std::filesystem::path> seppia_model_roots() {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> out;
+    auto push_unique = [&](fs::path p) {
+        if (p.empty()) return;
+        std::error_code ec;
+        for (const fs::path& existing : out) {
+            if (existing == p) return;
+            if (fs::exists(existing, ec) && fs::exists(p, ec) && fs::equivalent(existing, p, ec) &&
+                !ec) {
+                return;
+            }
+        }
+        out.push_back(std::move(p));
+    };
+    const std::string env_models = trim_ascii(os::env_var("SEPPIA_MODELS"));
+    if (!env_models.empty()) {
+        if (!is_disabled_env(env_models)) push_unique(expand_tilde_path(env_models));
+        return out;
+    }
+    if (const fs::path home = os::home_dir(); !home.empty()) {
+        push_unique(home / ".seppia" / "models");
+        push_unique(home / ".cache" / "seppia" / "models");
+    }
+    return out;
+}
+
+std::filesystem::path hf_hub_cache_root() {
+    namespace fs = std::filesystem;
+    const std::string hub_env = trim_ascii(os::env_var("HF_HUB_CACHE"));
+    if (!hub_env.empty()) {
+        return is_disabled_env(hub_env) ? fs::path{} : expand_tilde_path(hub_env);
+    }
+    const std::string hf_home = trim_ascii(os::env_var("HF_HOME"));
+    if (!hf_home.empty()) {
+        return is_disabled_env(hf_home) ? fs::path{} : (expand_tilde_path(hf_home) / "hub");
+    }
+    const std::string xdg = trim_ascii(os::env_var("XDG_CACHE_HOME"));
+    if (!xdg.empty()) return expand_tilde_path(xdg) / "huggingface" / "hub";
+    if (const fs::path home = os::home_dir(); !home.empty()) {
+        return home / ".cache" / "huggingface" / "hub";
+    }
+    return {};
+}
+
+std::filesystem::path resolve_hf_hub_entry(const std::filesystem::path& hub_root,
+                                           std::string_view spec) {
+    namespace fs = std::filesystem;
+    if (hub_root.empty() || spec.empty()) return {};
+    std::string norm(spec);
+    std::replace(norm.begin(), norm.end(), '\\', '/');
+    const std::size_t s1 = norm.find('/');
+    if (s1 == std::string::npos || s1 == 0 || s1 + 1 >= norm.size()) return {};
+    const std::size_t s2 = norm.find('/', s1 + 1);
+    const std::string_view org(norm.data(), s1);
+    std::string_view repo_rev =
+        (s2 == std::string::npos) ? std::string_view(norm).substr(s1 + 1)
+                                  : std::string_view(norm).substr(s1 + 1, s2 - s1 - 1);
+    const std::string_view subpath =
+        (s2 == std::string::npos) ? std::string_view{} : std::string_view(norm).substr(s2 + 1);
+    std::string_view repo = repo_rev;
+    std::string_view rev = "main";
+    if (const std::size_t at = repo_rev.find('@'); at != std::string_view::npos) {
+        repo = repo_rev.substr(0, at);
+        rev = repo_rev.substr(at + 1);
+    }
+    if (repo.empty() || rev.empty() || org == "." || org == ".." || repo == "." || repo == "..") {
+        return {};
+    }
+    const fs::path repo_dir =
+        hub_root / os::path_from_utf8("models--" + std::string(org) + "--" + std::string(repo));
+    std::error_code ec;
+    if (!fs::is_directory(repo_dir, ec)) return {};
+
+    fs::path snap_dir;
+    const fs::path direct_snap = repo_dir / "snapshots" / os::path_from_utf8(rev);
+    if (fs::is_directory(direct_snap, ec)) {
+        snap_dir = direct_snap;
+    } else {
+        const fs::path ref_file = repo_dir / "refs" / os::path_from_utf8(rev);
+        if (fs::is_regular_file(ref_file, ec)) {
+            const std::string sha = trim_ascii(os::read_text(ref_file));
+            if (!sha.empty()) {
+                const fs::path cand = repo_dir / "snapshots" / os::path_from_utf8(sha);
+                if (fs::is_directory(cand, ec)) snap_dir = cand;
+            }
+        }
+    }
+    if (snap_dir.empty()) {
+        const fs::path snaps = repo_dir / "snapshots";
+        if (fs::is_directory(snaps, ec)) {
+            fs::file_time_type best_time{};
+            bool have_best = false;
+            for (fs::directory_iterator it(snaps, ec), end; !ec && it != end; it.increment(ec)) {
+                std::error_code d_ec;
+                if (!it->is_directory(d_ec)) continue;
+                const auto wt = it->last_write_time(d_ec);
+                if (!have_best || (!d_ec && wt > best_time)) {
+                    snap_dir = it->path();
+                    if (!d_ec) best_time = wt;
+                    have_best = true;
+                }
+            }
+        }
+    }
+    if (snap_dir.empty()) return {};
+    const fs::path target = subpath.empty() ? snap_dir : (snap_dir / os::path_from_utf8(subpath));
+    return fs::exists(target, ec) ? target : fs::path{};
+}
+
+std::filesystem::path locate_existing_model_root(const std::filesystem::path& input,
+                                                 std::vector<std::string>* searched = nullptr) {
+    namespace fs = std::filesystem;
+    const std::string raw = os::path_utf8(input);
+    const fs::path expanded = expand_tilde_path(raw);
+    std::error_code ec;
+    if (fs::exists(expanded, ec)) return expanded;
+    if (expanded.is_absolute() || is_explicit_relative_spec(raw)) return {};
+
+    for (const fs::path& root : seppia_model_roots()) {
+        const fs::path cand = root / expanded;
+        if (fs::exists(cand, ec)) return cand;
+        if (searched) searched->push_back(os::path_utf8(cand));
+    }
+    const fs::path hf_hub = hf_hub_cache_root();
+    if (!hf_hub.empty()) {
+        if (const fs::path hf_hit = resolve_hf_hub_entry(hf_hub, raw); !hf_hit.empty()) {
+            return hf_hit;
+        }
+        if (searched && raw.find('/') != std::string::npos) {
+            searched->push_back(os::path_utf8(hf_hub));
+        }
+    }
+    return {};
+}
+
 std::filesystem::path resolve_model_path(const std::filesystem::path& path) {
     namespace fs = std::filesystem;
     if (path.empty()) throw std::invalid_argument("model path is empty");
-    std::error_code ec;
-    if (!fs::exists(path, ec)) {
-        throw std::runtime_error("model path does not exist: " + os::path_utf8(path));
+    std::vector<std::string> searched;
+    const fs::path located = locate_existing_model_root(path, &searched);
+    if (located.empty()) {
+        std::string msg = "model path does not exist: " + os::path_utf8(path);
+        if (!searched.empty()) {
+            msg += " (searched: ";
+            for (std::size_t i = 0; i < searched.size(); ++i) {
+                if (i > 0) msg += ", ";
+                msg += searched[i];
+            }
+            msg += "; set SEPPIA_MODELS or download to ~/.seppia/models or HF cache)";
+        }
+        throw std::runtime_error(msg);
     }
-    if (fs::is_regular_file(path, ec)) {
-        if (is_gguf_file(path)) {
-            if (const auto shard = parse::numbered_shard(os::path_utf8(path.filename()), ".gguf");
+    std::error_code ec;
+    if (fs::is_regular_file(located, ec)) {
+        if (is_gguf_file(located)) {
+            if (const auto shard = parse::numbered_shard(os::path_utf8(located.filename()), ".gguf");
                 shard && shard->total > 1) {
-                const fs::path shard1 = make_gguf_shard_path(path, *shard, 1);
+                const fs::path shard1 = make_gguf_shard_path(located, *shard, 1);
                 if (!fs::is_regular_file(shard1, ec)) {
                     throw std::runtime_error("missing split GGUF shard 1 of " +
                                              std::to_string(shard->total) + ": " +
@@ -271,22 +455,22 @@ std::filesystem::path resolve_model_path(const std::filesystem::path& path) {
                 return shard1;
             }
         }
-        return path;
+        return located;
     }
-    if (!fs::is_directory(path, ec)) {
+    if (!fs::is_directory(located, ec)) {
         throw std::runtime_error("model path is not a regular file or directory: " +
-                                 os::path_utf8(path));
+                                 os::path_utf8(located));
     }
-    if (fs::is_regular_file(path / "config.json", ec)) return path;
+    if (fs::is_regular_file(located / "config.json", ec)) return located;
 
-    std::vector<fs::path> direct = find_primary_checkpoints_in_dir(path);
+    std::vector<fs::path> direct = find_primary_checkpoints_in_dir(located);
     if (direct.size() == 1) return direct.front();
     if (direct.size() > 1) {
-        throw_ambiguous_checkpoint(path, direct, "pass the desired checkpoint file directly");
+        throw_ambiguous_checkpoint(located, direct, "pass the desired checkpoint file directly");
     }
 
     std::vector<fs::path> nested;
-    for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(located, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code d_ec;
         if (!it->is_directory(d_ec)) continue;
         const std::string name = os::path_utf8(it->path().filename());
@@ -297,10 +481,10 @@ std::filesystem::path resolve_model_path(const std::filesystem::path& path) {
     }
     if (nested.size() == 1) return nested.front();
     if (nested.size() > 1) {
-        throw_ambiguous_checkpoint(path, nested,
+        throw_ambiguous_checkpoint(located, nested,
                                    "pass the desired checkpoint file or subdirectory directly");
     }
-    return path;
+    return located;
 }
 
 PrimaryGguf open_primary_gguf(const std::filesystem::path& resolved) {
@@ -349,7 +533,7 @@ FingerprintSources collect_fingerprint_sources(const std::filesystem::path& mode
     FingerprintSources out;
     std::error_code ec;
     fs::path resolved = model_path;
-    if (fs::exists(model_path, ec)) {
+    if (!locate_existing_model_root(model_path).empty()) {
         resolved = resolve_model_path(model_path);
     }
     if (pack::is_pack_file(resolved)) {

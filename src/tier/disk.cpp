@@ -91,11 +91,14 @@ std::optional<FileHeader> decode_header(std::span<const std::byte, k_header_byte
     h.fingerprint.policy_hash = read_le<uint64_t>(buf.data() + 16);
     h.fingerprint.edit_hash = read_le<uint64_t>(buf.data() + 24);
     h.fingerprint.drafter_hash = read_le<uint64_t>(buf.data() + 32);
-    h.fingerprint.kv_format = static_cast<kv::Format>(read_le<uint32_t>(buf.data() + 40));
+    const uint32_t raw_kv_format = read_le<uint32_t>(buf.data() + 40);
+    if (raw_kv_format >= kv::k_format_count) return std::nullopt;
+    h.fingerprint.kv_format = static_cast<kv::Format>(raw_kv_format);
     h.fingerprint.layout_version = read_le<uint32_t>(buf.data() + 44);
     h.fingerprint.kv_page_tokens = read_le<uint32_t>(buf.data() + 48);
-    h.fingerprint.recurrent_state_dtype =
-        static_cast<RecurrentStateDtype>(read_le<uint32_t>(buf.data() + 52));
+    const uint32_t raw_rec_dtype = read_le<uint32_t>(buf.data() + 52);
+    if (raw_rec_dtype >= k_recurrent_state_dtype_names.size()) return std::nullopt;
+    h.fingerprint.recurrent_state_dtype = static_cast<RecurrentStateDtype>(raw_rec_dtype);
     h.token_count = read_le<uint64_t>(buf.data() + 56);
     h.drafter_context_count = read_le<uint64_t>(buf.data() + 64);
     h.runtime_metadata_count = read_le<uint64_t>(buf.data() + 72);
@@ -600,10 +603,18 @@ class DiskStore final : public Store {
         return true;
     }
 
-    std::optional<LoadedEntry> inspect_file(const std::filesystem::path& p) const {
+    enum class InspectStatus : uint8_t { ok, foreign, corrupt, unreadable };
+
+    struct InspectResult {
+        InspectStatus status = InspectStatus::unreadable;
+        std::optional<LoadedEntry> entry;
+    };
+
+    InspectResult inspect_file(const std::filesystem::path& p) const {
         std::error_code ec;
         const uint64_t file_bytes = std::filesystem::file_size(p, ec);
-        if (ec || file_bytes < k_header_bytes) return std::nullopt;
+        if (ec) return {InspectStatus::unreadable, std::nullopt};
+        if (file_bytes < k_header_bytes) return {InspectStatus::corrupt, std::nullopt};
 
         try {
             FileHandleGuard fh{os::open_readonly(p)};
@@ -611,12 +622,13 @@ class DiskStore final : public Store {
             os::pread_all(fh.handle, 0, raw_hdr.size(), raw_hdr.data());
 
             const auto hdr = decode_header(raw_hdr);
-            if (!hdr.has_value() || hdr->fingerprint != fingerprint_) return std::nullopt;
+            if (!hdr.has_value()) return {InspectStatus::corrupt, std::nullopt};
+            if (hdr->fingerprint != fingerprint_) return {InspectStatus::foreign, std::nullopt};
             if (hdr->token_count > k_max_tokens ||
                 hdr->drafter_context_count > k_max_drafter_context_tokens ||
                 hdr->runtime_metadata_count > k_max_runtime_metadata ||
                 hdr->image_digest_count > k_max_image_digests) {
-                return std::nullopt;
+                return {InspectStatus::corrupt, std::nullopt};
             }
 
             const uint64_t tok_bytes = hdr->token_count * sizeof(int32_t);
@@ -626,7 +638,7 @@ class DiskStore final : public Store {
             const uint64_t payload_offset =
                 k_header_bytes + tok_bytes + draft_bytes + rt_bytes + img_bytes;
             if (payload_offset > file_bytes || hdr->payload_bytes != file_bytes - payload_offset) {
-                return std::nullopt;
+                return {InspectStatus::corrupt, std::nullopt};
             }
 
             const uint64_t meta_bytes = payload_offset - k_header_bytes;
@@ -665,20 +677,29 @@ class DiskStore final : public Store {
                 off += k_image_digest_bytes;
             }
 
+            const std::filesystem::path expected =
+                entry_path(entry.tokens, entry.tenant_ns, entry.image_digests, entry.warmed_prefix);
+            if (expected.filename() != p.filename()) {
+                return {InspectStatus::corrupt, std::nullopt};
+            }
+
             const auto mtime = std::filesystem::last_write_time(p, ec);
             const int64_t mtime_ticks =
                 ec ? 0 : static_cast<int64_t>(mtime.time_since_epoch().count());
 
-            return LoadedEntry{
-                p,
-                payload_offset,
-                static_cast<std::size_t>(hdr->payload_bytes),
-                hdr->last_used_tick,
-                mtime_ticks,
-                std::move(entry),
+            return {
+                InspectStatus::ok,
+                LoadedEntry{
+                    p,
+                    payload_offset,
+                    static_cast<std::size_t>(hdr->payload_bytes),
+                    hdr->last_used_tick,
+                    mtime_ticks,
+                    std::move(entry),
+                },
             };
         } catch (const std::exception&) {
-            return std::nullopt;
+            return {InspectStatus::unreadable, std::nullopt};
         }
     }
 
@@ -720,7 +741,12 @@ class DiskStore final : public Store {
                 continue;
             }
             if (p.extension() != ".kv") continue;
-            if (auto item = inspect_file(p)) found.push_back(std::move(*item));
+            InspectResult inspected = inspect_file(p);
+            if (inspected.status == InspectStatus::ok && inspected.entry.has_value()) {
+                found.push_back(std::move(*inspected.entry));
+            } else if (inspected.status == InspectStatus::corrupt) {
+                std::filesystem::remove(p, ec);
+            }
         }
 
         remove_duplicates(found);

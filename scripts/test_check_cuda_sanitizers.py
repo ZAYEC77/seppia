@@ -137,8 +137,8 @@ class CheckCudaSanitizersTest(unittest.TestCase):
                 mem_cmd = [c for c in seen_cmds if "memcheck" in c][0]
                 self.assertEqual(mem_cmd[mem_cmd.index("--leak-check") + 1], "full")
                 init_cmd = [c for c in seen_cmds if "initcheck" in c][0]
-                self.assertIn("--initcheck-track-filtered-global-memory", init_cmd)
-                self.assertEqual(init_cmd[init_cmd.index("--initcheck-track-filtered-global-memory") + 1], "no")
+                self.assertIn("--initcheck-address-space", init_cmd)
+                self.assertEqual(init_cmd[init_cmd.index("--initcheck-address-space") + 1], "all")
 
                 rc_fail = mod.main(["--build", str(root), "--filter", "^fail_one$", "--tools", "memcheck"])
                 self.assertEqual(rc_fail, 1)

@@ -163,14 +163,22 @@ class HostRam final : public Store {
             }
             return std::nullopt;
         }
+        struct SlabSlotGuard {
+            Slab& slab;
+            uint64_t slot_id = 0;
+            ~SlabSlotGuard() noexcept {
+                if (slot_id != 0) (void)slab.free(slot_id);
+            }
+        };
+        SlabSlotGuard guard{slab_, alloc->id};
         if (total_bytes > 0 &&
             !write_chunk(0, total_bytes, pinned_.data() + alloc->offset_bytes, true, stream)) {
-            (void)slab_.free(alloc->id);
             return std::nullopt;
         }
         cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
         ev.record(stream);
         events_[alloc->id] = std::move(ev);
+        guard.slot_id = 0;
         return alloc->id;
     }
 
@@ -191,19 +199,24 @@ class HostRam final : public Store {
             auto alloc = slab_.alloc(promoted, total_bytes, &evicted, 0);
             drain_and_spill_locked(evicted, disk_id);
             if (alloc) {
+                struct SlabSlotGuard {
+                    Slab& slab;
+                    uint64_t slot_id = 0;
+                    ~SlabSlotGuard() noexcept {
+                        if (slot_id != 0) (void)slab.free(slot_id);
+                    }
+                };
+                SlabSlotGuard guard{slab_, alloc->id};
                 const std::span<std::byte> slot_buf(pinned_.data() + alloc->offset_bytes,
                                                     total_bytes);
-                if (!spill_tier_->restore_bytes(disk_id, slot_buf)) {
-                    (void)slab_.free(alloc->id);
-                    return false;
-                }
+                if (!spill_tier_->restore_bytes(disk_id, slot_buf)) return false;
                 if (total_bytes > 0 && !read_chunk(0, total_bytes, slot_buf.data(), true, stream)) {
-                    (void)slab_.free(alloc->id);
                     return false;
                 }
                 cuda::Event ev = cuda::Event::create(cudaEventDisableTiming);
                 ev.record(stream);
                 events_[alloc->id] = std::move(ev);
+                guard.slot_id = 0;
                 return true;
             }
             return spill_tier_->restore_chunked(disk_id, total_bytes, read_chunk, stream);

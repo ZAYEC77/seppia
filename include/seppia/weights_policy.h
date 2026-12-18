@@ -31,6 +31,7 @@ struct Policy {
     DenseFormat head = DenseFormat::bf16;
     DenseFormat embed = DenseFormat::bf16;
     bool is_embed_host = false;
+    bool dense_fp8_repack = false;
     std::optional<std::filesystem::path> quant_override_dir;
 
     int num_layers() const noexcept { return static_cast<int>(wproj.size()); }
@@ -44,5 +45,14 @@ Policy resolve(DenseFormat base_dense, bool is_embed_host, const LayerOverrides&
                const ModelConfig& cfg = ModelConfig::inkling2_mini());
 std::string summarize(const Policy& policy);
 uint64_t hash(const Policy& policy) noexcept;
+
+constexpr bool can_repack_dense_to_fp8(Storage st) noexcept {
+    return st == Storage::bf16 || st == Storage::f16 || st == Storage::f32 ||
+           st == Storage::q8_0;
+}
+
+constexpr bool can_repack_dense_to_fp8(DenseFormat fmt) noexcept {
+    return fmt == DenseFormat::bf16 || fmt == DenseFormat::q8_0;
+}
 
 }  // namespace seppia::weights
