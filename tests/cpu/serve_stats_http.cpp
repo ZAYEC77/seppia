@@ -658,6 +658,8 @@ void test_anthropic_messages_and_openai_responses() {
              {"/v1/responses", R"({"model":"qwen4-test","input":[{"type":"unknown_item","foo":"bar"}]})"},
              {"/v1/messages", R"({"model":"qwen4-test","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"unknown_block"}]}]})"},
              {"/v1/responses", R"({"model":"qwen4-test","input":[{"type":"function_call_output","call_id":"c1","output":123}]})"},
+             {"/v1/responses", R"({"model":"qwen4-test","input":"hi","chat_template_kwargs":"invalid"})"},
+             {"/v1/responses", R"({"model":"qwen4-test","input":"hi","chat_template_kwargs":{"enable_thinking":"invalid"}})"},
          }) {
         (void)post_raw(ts.cli, bad.first, bad.second, 400);
     }
@@ -1084,6 +1086,13 @@ void test_responses_reasoning_round_trip_and_prompt_render() {
         fmt.render(replayed_sse.at("messages"), replayed_sse.at("tools"), text::ChatOptions{});
     SEPPIA_TEST_CHECK(rendered.text.find("<think>need weather before answering</think>") !=
                       std::string::npos);
+
+    for (const bool preserve : {false, true}) {
+        const Json kwargs = {{"preserve_thinking", preserve}, {"enable_thinking", true}};
+        const Json body = serve::responses_to_chat_body(Json{
+            {"input", "task"}, {"chat_template_kwargs", kwargs}});
+        SEPPIA_TEST_CHECK(body.at("chat_template_kwargs") == kwargs);
+    }
 }
 
 }  // namespace
