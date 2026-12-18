@@ -925,6 +925,69 @@ bool test_prefill_moe_q8(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     return ok;
 }
 
+bool test_packed_routed_q8(const GpuContext& ctx, Rng& rng, const weights::Expert& weight,
+                           std::array<int, 2> counts) {
+    constexpr moe::Shape shape = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
+    const int tokens = counts[0] + counts[1];
+    const auto policy = nn::moe_policy(ctx.facts, ctx.paths);
+    PrefillSetup pf(ctx, rng, policy, shape, tokens, true);
+    const nn::MoE experts{weight, nullptr, nullptr, &ctx.facts, &ctx.paths, shape};
+    const bool q8_supported =
+        moe::wgemm_q8_supported(weight.w13_format, weight.gate_up, true, policy, shape) &&
+        moe::wgemm_q8_supported(weight.w2_format, weights::GateUpLayout::interleaved, false, policy, shape);
+    const bool can_pack = experts.can_pack_prefill(counts, nullptr);
+    SEPPIA_TEST_EQ(can_pack, q8_supported);
+    if (!q8_supported) return true;
+
+    DeviceArray<uint16_t> packed_down(sz(tokens, shape.top_k, shape.hidden));
+    DeviceArray<uint16_t> solo_down(sz(tokens, shape.top_k, shape.hidden));
+    DeviceArray<float> packed_wts(sz(tokens, shape.top_k));
+    DeviceArray<float> solo_wts(sz(tokens, shape.top_k));
+    const nn::Tensor<const __nv_bfloat16> x{
+        reinterpret_cast<const __nv_bfloat16*>(pf.d_x.get()), tokens, shape.hidden};
+    const nn::Tensor<const float> logits{pf.d_logits.get(), tokens, shape.experts};
+    const auto down_view = [&](DeviceArray<uint16_t>& down) {
+        return nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(down.get()),
+                                        tokens * shape.top_k, shape.hidden};
+    };
+    const auto wts_view = [&](DeviceArray<float>& wts) {
+        return nn::Tensor<float>{wts.get(), tokens, shape.top_k};
+    };
+    const auto run = [&](nn::Ctx& c, int offset, int rows, DeviceArray<uint16_t>& down,
+                         DeviceArray<float>& wts) {
+        experts.prefill_routed(c, x.slice(offset, rows), logits.slice(offset, rows),
+                               down_view(down).slice(offset * shape.top_k, rows * shape.top_k),
+                               wts_view(wts).slice(offset, rows), {}, nullptr, RouterScore::softmax);
+    };
+    nn::Ctx measure = nn::Ctx::measure();
+    {
+        auto scope = measure.scope();
+        run(measure, 0, tokens, packed_down, packed_wts);
+    }
+    for (int rows : counts) {
+        auto scope = measure.scope();
+        run(measure, 0, rows, solo_down, solo_wts);
+    }
+    DeviceArray<uint8_t> scratch(measure.total_bytes());
+    nn::Ctx c = nn::Ctx::over(scratch.get(), scratch.bytes(), ctx.stream.get());
+    {
+        auto scope = c.scope();
+        run(c, 0, tokens, packed_down, packed_wts);
+    }
+    int offset = 0;
+    for (int rows : counts) {
+        auto scope = c.scope();
+        run(c, offset, rows, solo_down, solo_wts);
+        offset += rows;
+    }
+    ctx.sync();
+    const bool ok = packed_down.download() == solo_down.download() &&
+                    packed_wts.download() == solo_wts.download();
+    std::printf("%s packed routed Q8 %d+%d exact experts (admitted=%d)\n",
+                ok ? "PASS" : "FAIL", counts[0], counts[1], can_pack ? 1 : 0);
+    return ok;
+}
+
 bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                                const ExpertMatrix& w2, weights::GateUpLayout layout, int m) {
     constexpr moe::Shape k_sh = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
@@ -3513,6 +3576,33 @@ int main() {
                                q613 = make_expert_matrix(q8_rng, 2 * k_q4.inter, k_q4.hidden, F::q6_k, 0.03),
                                q62 = make_expert_matrix(q8_rng, k_q4.hidden, k_q4.inter, F::q6_k, 0.03);
             for (int t : {9, 200, 600}) ok &= test_prefill_moe_q8(ctx, q8_rng, iq13, q42, G::split, t);
+            const auto repack = [](const ExpertMatrix& src) {
+                auto bytes = src.codes->download();
+                weights::repack_moe_s8tc_host_inplace(bytes.data(), k_e_alloc, src.rows,
+                                                      src.cols, src.fmt);
+                return DeviceArray<uint8_t>(bytes);
+            };
+            auto iq13_s8 = repack(iq13);
+            auto q42_s8 = repack(q42);
+            auto q413_s8 = repack(q413);
+            auto iq2_s8 = repack(iq2);
+            auto iq_q4 = make_expert_desc(iq13, q42, G::split);
+            auto q4_iq = make_expert_desc(q413, iq2, G::interleaved);
+            const auto q5 = make_expert_desc(q513, q52, G::split);
+            auto iq_q4_packed = iq_q4;
+            auto q4_iq_packed = q4_iq;
+            iq_q4_packed.w13 = iq13_s8.get();
+            iq_q4_packed.w2 = q42_s8.get();
+            q4_iq_packed.w13 = q413_s8.get();
+            q4_iq_packed.w2 = iq2_s8.get();
+            iq_q4_packed.w13_layout = iq_q4_packed.w2_layout = weights::ExpertLayout::s8tc_16x256;
+            q4_iq_packed.w13_layout = q4_iq_packed.w2_layout = weights::ExpertLayout::s8tc_16x256;
+            for (const std::array<int, 2> counts :
+                 {std::array<int, 2>{48, 64}, {64, 48}, {256, 256}, {256, 257}, {513, 513}}) {
+                for (const auto& weight : {iq_q4, q4_iq, q5, iq_q4_packed, q4_iq_packed}) {
+                    ok &= test_packed_routed_q8(ctx, q8_rng, weight, counts);
+                }
+            }
             for (int t : {64, 200}) ok &= test_prefill_moe_q8(ctx, q8_rng, q413, iq2, G::interleaved, t);
             for (int t : {16, 64, 200, 600}) {
                 ok &= test_prefill_moe_q8(ctx, q8_rng, q513, q62, G::split, t);

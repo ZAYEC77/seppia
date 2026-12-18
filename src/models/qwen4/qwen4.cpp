@@ -868,19 +868,11 @@ std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
     }
     {
         bool dummy_q8 = false;
-        (void)run_hc_mix(mp, weights_->hc_head, hc_state, {}, nullptr, false, false, nullptr, 0, -1,
+        (void)run_hc_mix(mp, weights_->hc_head, hc_state, {}, {}, false, false, nullptr, 0, -1,
                          dummy_q8, hc_cache_ptr);
     }
-    const int head_rows = std::min(std::max(1, state_->max_slots), k_lm_head_strip_rows);
-    for (int rows : {1, head_rows}) {
-        auto head_sc = mp.scope();
-        auto last_hc = mp.alloc<__nv_bfloat16>(rows, hc_dim);
-        bool dummy_q8 = false;
-        auto final_h = run_hc_mix(mp, weights_->hc_head, last_hc, {}, nullptr, false, false,
-                                  nullptr, 0, -1, dummy_q8);
-        if (rows > 1) (void)mp.alloc<float>(rows, model_.vocab_size);
-        make_lm_head().forward(mp, final_h, {nullptr, rows, model_.vocab_size});
-    }
+    PrefillSlice slice{.kv = {0, 0, m_chunk, 0, nullptr}, .wants_logits = true};
+    emit_prefill_logits(mp, hc_state, slice);
     return mp.total_bytes();
 }
 
@@ -896,7 +888,28 @@ void Qwen4Runtime::allocate_scratch() {
     if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
         cap = std::min(cap, state_->ple_max_stage_tokens);
     }
-    std::size_t peak_prefill = measure_prefill_scratch_bytes(cap);
+    const auto measure = [&](int tokens) {
+        std::size_t peak = measure_prefill_scratch_bytes(tokens);
+        const int slots = std::min(state_->max_slots, tokens);
+        for (int n = 2; n <= slots; ++n) {
+            std::vector<PrefillSlice> slices(static_cast<std::size_t>(n));
+            for (bool balanced : {true, false}) {
+                int offset = 0;
+                for (int i = 0; i < n; ++i) {
+                    const int rows = balanced ? (tokens - offset) / (n - i)
+                                              : (i == 0 ? tokens - n + 1 : 1);
+                    auto& slice = slices[static_cast<std::size_t>(i)];
+                    slice.kv = {i, offset, rows, 0, nullptr};
+                    slice.record_taps = true;
+                    slice.wants_logits = true;
+                    offset += rows;
+                }
+                peak = std::max(peak, measure_packed_prefill_scratch_bytes(slices));
+            }
+        }
+        return peak;
+    };
+    std::size_t peak_prefill = measure(cap);
     if (cap > k_min_vram_clamped_chunk) {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -910,7 +923,7 @@ void Qwen4Runtime::allocate_scratch() {
         const int req_cap = cap;
         while (cap > k_min_vram_clamped_chunk && peak_prefill > budget_bytes) {
             cap = std::max(k_min_vram_clamped_chunk, cap / 2);
-            peak_prefill = measure_prefill_scratch_bytes(cap);
+            peak_prefill = measure(cap);
         }
         if (cap < req_cap) {
             char msg[160];
@@ -923,7 +936,7 @@ void Qwen4Runtime::allocate_scratch() {
     state_->prefill_chunk_cap = cap;
     for (int tail_m : {255, 128, 127, 63, 17, 16}) {
         if (tail_m > 0 && tail_m < cap) {
-            peak_prefill = std::max(peak_prefill, measure_prefill_scratch_bytes(tail_m));
+            peak_prefill = std::max(peak_prefill, measure(tail_m));
         }
     }
     state_->prefill_scratch.resize(std::max(peak_prefill, std::size_t{4096}));

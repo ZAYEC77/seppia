@@ -8,6 +8,7 @@
 #include "nn/nn_internal.h"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace seppia::nn {
@@ -262,7 +263,7 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
 }
 
 void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16> x,
-                             const float* router_logits, Tensor<__nv_bfloat16> down_out,
+                             Tensor<const float> router_logits, Tensor<__nv_bfloat16> down_out,
                              Tensor<float> wts_out, Tensor<__nv_bfloat16> combine_out,
                              const kernels::moe::Workspace& ws,
                              const kernels::moe::cache::Table* cache, RouterScore score,
@@ -285,26 +286,18 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
         route_ws.scratch_bytes = rw.bytes;
     }
 
-    const float* logits = router_logits;
-    Tensor<float> logits_buf{};
-    if (logits == nullptr) {
-        logits_buf = c.alloc<float>(tokens, self.shape.experts);
-        auto blas_scope = c.scope();
-        auto blas_ws = c.alloc_ws(self.blas_workspace_bytes);
-        if (!c.is_measuring()) {
-            kernels::blas::bf16_gemm(x.data, self.shape.hidden, self.router_w, self.shape.hidden,
-                                     logits_buf.data, self.shape.experts, true, tokens,
-                                     self.shape.experts, self.shape.hidden, blas_ws.data,
-                                     blas_ws.bytes, c.stream, p.prefill_gemm, f.sms);
-        }
-        logits = logits_buf.data;
+    auto logits = router_logits;
+    if (logits.empty()) {
+        auto logits_buf = c.alloc<float>(tokens, self.shape.experts);
+        self.prefill_router_logits(c, x, logits_buf);
+        logits = logits_buf;
     }
 
     kernels::moe::RouteWork work{};
     if (!c.is_measuring()) {
         work = kernels::moe::bind_route_work(route_ws, tokens, self.shape);
         const RouterScore active_score = score != RouterScore::sigmoid ? score : self.router_score;
-        kernels::moe::topk(logits, self.router_bias, tokens, idx.data, wts_out.data, work.counts,
+        kernels::moe::topk(logits.data, self.router_bias, tokens, idx.data, wts_out.data, work.counts,
                            c.stream, self.shape, active_score, self.routed_scaling_factor,
                            self.router_bias_alt, alt_bias_mask);
         kernels::moe::route(idx.data, tokens, work, c.stream);
@@ -501,6 +494,42 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     }
 }
 
+void MoE::prefill_router_logits(Ctx& c, Tensor<const __nv_bfloat16> x,
+                                Tensor<float> logits) const {
+    if (router_w == nullptr || x.cols != shape.hidden || logits.rows != x.rows ||
+        logits.cols != shape.experts) {
+        throw std::invalid_argument("MoE::prefill_router_logits: shape mismatch");
+    }
+    const gpu::Facts& f = detail::resolve_facts(facts);
+    const gpu::Paths& p = detail::resolve_paths(paths);
+    auto scope = c.scope();
+    auto ws = c.alloc_ws(blas_workspace_bytes);
+    if (!c.is_measuring()) {
+        kernels::blas::bf16_gemm(x.data, shape.hidden, router_w, shape.hidden, logits.data,
+                                 shape.experts, true, x.rows, shape.experts, shape.hidden,
+                                 ws.data, ws.bytes, c.stream, p.prefill_gemm, f.sms);
+    }
+}
+
+bool MoE::can_pack_prefill(std::span<const int> rows,
+                           const kernels::moe::cache::Table* cache) const noexcept {
+    if (rows.size() < 2 || (cache != nullptr && cache->is_backed()) || lora != nullptr) return false;
+    const auto policy = moe_policy(detail::resolve_facts(facts), detail::resolve_paths(paths));
+    int total = 0;
+    for (int n : rows) {
+        if (n <= 0 || n > std::numeric_limits<int>::max() - total) return false;
+        total += n;
+    }
+    const auto uses_q8 = [&](int n) noexcept {
+        return can_prefill_routed(n, cache) &&
+               pick_prefill_gemm(experts.w13_format, experts.gate_up, true, n, policy,
+                                 shape, false) == PrefillGemmKind::q8 &&
+               pick_prefill_gemm(experts.w2_format, weights::GateUpLayout::interleaved, false,
+                                 n, policy, shape, false) == PrefillGemmKind::q8;
+    };
+    return uses_q8(total) && std::all_of(rows.begin(), rows.end(), uses_q8);
+}
+
 bool MoE::can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache) const noexcept {
     if (tokens <= 0) return false;
     const bool use_cache = (cache != nullptr && cache->active());
@@ -513,7 +542,7 @@ bool MoE::can_prefill_routed(int tokens, const kernels::moe::cache::Table* cache
     return !use_nvfp4_bf16tc;
 }
 
-void MoE::prefill_routed(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_logits,
+void MoE::prefill_routed(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<const float> router_logits,
                          Tensor<__nv_bfloat16> down_out, Tensor<float> wts_out,
                          const kernels::moe::Workspace& ws,
                          const kernels::moe::cache::Table* cache, RouterScore score,
@@ -524,8 +553,13 @@ void MoE::prefill_routed(Ctx& c, Tensor<const __nv_bfloat16> x, const float* rou
         throw std::invalid_argument("MoE::prefill_routed: shape mismatch");
     }
     if (x.empty()) return;
-    if (router_logits == nullptr && router_w == nullptr) {
+    if (router_logits.empty() && router_w == nullptr) {
         throw std::invalid_argument("MoE::prefill_routed: requires router_logits or router_w");
+    }
+    if (!router_logits.empty() &&
+        (router_logits.rows != tokens || router_logits.cols != shape.experts ||
+         (!c.is_measuring() && router_logits.data == nullptr))) {
+        throw std::invalid_argument("MoE::prefill_routed: router shape mismatch");
     }
     run_prefill_routed_impl(*this, c, x, router_logits, down_out, wts_out, {}, ws, cache, score,
                             alt_bias_mask);
@@ -566,14 +600,7 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
         Tensor<float> logits_buf{};
         if (logits == nullptr) {
             logits_buf = c.alloc<float>(tokens, shape.experts);
-            auto blas_scope = c.scope();
-            auto blas_ws = c.alloc_ws(blas_workspace_bytes);
-            if (!c.is_measuring()) {
-                kernels::blas::bf16_gemm(x.data, shape.hidden, router_w, shape.hidden,
-                                         logits_buf.data, shape.experts, true, tokens,
-                                         shape.experts, shape.hidden, blas_ws.data, blas_ws.bytes,
-                                         c.stream, p.prefill_gemm, f.sms);
-            }
+            prefill_router_logits(c, x, logits_buf);
             logits = logits_buf.data;
         }
 
@@ -602,7 +629,10 @@ void MoE::prefill(Ctx& c, Tensor<const __nv_bfloat16> x, const float* router_log
     auto tmp = c.scope();
     auto wts = c.alloc<float>(tokens, shape.top_k);
     auto down_buf = c.alloc<__nv_bfloat16>(tokens * shape.top_k, shape.hidden);
-    run_prefill_routed_impl(*this, c, x, router_logits, down_buf, wts, out, ws, cache, score,
+    const Tensor<const float> logits = router_logits != nullptr
+                                          ? Tensor<const float>{router_logits, tokens, shape.experts}
+                                          : Tensor<const float>{};
+    run_prefill_routed_impl(*this, c, x, logits, down_buf, wts, out, ws, cache, score,
                             alt_bias_mask);
 }
 

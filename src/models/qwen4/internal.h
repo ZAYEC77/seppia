@@ -54,7 +54,6 @@ inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_max_checkpoint_slots = 32;
 inline constexpr int k_max_prefill_chunk_tokens = 16384;
-inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_max_step_rows = 64;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
@@ -939,13 +938,18 @@ class Qwen4Runtime final : public ModelRuntime {
                                     int32_t* dev_tokens_dst, bool upload_ple_prev,
                                     cudaStream_t stream);
     void emit_prefill_logits(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> hc_state,
-                             nn::Tensor<const __nv_bfloat16> final_h_all,
-                             std::span<PrefillSlice> slices) const;
+                             PrefillSlice& slice) const;
+    bool uses_step_prefill(const PrefillRequest& req, int bucket_rows) const noexcept;
     void run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices, int total_tokens,
                            bool use_ple_async, bool ple_uva, int chunk_ple_slot,
                            const std::function<void()>& on_ple_consumed, const int32_t* mrope_host,
-                           std::span<const PrefillImageSpan> image_spans, bool reuse_tap_final_h,
+                           std::span<const PrefillImageSpan> image_spans,
                            draft::Drafter* active_drafter, bool async_solo_draft, bool paged_solo);
+    void run_packed_prefill_layers(nn::Ctx& c, std::span<PrefillSlice> slices,
+                                   nn::Tensor<__nv_bfloat16> hc_state,
+                                   nn::Tensor<uint16_t> taps,
+                                   nn::Tensor<int32_t> ple_tokens);
+    std::size_t measure_packed_prefill_scratch_bytes(std::span<PrefillSlice> slices);
     void emit_attn_out(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> in,
                        nn::Tensor<__nv_bfloat16> out, bool in_q8_ready,
                        const kernels_q4::HcWriteSpec* hc_write,
@@ -964,10 +968,11 @@ class Qwen4Runtime final : public ModelRuntime {
     nn::Tensor<__nv_bfloat16> run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                                          nn::Tensor<const __nv_bfloat16> hc_state,
                                          nn::Tensor<const __nv_bfloat16> pre_normed,
-                                         float* inject_out, bool xn_q8_ready, bool emit_x_q8,
+                                         nn::Tensor<float> inject, bool xn_q8_ready, bool emit_x_q8,
                                          uint16_t* taps, int num_taps, int tap_slot,
                                          bool& x_q8_ready,
-                                         HcPrefillCache* hc_cache = nullptr) const;
+                                         HcPrefillCache* hc_cache = nullptr,
+                                         nn::Tensor<__nv_bfloat16> output = {}) const;
 
     struct DeferredStash {
         bool use_banks = false;
@@ -994,6 +999,14 @@ class Qwen4Runtime final : public ModelRuntime {
         std::span<const PrefillSlotSlice> prefill_slices = {},
         const BatchStepSlots* batch_slots = nullptr,
         const kernels_q4::HcWriteSpec* hc_write = nullptr) const;
+    struct PrefillRouted {
+        nn::Tensor<__nv_bfloat16> down;
+        nn::Tensor<float> wts;
+    };
+    struct PrefillMlpInput {
+        nn::Tensor<__nv_bfloat16> x;
+        nn::Tensor<float> inject;
+    };
     void run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<const __nv_bfloat16> x,
                              bool x_q8_ready, nn::Tensor<__nv_bfloat16> hc_state,
                              const float* inject_w, const float* next_norm_w,
@@ -1001,7 +1014,8 @@ class Qwen4Runtime final : public ModelRuntime {
                              bool& next_hc_q8_ready, bool is_prefill,
                              const float* cvec_dir = nullptr, bool mask_inactive_rows = false,
                              HcPrefillCache* hc_cache = nullptr,
-                             const HcWeights* next_hc = nullptr) const;
+                             const HcWeights* next_hc = nullptr,
+                             const PrefillRouted* routed = nullptr) const;
     void run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16> hc_state,
                    nn::Tensor<__nv_bfloat16> hc_norm, bool& hc_norm_valid, bool& hc_q8_valid,
                    const float* next_norm_w, bool want_next_hc_q8, int pos0,
@@ -1012,7 +1026,8 @@ class Qwen4Runtime final : public ModelRuntime {
                    std::span<const PrefillSlotSlice> prefill_slices = {},
                    const BatchStepSlots* batch_slots = nullptr,
                    HcPrefillCache* hc_cache = nullptr,
-                   const HcWeights* next_hc = nullptr) const;
+                   const HcWeights* next_hc = nullptr,
+                   const PrefillMlpInput* mlp_input = nullptr) const;
 
     void forward_step(nn::Ctx& c, const StepGraphKey& key,
                       const BatchRequest* batch_req = nullptr) const;

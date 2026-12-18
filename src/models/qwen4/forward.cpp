@@ -1546,26 +1546,28 @@ void Qwen4Runtime::emit_hc_read_prefill(nn::Ctx& c, kernels_q4::HcReadPrefillArg
 nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                                                    nn::Tensor<const __nv_bfloat16> hc_state,
                                                    nn::Tensor<const __nv_bfloat16> pre_normed,
-                                                   float* inject_out, bool xn_q8_ready,
+                                                   nn::Tensor<float> inject, bool xn_q8_ready,
                                                    bool emit_x_q8, uint16_t* taps, int num_taps,
                                                    int tap_slot, bool& x_q8_ready,
-                                                   HcPrefillCache* hc_cache) const {
+                                                   HcPrefillCache* hc_cache,
+                                                   nn::Tensor<__nv_bfloat16> output) const {
     const int tokens = hc_state.rows;
     const int hidden = model_.hidden;
     const int hc_count = eff_hc_count(model_);
     const int hc_lowrank = eff_hc_lowrank(model_);
     const int hc_dim = hc_count * hidden;
+    const bool need_inject = !inject.empty();
+    float* const inject_out = inject.data;
     const bool want_tap = (taps != nullptr && num_taps > 0 && tap_slot >= 0 && tap_slot < num_taps);
     uint16_t* const tap_ptr = want_tap ? taps : nullptr;
     const std::size_t tap_row_elems = want_tap ? static_cast<std::size_t>(num_taps) * hidden : 0u;
     const std::size_t tap_col_off = want_tap ? static_cast<std::size_t>(tap_slot) * hidden : 0u;
     x_q8_ready = false;
 
-    auto mixed = c.alloc<__nv_bfloat16>(tokens, hidden);
+    auto mixed = output.empty() ? c.alloc<__nv_bfloat16>(tokens, hidden) : output;
     auto tmp = c.scope();
 
     if (hc_cache != nullptr) {
-        const bool need_inject = (inject_out != nullptr);
         const HcPrefillPlan plan =
             plan_hc_prefill(hc, need_inject, tokens, hidden, hc_count, hc_lowrank, cfg_.facts);
         if (plan.supported) {
@@ -1659,11 +1661,11 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
         }
     }
     const bool merged_down = hc.has_merged_down_inject();
-    const bool merged_or_no_inj = (inject_out == nullptr || merged_down);
+    const bool merged_or_no_inj = (!need_inject || merged_down);
     const weights::Dense& down_w = merged_down ? hc.down_inject : hc.down;
     const weights::Dense* const sep_inj =
-        (inject_out != nullptr && !merged_down && hc.inject.data != nullptr) ? &hc.inject : nullptr;
-    const int tail_rows = (inject_out != nullptr && merged_down) ? hc_count : 0;
+        (need_inject && !merged_down && hc.inject.data != nullptr) ? &hc.inject : nullptr;
+    const int tail_rows = (need_inject && merged_down) ? hc_count : 0;
     const bool can_fused_up =
         (!emit_x_q8 || !kernels::dense::is_native_format(hc.up.format)) &&
         kernels::dense::can_gemv_gated_mix(hc.up, tokens, hc_count, hidden);
@@ -1675,7 +1677,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     nn::Tensor<__nv_bfloat16> lo{nullptr, tokens, hc_lowrank};
 
     if (pre_normed.rows == 0 &&
-        hc_uses_norm_down_fp8(hc, tokens, hidden, hc_lowrank, inject_out != nullptr)) {
+        hc_uses_norm_down_fp8(hc, tokens, hidden, hc_lowrank, need_inject)) {
         auto xn_buf = c.alloc<__nv_bfloat16>(tokens, hc_dim);
         lo = c.alloc<__nv_bfloat16>(tokens, hc_lowrank);
         auto ws_sc = c.scope();
@@ -2553,7 +2555,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                        bool& next_hc_q8_ready, bool is_prefill,
                                        const float* cvec_dir, bool mask_inactive_rows,
                                        HcPrefillCache* hc_cache,
-                                       const HcWeights* next_hc) const {
+                                       const HcWeights* next_hc,
+                                       const PrefillRouted* routed) const {
     const int tokens = x.rows;
     const int hidden = model_.hidden;
     const int hc_count = eff_hc_count(model_);
@@ -2818,9 +2821,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                       &cfg_.profile.precision.paths, shape};
     const kernels::moe::cache::Table* const cache_ptr = cache.is_backed() ? &cache : nullptr;
     if (hc_cache != nullptr && moe.can_prefill_routed(tokens, cache_ptr)) {
-        auto wts = c.alloc<float>(tokens, shape.top_k);
-        auto down_buf = c.alloc<__nv_bfloat16>(tokens * shape.top_k, hidden);
-        moe.prefill_routed(c, x, nullptr, down_buf, wts, {}, cache_ptr, RouterScore::softmax);
+        auto wts = routed != nullptr ? routed->wts : c.alloc<float>(tokens, shape.top_k);
+        auto down_buf = routed != nullptr ? routed->down
+                                         : c.alloc<__nv_bfloat16>(tokens * shape.top_k, hidden);
+        if (routed == nullptr) {
+            moe.prefill_routed(c, x, {}, down_buf, wts, {}, cache_ptr, RouterScore::softmax);
+        }
         kernels_q4::HcReadPrefillArgs ra{};
         ra.hc_state = hc_state.data;
         ra.tokens = tokens;
@@ -2836,7 +2842,15 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     }
 
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-    moe.prefill(c, x, nullptr, moe_bf16, {}, cache_ptr, RouterScore::softmax);
+    if (routed != nullptr) {
+        if (!c.is_measuring()) {
+            kernels::moe::combine(reinterpret_cast<const uint16_t*>(routed->down.data),
+                                  routed->wts.data, tokens,
+                                  reinterpret_cast<uint16_t*>(moe_bf16.data), c.stream, shape);
+        }
+    } else {
+        moe.prefill(c, x, nullptr, moe_bf16, {}, cache_ptr, RouterScore::softmax);
+    }
 
     if (!c.is_measuring()) {
         kernels_q4::hc_post_combine(hc_state.data, nullptr, moe_bf16.data, shared_out.data,
@@ -2856,7 +2870,8 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                              const int32_t* block_table,
                              std::span<const PrefillSlotSlice> prefill_slices,
                              const BatchStepSlots* batch_slots, HcPrefillCache* hc_cache,
-                             const HcWeights* next_hc) const {
+                             const HcWeights* next_hc,
+                             const PrefillMlpInput* mlp_input) const {
     const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(layer_idx)];
     const int tokens = hc_state.rows;
     const int hidden = model_.hidden;
@@ -2897,7 +2912,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
         auto x = run_hc_mix(c, lw.hc_attn, hc_state,
                             hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                           : nn::Tensor<const __nv_bfloat16>{},
-                            inj_ptr, hc_q8_valid, want_attn_q8, attn_taps, num_taps_, prev_slot,
+                            {inj_ptr, tokens, hc_count}, hc_q8_valid, want_attn_q8, attn_taps, num_taps_, prev_slot,
                             x_q8_ready, hc_cache);
         const weights::Dense& attn_out_w = lw.full_attn ? lw.qsa.o : lw.gdn.out;
         const bool use_hc_write =
@@ -2938,10 +2953,10 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
 
     {
         auto sc = c.scope();
-        auto inj_local = (hc_cache != nullptr) ? nn::Tensor<float>{}
-                                               : c.alloc<float>(tokens, hc_count);
-        float* const inj_ptr =
-            (hc_cache != nullptr) ? hc_cache->inj[hc_cache->inj_slot] : inj_local.data;
+        auto inj_local = (hc_cache != nullptr || mlp_input != nullptr) ? nn::Tensor<float>{}
+                                                                       : c.alloc<float>(tokens, hc_count);
+        float* const inj_ptr = hc_cache != nullptr ? hc_cache->inj[hc_cache->inj_slot]
+                               : (mlp_input != nullptr ? mlp_input->inject.data : inj_local.data);
         const bool want_mlp_q8 =
             !is_prefill &&
             (any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up}) ||
@@ -2951,8 +2966,17 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
         auto x = run_hc_mix(c, lw.hc_mlp, hc_state,
                             hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                           : nn::Tensor<const __nv_bfloat16>{},
-                            inj_ptr, hc_q8_valid, want_mlp_q8, nullptr, 0, -1, x_q8_ready,
-                            hc_cache);
+                            {inj_ptr, tokens, hc_count}, hc_q8_valid, want_mlp_q8, nullptr, 0, -1, x_q8_ready,
+                            hc_cache, mlp_input != nullptr ? mlp_input->x
+                                                            : nn::Tensor<__nv_bfloat16>{});
+        if (mlp_input != nullptr) {
+            if (hc_cache != nullptr && !c.is_measuring()) {
+                CUDA_CHECK(cudaMemcpyAsync(mlp_input->inject.data, inj_ptr,
+                                           mlp_input->inject.bytes(), cudaMemcpyDeviceToDevice,
+                                           c.stream));
+            }
+            return;
+        }
         bool next_q8 = false;
         const edit::Visit mlp_edit = edit_plan_.mlp_at(layer_idx);
         const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
@@ -3160,7 +3184,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     auto final_h = run_hc_mix(c, weights_->hc_head, hc_state,
                               hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                             : nn::Tensor<const __nv_bfloat16>{},
-                              nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
+                              {}, hc_q8_valid, false, head_taps, num_taps_, last_slot,
                               dummy_q8);
 
     const auto use_s8tc_head = [&](int top_k) noexcept -> bool {
@@ -3410,62 +3434,175 @@ void Qwen4Runtime::sync_pending_draft_prompt() noexcept {
     state_->prefill_draft_pending = false;
 }
 
-void Qwen4Runtime::emit_prefill_logits(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> hc_state,
-                                       nn::Tensor<const __nv_bfloat16> final_h_all,
-                                       std::span<PrefillSlice> slices) const {
-    const int hidden = model_.hidden;
-    const int hc_dim = eff_hc_count(model_) * hidden;
+void Qwen4Runtime::emit_prefill_logits(nn::Ctx& c,
+                                      nn::Tensor<const __nv_bfloat16> hc_state,
+                                      PrefillSlice& slice) const {
+    if (!slice.wants_logits) return;
+    auto scope = c.scope();
+    auto last_hc = c.alloc<__nv_bfloat16>(1, hc_state.cols);
+    if (!c.is_measuring()) {
+        kernels_q4::select_row_bf16(hc_state.data, slice.kv.offset + slice.kv.tokens - 1,
+                                    hc_state.cols, last_hc.data, c.stream);
+    }
+    bool dummy_q8 = false;
+    const auto final_h = run_hc_mix(c, weights_->hc_head, last_hc, {}, {}, false, false,
+                                    nullptr, 0, -1, dummy_q8);
     const int vocab = model_.vocab_size;
+    float* const dst = c.is_measuring() ? nullptr : prefill_logit_dst(*state_, slice.kv.slot_id, vocab);
+    make_lm_head().forward(c, final_h, {dst, 1, vocab});
+    slice.logits_out = dst;
+}
 
-    std::vector<std::size_t> logit_indices;
-    logit_indices.reserve(slices.size());
-    for (std::size_t b = 0; b < slices.size(); ++b) {
-        if (slices[b].wants_logits) logit_indices.push_back(b);
+void Qwen4Runtime::run_packed_prefill_layers(nn::Ctx& c, std::span<PrefillSlice> slices,
+                                            nn::Tensor<__nv_bfloat16> hc_state,
+                                            nn::Tensor<uint16_t> taps,
+                                            nn::Tensor<int32_t> ple_tokens) {
+    struct SliceState {
+        HcPrefillCache cache;
+        nn::Tensor<__nv_bfloat16> norm;
+        bool norm_valid = false;
+        bool q8_valid = false;
+    };
+    const int hidden = model_.hidden;
+    const int hc_count = eff_hc_count(model_);
+    const int hc_dim = hc_count * hidden;
+    const auto shape = nn::moe_shape(model_);
+    const int ple_layer = state_->has_ple ? model_.ple_layer_idx : -1;
+    std::vector<SliceState> states;
+    std::vector<int> row_counts;
+    states.reserve(slices.size());
+    row_counts.reserve(slices.size());
+    for (const auto& slice : slices) {
+        const int rows = slice.kv.tokens;
+        auto cache = init_hc_prefill_cache(c, rows);
+        auto norm = cache.enabled ? nn::Tensor<__nv_bfloat16>{}
+                                  : c.alloc<__nv_bfloat16>(rows, hc_dim);
+        states.push_back({cache, norm});
+        row_counts.push_back(rows);
     }
-    if (logit_indices.empty()) return;
 
-    const std::size_t vocab_bytes = static_cast<std::size_t>(vocab) * sizeof(float);
-    for (std::size_t base = 0; base < logit_indices.size(); base += k_lm_head_strip_rows) {
-        const int strip = static_cast<int>(
-            std::min(static_cast<std::size_t>(k_lm_head_strip_rows), logit_indices.size() - base));
-        auto sc = c.scope();
-        auto gather_last = [&](const __nv_bfloat16* src, int cols) {
-            auto dst = c.alloc<__nv_bfloat16>(strip, cols);
-            for (int j = 0; j < strip; ++j) {
-                const PrefillSlotSlice& sl =
-                    slices[logit_indices[base + static_cast<std::size_t>(j)]].kv;
-                kernels_q4::select_row_bf16(src, sl.offset + sl.tokens - 1, cols,
-                                            row_ptr(dst.data, j, cols), c.stream);
+    bool all_packed_experts = true;
+    for (int il = 0; il < model_.num_layers; ++il) {
+        const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
+        const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
+                          &cfg_.profile.precision.paths, shape};
+        const auto* cache_ptr = lw.moe.cache.is_backed() ? &lw.moe.cache : nullptr;
+        const bool pack_experts = moe.can_pack_prefill(row_counts, cache_ptr);
+        all_packed_experts &= pack_experts;
+        const float* const next_norm_w = next_layer_norm_w(il, model_.num_layers, false);
+        const HcWeights* const next_hc = next_layer_hc(il, model_.num_layers);
+        auto layer_scope = c.scope();
+        const auto x = pack_experts ? c.alloc<__nv_bfloat16>(hc_state.rows, hidden)
+                                    : nn::Tensor<__nv_bfloat16>{};
+        const auto inject = pack_experts ? c.alloc<float>(hc_state.rows, hc_count)
+                                         : nn::Tensor<float>{};
+        for (std::size_t i = 0; i < slices.size(); ++i) {
+            const PrefillSlice& slice = slices[i];
+            SliceState& local = states[i];
+            const int rows = slice.kv.tokens;
+            const int offset = slice.kv.offset;
+            PrefillSlotSlice kv = slice.kv;
+            kv.offset = 0;
+            const auto local_hc = hc_state.slice(offset, rows);
+            const auto local_taps = taps.empty() || !slice.record_taps
+                                        ? nn::Tensor<uint16_t>{} : taps.slice(offset, rows);
+            const bool ple_async = il == ple_layer && wants_ple_async(*state_, *weights_, rows);
+            int ple_slot = 0;
+            if (ple_async && !c.is_measuring()) {
+                ple_slot = state_->ple_ring_slot;
+                state_->ple_ring_slot ^= 1;
+                submit_ple_prefetch(ple_slot, slice.raw_tokens,
+                                   slot_ple_prev_span(*state_, *weights_, kv.slot_id));
+                state_->ple_prefetch.wait_slot(ple_slot);
+                state_->ple_ready_event[static_cast<std::size_t>(ple_slot)].wait(c.stream);
+                state_->ple_active_slot = ple_slot;
             }
-            return dst;
-        };
-        nn::Tensor<__nv_bfloat16> final_h{};
-        if (final_h_all.data != nullptr) {
-            final_h = gather_last(final_h_all.data, hidden);
-        } else {
-            auto last_hc = gather_last(hc_state.data, hc_dim);
+            const int32_t* const local_ple = ple_async || ple_tokens.empty()
+                                               ? nullptr : ple_tokens.slice(offset, rows).data;
+            const PrefillMlpInput mlp_input{
+                pack_experts ? x.slice(offset, rows) : nn::Tensor<__nv_bfloat16>{},
+                pack_experts ? inject.slice(offset, rows) : nn::Tensor<float>{}};
+            run_layer(c, il, local_hc, local.norm, local.norm_valid, local.q8_valid,
+                      next_norm_w, false, kv.start_pos, nullptr, nullptr, true, false, nullptr,
+                      local_taps.data, local_ple, kv.slot_id, kv.block_table,
+                      std::span<const PrefillSlotSlice>(&kv, 1), nullptr,
+                      local.cache.enabled ? &local.cache : nullptr, next_hc,
+                      pack_experts ? &mlp_input : nullptr);
+            if (ple_async && !c.is_measuring()) {
+                const auto idx = static_cast<std::size_t>(ple_slot);
+                state_->ple_consumed_event[idx].record(c.stream);
+                state_->ple_dev_in_use[idx] = true;
+            }
+        }
+        if (pack_experts) {
+            auto down = c.alloc<__nv_bfloat16>(hc_state.rows * shape.top_k, hidden);
+            auto wts = c.alloc<float>(hc_state.rows, shape.top_k);
+            {
+                auto router_scope = c.scope();
+                auto router_logits = c.alloc<float>(hc_state.rows, shape.experts);
+                for (const auto& slice : slices) {
+                    moe.prefill_router_logits(c, x.slice(slice.kv.offset, slice.kv.tokens),
+                                              router_logits.slice(slice.kv.offset, slice.kv.tokens));
+                }
+                moe.prefill_routed(c, x, router_logits, down, wts, {}, cache_ptr,
+                                   RouterScore::softmax);
+            }
+            for (std::size_t i = 0; i < slices.size(); ++i) {
+                const auto& kv = slices[i].kv;
+                SliceState& local = states[i];
+                const PrefillRouted routed{
+                    down.slice(kv.offset * shape.top_k, kv.tokens * shape.top_k),
+                    wts.slice(kv.offset, kv.tokens)};
+                const edit::Visit mlp_edit = edit_plan_.mlp_at(il);
+                const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
+                bool next_q8 = false;
+                run_moe_and_combine(c, lw, x.slice(kv.offset, kv.tokens), false,
+                                    hc_state.slice(kv.offset, kv.tokens),
+                                    inject.slice(kv.offset, kv.tokens).data, next_norm_w,
+                                    next_norm_w ? local.norm : nn::Tensor<__nv_bfloat16>{},
+                                    false, next_q8, true, cvec_dir, false,
+                                    local.cache.enabled ? &local.cache : nullptr, next_hc, &routed);
+                local.norm_valid = !local.cache.enabled && next_norm_w != nullptr;
+                local.q8_valid = local.norm_valid && next_q8;
+            }
+        }
+    }
+    if (!c.is_measuring() && !all_packed_experts) {
+        perf::state().note("packed_experts_unavailable", "qwen4: request-local expert GEMM");
+    }
+
+    const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
+    for (std::size_t i = 0; i < slices.size(); ++i) {
+        auto scope = c.scope();
+        auto& slice = slices[i];
+        const auto local_hc = hc_state.slice(slice.kv.offset, slice.kv.tokens);
+        if (!taps.empty() && slice.record_taps && last_slot >= 0) {
             bool dummy_q8 = false;
-            final_h = run_hc_mix(c, weights_->hc_head, last_hc, {}, nullptr, false, false, nullptr,
-                                 0, -1, dummy_q8);
+            (void)run_hc_mix(c, weights_->hc_head, local_hc, {}, {}, false, false,
+                             taps.slice(slice.kv.offset, slice.kv.tokens).data, num_taps_,
+                             last_slot, dummy_q8, states[i].cache.enabled ? &states[i].cache : nullptr);
         }
-
-        if (strip == 1) {
-            const std::size_t b = logit_indices[base];
-            float* const dst = prefill_logit_dst(*state_, slices[b].kv.slot_id, vocab);
-            make_lm_head().forward(c, final_h, {dst, 1, vocab});
-            slices[b].logits_out = dst;
-        } else {
-            auto logits_tmp = c.alloc<float>(strip, vocab);
-            make_lm_head().forward(c, final_h, logits_tmp);
-            for (int j = 0; j < strip; ++j) {
-                const std::size_t b = logit_indices[base + static_cast<std::size_t>(j)];
-                float* const dst = prefill_logit_dst(*state_, slices[b].kv.slot_id, vocab);
-                CUDA_CHECK(cudaMemcpyAsync(dst, row_ptr(logits_tmp.data, j, vocab), vocab_bytes,
-                                           cudaMemcpyDeviceToDevice, c.stream));
-                slices[b].logits_out = dst;
-            }
-        }
+        emit_prefill_logits(c, hc_state, slice);
     }
+}
+
+std::size_t Qwen4Runtime::measure_packed_prefill_scratch_bytes(std::span<PrefillSlice> slices) {
+    int total_tokens = 0;
+    for (const auto& slice : slices) total_tokens += slice.kv.tokens;
+    const int hidden = model_.hidden;
+    nn::Ctx c = nn::Ctx::measure();
+    const auto hc_state = c.alloc<__nv_bfloat16>(total_tokens, hidden * eff_hc_count(model_));
+    const auto taps = num_taps_ > 0 ? c.alloc<uint16_t>(total_tokens, num_taps_ * hidden)
+                                   : nn::Tensor<uint16_t>{};
+    const auto ple_tokens = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr
+                               ? c.alloc<int32_t>(total_tokens, 1) : nn::Tensor<int32_t>{};
+    {
+        auto scope = c.scope();
+        if (!weights_->embed_on_host && ple_tokens.empty()) (void)c.alloc<int32_t>(total_tokens, 1);
+        (void)c.alloc<__nv_bfloat16>(total_tokens, hidden);
+    }
+    run_packed_prefill_layers(c, slices, hc_state, taps, ple_tokens);
+    return c.total_bytes();
 }
 
 void Qwen4Runtime::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices,
@@ -3474,7 +3611,7 @@ void Qwen4Runtime::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed
                                      const std::function<void()>& on_ple_consumed,
                                      const int32_t* mrope_host,
                                      std::span<const PrefillImageSpan> image_spans,
-                                     bool reuse_tap_final_h, draft::Drafter* active_drafter,
+                                     draft::Drafter* active_drafter,
                                      bool async_solo_draft, bool paged_solo) {
     const int hidden = model_.hidden;
     const int hc_count = eff_hc_count(model_);
@@ -3488,10 +3625,10 @@ void Qwen4Runtime::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed
     nn::Ctx c = nn::Ctx::over(state_->prefill_scratch.data(),
                               state_->prefill_scratch.capacity_bytes(), stream_.get());
     auto hc_state = c.alloc<__nv_bfloat16>(total_tokens, hc_dim);
-    HcPrefillCache hc_cache = init_hc_prefill_cache(c, total_tokens);
+    HcPrefillCache hc_cache = packed_slices ? HcPrefillCache{} : init_hc_prefill_cache(c, total_tokens);
     HcPrefillCache* const hc_cache_ptr = hc_cache.enabled ? &hc_cache : nullptr;
-    auto hc_norm = hc_cache.enabled ? nn::Tensor<__nv_bfloat16>{}
-                                    : c.alloc<__nv_bfloat16>(total_tokens, hc_dim);
+    auto hc_norm = packed_slices || hc_cache.enabled ? nn::Tensor<__nv_bfloat16>{}
+                                                     : c.alloc<__nv_bfloat16>(total_tokens, hc_dim);
     auto taps =
         record_taps ? c.alloc<uint16_t>(total_tokens, num_taps_ * hidden) : nn::Tensor<uint16_t>{};
     auto mrope_dev =
@@ -3547,48 +3684,44 @@ void Qwen4Runtime::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed
                                       c.stream);
     }
 
-    std::vector<PrefillSlotSlice> kv_slices;
     if (packed_slices) {
-        kv_slices.reserve(slices.size());
-        for (const PrefillSlice& s : slices) kv_slices.push_back(s.kv);
-    }
-    bool hc_norm_valid = false;
-    bool hc_q8_valid = false;
-    for (int il = 0; il < model_.num_layers; ++il) {
-        if (il == ple_layer && use_ple_async) {
-            const auto slot_idx = static_cast<std::size_t>(chunk_ple_slot);
-            state_->ple_prefetch.wait_slot(chunk_ple_slot);
-            state_->ple_ready_event[slot_idx].wait(stream_.get());
-            state_->ple_active_slot = chunk_ple_slot;
+        run_packed_prefill_layers(c, slices, hc_state, taps, ple_tok_dev);
+    } else {
+        bool hc_norm_valid = false;
+        bool hc_q8_valid = false;
+        for (int il = 0; il < model_.num_layers; ++il) {
+            if (il == ple_layer && use_ple_async) {
+                const auto slot_idx = static_cast<std::size_t>(chunk_ple_slot);
+                state_->ple_prefetch.wait_slot(chunk_ple_slot);
+                state_->ple_ready_event[slot_idx].wait(stream_.get());
+                state_->ple_active_slot = chunk_ple_slot;
+            }
+            run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
+                      next_layer_norm_w(il, model_.num_layers, false), false,
+                      slices[0].kv.start_pos, nullptr,
+                      mrope_host != nullptr ? mrope_dev.data : nullptr, true, false, nullptr,
+                      record_taps ? taps.data : nullptr, ple_uva ? ple_tok_dev.data : nullptr,
+                      slices[0].kv.slot_id,
+                      slices[0].kv.block_table, {}, nullptr,
+                      hc_cache_ptr, next_layer_hc(il, model_.num_layers));
+            if (il == ple_layer && use_ple_async) {
+                const auto slot_idx = static_cast<std::size_t>(chunk_ple_slot);
+                state_->ple_consumed_event[slot_idx].record(stream_.get());
+                state_->ple_dev_in_use[slot_idx] = true;
+                if (on_ple_consumed) on_ple_consumed();
+            }
         }
-        run_layer(c, il, hc_state, hc_norm, hc_norm_valid, hc_q8_valid,
-                  next_layer_norm_w(il, model_.num_layers, false), false,
-                  packed_slices ? 0 : slices[0].kv.start_pos, nullptr,
-                  mrope_host != nullptr ? mrope_dev.data : nullptr, true, false, nullptr,
-                  record_taps ? taps.data : nullptr, ple_uva ? ple_tok_dev.data : nullptr,
-                  packed_slices ? 0 : slices[0].kv.slot_id,
-                  packed_slices ? nullptr : slices[0].kv.block_table, kv_slices, nullptr,
-                  hc_cache_ptr, next_layer_hc(il, model_.num_layers));
-        if (il == ple_layer && use_ple_async) {
-            const auto slot_idx = static_cast<std::size_t>(chunk_ple_slot);
-            state_->ple_consumed_event[slot_idx].record(stream_.get());
-            state_->ple_dev_in_use[slot_idx] = true;
-            if (on_ple_consumed) on_ple_consumed();
+
+        const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
+        if (record_taps && last_slot >= 0) {
+            auto scope = c.scope();
+            bool dummy_q8 = false;
+            (void)run_hc_mix(c, weights_->hc_head, hc_state, {}, {}, false, false,
+                             taps.data, num_taps_, last_slot, dummy_q8, hc_cache_ptr);
         }
-    }
 
-    const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
-    nn::Tensor<__nv_bfloat16> final_h_all{};
-    if (record_taps && last_slot >= 0) {
-        bool dummy_q8 = false;
-        final_h_all = run_hc_mix(c, weights_->hc_head, hc_state, {}, nullptr, false, false,
-                                 taps.data, num_taps_, last_slot, dummy_q8, hc_cache_ptr);
+        emit_prefill_logits(c, hc_state, slices[0]);
     }
-
-    emit_prefill_logits(c, hc_state,
-                        reuse_tap_final_h ? nn::Tensor<const __nv_bfloat16>(final_h_all)
-                                          : nn::Tensor<const __nv_bfloat16>{},
-                        slices);
 
     if (active_drafter != nullptr) {
         auto tap_for = [&](const PrefillSlice& s) noexcept -> const uint16_t* {
@@ -3634,6 +3767,15 @@ void Qwen4Runtime::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed
     }
 }
 
+bool Qwen4Runtime::uses_step_prefill(const PrefillRequest& req, int bucket_rows) const noexcept {
+    const int total = static_cast<int>(req.tokens.size());
+    return req.images.empty() && !req.page_ids.empty() && req.start_pos > 0 &&
+           total > 0 && total <= 16 && !req.cancel.is_requested() &&
+           state_->batch_pool_initialized && (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) &&
+           bucket_rows <= state_->batch_logits_rows && state_->dev_batch_tokens != nullptr &&
+           state_->host_batch_tokens_pinned != nullptr;
+}
+
 PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
     sync_pending_draft_prompt();
     flush_pending_gdn_if_needed(stream_.get());
@@ -3666,10 +3808,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
     const int short_bucket_rows =
         static_cast<int>(pick_step_row_bucket(total, cfg_.facts.vram_bytes));
-    if (!has_images && paged && req.start_pos > 0 && total <= 16 && !req.cancel.is_requested() &&
-        state_->batch_pool_initialized && (!state_->has_ple || use_uva_ple) &&
-        short_bucket_rows <= state_->batch_logits_rows && state_->dev_batch_tokens != nullptr &&
-        state_->host_batch_tokens_pinned != nullptr) {
+    if (uses_step_prefill(req, short_bucket_rows)) {
         Stream stream = stream_.get();
         const int next_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
         wait_step_in_consumed();
@@ -3907,7 +4046,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                           chunk_ple_slot, prefetch_next_ple,
                           has_images ? (mrope_thw.data() + static_cast<std::size_t>(pos0) * 3)
                                      : nullptr,
-                          img_spans, false, active_drafter,
+                          img_spans, active_drafter,
                           slot_id == 0 && done + n == total && state_->aux_stream && !has_images,
                           paged);
         last_logits_ptr = slice.logits_out;
@@ -3929,31 +4068,49 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
     if (reqs.size() == 1) return {prefill(reqs[0], drafter)};
 
     const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
-    bool all_small_graphed =
-        graphs_enabled_ && state_->batch_pool_initialized && (!state_->has_ple || use_uva_ple) &&
-        state_->dev_batch_tokens != nullptr && state_->host_batch_tokens_pinned != nullptr;
-    for (const PrefillRequest& req : reqs) {
-        if (!all_small_graphed) break;
-        const int n = static_cast<int>(req.tokens.size());
-        const int b_rows = static_cast<int>(pick_step_row_bucket(n, cfg_.facts.vram_bytes));
-        if (!req.images.empty() || req.page_ids.empty() || req.start_pos <= 0 || n <= 0 ||
-            n > 16 || req.cancel.is_requested() || b_rows > state_->batch_logits_rows ||
-            (req.slot_id != 0 && req.slot_id >= state_->batch_logits_rows)) {
-            all_small_graphed = false;
-        }
+    SEPPIA_CHECK(reqs.size() <= k_max_active_slots, "qwen4::prefill_batch: too many requests");
+    std::array<bool, k_max_active_slots> seen_slots{};
+    std::array<bool, k_max_active_slots> step_prefill{};
+    bool has_step_prefill = false;
+    for (std::size_t i = 0; i < reqs.size(); ++i) {
+        const auto& req = reqs[i];
+        SEPPIA_CHECK(req.slot_id >= 0 && req.slot_id < state_->max_slots &&
+                         req.slot_id < k_max_active_slots &&
+                         !seen_slots[static_cast<std::size_t>(req.slot_id)],
+                     "qwen4::prefill_batch: invalid or duplicate slot_id");
+        seen_slots[static_cast<std::size_t>(req.slot_id)] = true;
+        SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos < state_->max_ctx &&
+                         !req.tokens.empty() &&
+                         req.tokens.size() <= static_cast<std::size_t>(state_->max_ctx - req.start_pos),
+                     "qwen4::prefill_batch: invalid prompt bounds");
+        const int end = req.start_pos + static_cast<int>(req.tokens.size());
+        SEPPIA_CHECK(req.page_ids.empty() ||
+                         static_cast<std::size_t>(math::ceil_div(end, kernels::attn::k_kv_page_tokens)) <=
+                             req.page_ids.size(),
+                     "qwen4::prefill_batch: prompt exceeds provided page table");
+        const int bucket_rows = static_cast<int>(
+            pick_step_row_bucket(static_cast<int>(req.tokens.size()), cfg_.facts.vram_bytes));
+        step_prefill[i] = uses_step_prefill(req, bucket_rows);
+        has_step_prefill |= step_prefill[i];
     }
-    if (all_small_graphed) {
+    if (has_step_prefill) {
         std::vector<PrefillResult> results(reqs.size());
-        std::size_t slot0_idx = reqs.size();
-        for (std::size_t b = 0; b < reqs.size(); ++b) {
-            if (reqs[b].slot_id == 0) {
-                slot0_idx = b;
-                continue;
+        std::vector<PrefillRequest> packed_requests;
+        std::vector<std::size_t> packed_indices;
+        for (std::size_t i = 0; i < reqs.size(); ++i) {
+            if (!step_prefill[i]) {
+                packed_requests.push_back(reqs[i]);
+                packed_indices.push_back(i);
+            } else if (reqs[i].slot_id != 0) {
+                results[i] = prefill(reqs[i], drafter);
             }
-            results[b] = prefill(reqs[b], drafter);
         }
-        if (slot0_idx < reqs.size()) {
-            results[slot0_idx] = prefill(reqs[slot0_idx], drafter);
+        if (!packed_requests.empty()) {
+            const auto packed = prefill_batch(packed_requests, drafter);
+            for (std::size_t i = 0; i < packed.size(); ++i) results[packed_indices[i]] = packed[i];
+        }
+        for (std::size_t i = 0; i < reqs.size(); ++i) {
+            if (step_prefill[i] && reqs[i].slot_id == 0) results[i] = prefill(reqs[i], drafter);
         }
         return results;
     }
@@ -3988,7 +4145,6 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
     Qwen4L2SuspendGuard l2_suspend(stream_.get(),
                                    state_->aux_stream ? state_->aux_stream.get() : nullptr, nullptr);
 
-    std::array<bool, k_max_active_slots> seen_slots{};
     std::vector<PrefillSlice> slices;
     slices.reserve(reqs.size());
     std::vector<PrefillResult> results(reqs.size());
@@ -3996,17 +4152,8 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
     for (std::size_t b = 0; b < reqs.size(); ++b) {
         const PrefillRequest& req = reqs[b];
         const int n = static_cast<int>(req.tokens.size());
-        SEPPIA_CHECK(n > 0 && req.start_pos >= 0 && req.start_pos + n <= state_->max_ctx &&
-                         req.start_pos + n <= static_cast<int>(req.page_ids.size()) *
-                                                  kernels::attn::k_kv_page_tokens,
-                     "qwen4::prefill_batch: invalid prompt bounds");
-        SEPPIA_CHECK(req.slot_id >= 0 && req.slot_id < state_->max_slots &&
-                         req.slot_id < state_->batch_logits_rows &&
-                         !seen_slots[static_cast<std::size_t>(req.slot_id)],
-                     "qwen4::prefill_batch: invalid or duplicate slot_id");
-        seen_slots[static_cast<std::size_t>(req.slot_id)] = true;
-        set_slot_pages(req.slot_id, req.page_ids);
-        reset_slot_prefill_state(*state_, req.slot_id, req.start_pos);
+        SEPPIA_CHECK(req.slot_id < state_->batch_logits_rows,
+                     "qwen4::prefill_batch: invalid logits slot");
         const int32_t* const bt = slot_block_table_ptr(*state_, req.slot_id, true);
         slices.push_back(PrefillSlice{
             .kv = {req.slot_id, offset, n, req.start_pos, bt},
@@ -4019,26 +4166,18 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
         offset += n;
     }
 
-    PlePrefetchGuard ple_guard{state_.get()};
-    const bool use_ple_async = wants_ple_async(*state_, *weights_, total_tokens);
-    const bool ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr && !use_ple_async;
-
-    int chunk_ple_slot = 0;
-    if (use_ple_async) {
-        chunk_ple_slot = state_->ple_ring_slot;
-        state_->ple_ring_slot ^= 1;
-        const PleParams& pp = weights_->ple_table.params();
-        std::vector<int32_t> row_ids(static_cast<std::size_t>(total_tokens) * pp.n_heads);
-        for (const PrefillSlice& s : slices) {
-            hash_tokens(pp, s.raw_tokens, slot_ple_prev_span(*state_, *weights_, s.kv.slot_id),
-                        {row_ptr(row_ids.data(), s.kv.offset, pp.n_heads),
-                         static_cast<std::size_t>(s.kv.tokens) * pp.n_heads});
-        }
-        submit_ple_prefetch_rows(chunk_ple_slot, std::move(row_ids));
+    if (measure_packed_prefill_scratch_bytes(slices) > state_->prefill_scratch.capacity_bytes()) {
+        perf::state().note("packed_prefill_fallback", "request-local scratch exceeds prefill capacity");
+        return ModelRuntime::prefill_batch(reqs, drafter);
+    }
+    for (const auto& req : reqs) {
+        set_slot_pages(req.slot_id, req.page_ids);
+        reset_slot_prefill_state(*state_, req.slot_id, req.start_pos);
     }
 
-    run_prefill_chunk(slices, true, total_tokens, use_ple_async, ple_uva, chunk_ple_slot, {},
-                      nullptr, {}, true, drafter != nullptr ? drafter : drafter_, false, false);
+    PlePrefetchGuard ple_guard{state_.get()};
+    run_prefill_chunk(slices, true, total_tokens, false, use_uva_ple, 0, {},
+                      nullptr, {}, drafter != nullptr ? drafter : drafter_, false, false);
 
     for (std::size_t b = 0; b < reqs.size(); ++b) results[b].last_logits_dev = slices[b].logits_out;
     return results;

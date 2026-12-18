@@ -631,8 +631,8 @@ void verify_mixed_sparse_prefix_cache(const std::filesystem::path& gguf_path) {
 }
 
 void verify_back_to_back_multichunk_ple_uva_and_async(const std::filesystem::path& gguf_path) {
-    constexpr std::array<int, 3> k_chunks{40, 80, 45};
-    constexpr int k_total_len = 40 + 80 + 45;
+    constexpr std::array<int, 3> k_chunks{40, 256, 45};
+    constexpr int k_total_len = 40 + 256 + 45;
     std::array<std::vector<int32_t>, 4> prompts;
     std::array<std::vector<int32_t>, 4> pages;
     int next_page = 0;
@@ -643,24 +643,29 @@ void verify_back_to_back_multichunk_ple_uva_and_async(const std::filesystem::pat
         next_page += need;
     }
 
-    auto rt_seq = open_synthetic_runtime(gguf_path, kv::Format::fp8, 4, next_page + 8, 512);
-    auto rt_pack = open_synthetic_runtime(gguf_path, kv::Format::fp8, 4, next_page + 8, 512);
+    auto rt_seq = open_synthetic_runtime(gguf_path, kv::Format::fp8, 4, next_page + 8, 1024);
+    auto rt_pack = open_synthetic_runtime(gguf_path, kv::Format::fp8, 4, next_page + 8, 1024);
 
     std::array<std::vector<float>, 4> ref_logits;
     for (std::size_t b = 0; b < 4; ++b) {
         rt_seq->reset_slot(static_cast<int32_t>(b));
-        const models::PrefillResult res = rt_seq->prefill(models::PrefillRequest{
-            .tokens = prompts[b],
-            .start_pos = 0,
-            .slot_id = static_cast<int32_t>(b),
-            .page_ids = pages[b],
-            .total_seq_tokens = k_total_len,
-            .wants_logits = true,
-        });
+        int start = 0;
+        models::PrefillResult res{};
+        for (int chunk : k_chunks) {
+            res = rt_seq->prefill(models::PrefillRequest{
+                .tokens = std::span<const int32_t>(prompts[b]).subspan(
+                    static_cast<std::size_t>(start), static_cast<std::size_t>(chunk)),
+                .start_pos = start,
+                .slot_id = static_cast<int32_t>(b),
+                .page_ids = pages[b],
+                .total_seq_tokens = start + chunk,
+                .wants_logits = start + chunk == k_total_len,
+            });
+            start += chunk;
+        }
         ref_logits[b].resize(k_vocab);
         rt_seq->copy_logits_to_host(res.last_logits_dev, ref_logits[b]);
     }
-
     for (int32_t s = 0; s < 4; ++s) rt_pack->reset_slot(s);
     int pos = 0;
     std::vector<models::PrefillResult> final_res;
@@ -692,10 +697,10 @@ void verify_back_to_back_multichunk_ple_uva_and_async(const std::filesystem::pat
         const float diff = max_abs_diff(ref_logits[b], got);
         max_diff = std::max(max_diff, diff);
         SEPPIA_TEST_EQ(argmax_of(got), argmax_of(ref_logits[b]));
-        SEPPIA_TEST_CHECK(diff <= 8e-3f);
+        SEPPIA_TEST_CHECK(diff == 0.0f);
     }
     std::printf(
-        "PASS back_to_back_multichunk_ple_uva_and_async (160 UVA -> 320 async -> 180 UVA, max_diff=%.6f)\n",
+        "PASS back_to_back_multichunk_ple_uva_and_async (40 UVA -> 256 async -> 45 UVA, max_diff=%.6f)\n",
         max_diff);
 }
 

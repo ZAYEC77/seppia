@@ -14,6 +14,7 @@
 #include <mutex>
 #include <numeric>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -63,12 +64,13 @@ bool compare_logits(std::string_view name, int slot_id, std::span<const float> s
     }
     std::printf("%.*s slot=%d solo_top1=%d packed_top1=%d max_logit_diff=%.6f %s\n",
                 static_cast<int>(name.size()), name.data(), slot_id, solo_token, packed_token,
-                static_cast<double>(max_diff), solo_token == packed_token ? "PASS" : "FAIL");
-    return solo_token == packed_token;
+                static_cast<double>(max_diff), max_diff == 0.0f ? "PASS" : "FAIL");
+    return max_diff == 0.0f;
 }
 
 bool check_pair(models::ModelRuntime& runtime, const text::ChatFormat& format,
-                const PromptCase& first, const PromptCase& second) {
+                const PromptCase& first, const PromptCase& second,
+                std::array<int, 2> tail_tokens = {}) {
     const std::array<const PromptCase*, 2> cases{&first, &second};
     std::array<std::vector<int32_t>, 2> prompts;
     std::array<std::vector<int32_t>, 2> pages;
@@ -83,9 +85,12 @@ bool check_pair(models::ModelRuntime& runtime, const text::ChatFormat& format,
         pages[i].resize(static_cast<std::size_t>(math::ceil_div(tokens, spec.page_tokens)));
         std::iota(pages[i].begin(), pages[i].end(), next_page);
         next_page += static_cast<int>(pages[i].size());
-        total_tokens += tokens;
+        const int tail = tail_tokens[i] == 0 ? tokens : tail_tokens[i];
+        SEPPIA_TEST_CHECK(tail > 0 && tail <= tokens);
+        total_tokens += tail;
         requests[i] = models::PrefillRequest{
-            .tokens = prompts[i],
+            .tokens = std::span<const int32_t>(prompts[i]).last(static_cast<std::size_t>(tail)),
+            .start_pos = tokens - tail,
             .slot_id = static_cast<int>(i),
             .page_ids = pages[i],
             .total_seq_tokens = tokens,
@@ -96,12 +101,26 @@ bool check_pair(models::ModelRuntime& runtime, const text::ChatFormat& format,
     SEPPIA_TEST_CHECK(next_page <= spec.mapped_kv_pages);
     SEPPIA_TEST_CHECK(total_tokens <= spec.packed_prefill_cap_tokens);
 
+    const auto prefill_prefix = [&](std::size_t i) {
+        const auto& req = requests[i];
+        if (req.start_pos == 0) return;
+        auto prefix = req;
+        prefix.tokens = std::span<const int32_t>(prompts[i]).first(static_cast<std::size_t>(req.start_pos));
+        prefix.start_pos = 0;
+        prefix.total_seq_tokens = req.start_pos;
+        prefix.wants_logits = false;
+        const auto result = runtime.prefill(prefix, nullptr);
+        SEPPIA_TEST_CHECK(!result.cancelled);
+        SEPPIA_TEST_EQ(result.processed_tokens, req.start_pos);
+    };
     std::array<std::vector<float>, 2> solo;
     for (std::size_t i = 0; i < requests.size(); ++i) {
+        prefill_prefix(i);
         solo[i] = read_logits(runtime, runtime.prefill(requests[i], nullptr),
-                              requests[i].total_seq_tokens);
+                              static_cast<int>(requests[i].tokens.size()));
     }
     for (const auto& request : requests) runtime.reset_slot(request.slot_id);
+    for (std::size_t i = 0; i < requests.size(); ++i) prefill_prefix(i);
 
     perf::state().reset();
     const auto packed = runtime.prefill_batch(requests, nullptr);
@@ -109,10 +128,12 @@ bool check_pair(models::ModelRuntime& runtime, const text::ChatFormat& format,
     {
         std::lock_guard<std::mutex> lock(perf::state().notes_mu);
         SEPPIA_TEST_CHECK(perf::state().notes.count("packed_prefill_fallback") == 0);
+        std::printf("local expert GEMM=%d\n",
+                    perf::state().notes.count("packed_experts_unavailable") != 0 ? 1 : 0);
     }
     bool equal = true;
     for (std::size_t i = 0; i < requests.size(); ++i) {
-        const auto logits = read_logits(runtime, packed[i], requests[i].total_seq_tokens);
+        const auto logits = read_logits(runtime, packed[i], static_cast<int>(requests[i].tokens.size()));
         equal &= compare_logits(cases[i]->name, requests[i].slot_id, solo[i], logits);
     }
     return equal;
@@ -173,6 +194,16 @@ int main() {
         equal &= check_pair(*runtime, format, k_prompts[0], k_prompts[1]);
         equal &= check_pair(*runtime, format, k_prompts[2], k_prompts[3]);
         equal &= check_pair(*runtime, format, k_prompts[3], k_prompts[2]);
+        equal &= check_pair(*runtime, format, k_prompts[2], k_prompts[3], {20, 24});
+        equal &= check_pair(*runtime, format, k_prompts[3], k_prompts[2], {24, 8});
+        equal &= check_pair(*runtime, format, k_prompts[2], k_prompts[3], {8, 24});
+        std::string long_text(k_prompts[3].text);
+        for (int i = 0; i < 22; ++i) {
+            long_text += " Explain the reasoning with another precise example and intermediate calculations.";
+        }
+        const PromptCase long_prompt{"long", long_text};
+        equal &= check_pair(*runtime, format, long_prompt, k_prompts[0]);
+        equal &= check_pair(*runtime, format, long_prompt, long_prompt);
         SEPPIA_TEST_CHECK(equal);
     });
 }

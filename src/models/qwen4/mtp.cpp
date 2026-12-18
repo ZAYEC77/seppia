@@ -487,7 +487,7 @@ void MtpDrafter::emit_kv_only(nn::Ctx& c, int tokens, const int32_t* tok_dev,
                       kernels::dense::can_prepare_q8_1(lw.qsa.v, tokens)));
 
     bool x_q8 = false;
-    auto x = rt_.run_hc_mix(c, lw.hc_attn, hc_state, {}, nullptr, false, want_kv_q8, nullptr, 0,
+    auto x = rt_.run_hc_mix(c, lw.hc_attn, hc_state, {}, {}, false, want_kv_q8, nullptr, 0,
                             -1, x_q8);
 
     nn::Tensor<__nv_bfloat16> k{};
@@ -692,7 +692,7 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
                    kernels::dense::can_prepare_q8_1(lw.qsa.k, 1) ||
                    kernels::dense::can_prepare_q8_1(lw.qsa.v, 1));
         bool x_q8 = false;
-        auto x = rt_.run_hc_mix(c, lw.hc_attn, hc_state, {}, inj_attn.data, false, want_qkv_q8,
+        auto x = rt_.run_hc_mix(c, lw.hc_attn, hc_state, {}, inj_attn, false, want_qkv_q8,
                                 nullptr, 0, -1, x_q8);
 
         const int qg_dim = q_heads * head_dim * 2;
@@ -797,7 +797,7 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
             kernels::dense::can_prepare_q8_1(lw.moe.shared_gate, 1) ||
             kernels::dense::can_prepare_q8_1(lw.moe.shared_up, 1);
         bool x_mlp_q8 = false;
-        auto x_mlp = rt_.run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj_mlp.data, hc_mlp_q8,
+        auto x_mlp = rt_.run_hc_mix(c, lw.hc_mlp, hc_state, hc_norm, inj_mlp, hc_mlp_q8,
                                     want_mlp_q8, nullptr, 0, -1, x_mlp_q8);
         const weights::Dense& head_down = weights_->hc_head.has_merged_down_inject()
                                               ? weights_->hc_head.down_inject
@@ -809,7 +809,7 @@ void MtpDrafter::emit_draft_step(nn::Ctx& c, int step_idx, const int32_t* tok_de
     }
 
     bool final_q8 = false;
-    auto final_h = rt_.run_hc_mix(c, weights_->hc_head, hc_state, hc_norm, nullptr, next_hc_q8,
+    auto final_h = rt_.run_hc_mix(c, weights_->hc_head, hc_state, hc_norm, {}, next_hc_q8,
                                   false, nullptr, 0, -1, final_q8);
 
     emit_head(c, step_idx, final_h, draft_vocab, stochastic);
