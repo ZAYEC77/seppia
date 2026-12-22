@@ -1,0 +1,38 @@
+{
+  lib,
+  stdenv,
+  cmake,
+  ninja,
+  python3,
+  openssl,
+  sqlite,
+  cacert,
+  version,
+}:
+
+stdenv.mkDerivation {
+  pname = "seppia-cpu-tests";
+  inherit version;
+  src = lib.cleanSource ../.;
+  nativeBuildInputs = [ cmake ninja python3 ];
+  cmakeFlags = [
+    (lib.cmakeBool "SEPPIA_ENABLE_CUDA" false)
+    (lib.cmakeBool "SEPPIA_BUILD_CLI" false)
+    (lib.cmakeBool "SEPPIA_BUILD_TESTS" true)
+  ];
+  buildFlags = [ "seppia_cpu_tests" ];
+  doCheck = true;
+  checkPhase = ''
+    runHook preCheck
+    export HOME="$TMPDIR/home"
+    mkdir -p "$HOME"
+    export LD_LIBRARY_PATH="${lib.makeLibraryPath [ openssl sqlite ]}"
+    export SSL_CERT_FILE="${cacert}/etc/ssl/certs/ca-bundle.crt"
+    python3 ../scripts/premerge_gate.py --step ctest-cpu --build "$PWD"
+    runHook postCheck
+  '';
+  installPhase = ''
+    mkdir -p "$out"
+    cp Testing/Temporary/LastTest.log "$out/"
+  '';
+}

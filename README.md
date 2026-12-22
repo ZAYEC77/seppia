@@ -198,6 +198,8 @@ seppia serve thinkingmachines/Inkling-2-Mini --drafter hybrid --quant kv=seal2,d
 
 ## Build
 
+**Nix / NixOS:** See [Nix installation, source builds, and the declarative systemd service](docs/NIX.md).
+
 Requires CMake 3.28+, Ninja, C++20 compiler, and CUDA Toolkit 12.4+ (`sm_120a`: CUDA 12.8+, L2 hints: CUDA 13.4+):
 
 ```bash
