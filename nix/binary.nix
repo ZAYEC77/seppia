@@ -11,10 +11,10 @@
 }:
 
 let
-  version = "0.8.2";
+  version = "0.8.5";
   hashes = {
-    cu128 = "e5bb9c3ad2385de796e90ed9fc5807f1f016b96e7c6b4c43e1aa5161f39c2938";
-    cu134 = "64d8d86099f571b8aab4d3b9b6baeab328248407d869c33b0d6fe1760e4b6429";
+    cu128 = "853bf7fe1d4ff1345c3a470613889c7c57af0009fceb1c745860d58716abbc9c";
+    cu134 = "1baf50e755eaad3ce2c13f6232788f845b87054224c26716a63b3ad8bd406bc7";
   };
 in
 stdenvNoCC.mkDerivation {

@@ -19,7 +19,7 @@ Run the following commands in a checkout of this repository. Use `nix run` for
 temporary execution or `nix profile install` for persistent installation:
 
 ~~~sh
-# Fast installation: fixed, official v0.8.2 release archive (CUDA 13.4).
+# Fast installation: fixed, official v0.8.5 release archive (CUDA 13.4).
 nix run .#seppia-bin-cu134 -- doctor
 nix profile install .#seppia-bin-cu134
 
@@ -39,7 +39,7 @@ nix run .#seppia-bin-cu134 -- serve /data/models/Qwen4-35B-A3B --port 18080
 | --- | --- |
 | `default`, `seppia`, `seppia-cu134` | Source build, CUDA 13.4 |
 | `seppia-cu128` | Source build, CUDA 12.8 |
-| `seppia-bin-cu134`, `seppia-bin-cu128` | Official v0.8.2 release binaries, SHA-256 pinned |
+| `seppia-bin-cu134`, `seppia-bin-cu128` | Official v0.8.5 release binaries, SHA-256 pinned |
 | `seppia-sm86`, `seppia-cu128-sm86` | Source builds for RTX 3090 / Ampere only |
 
 Source production packages build `sm_86`, `sm_89`, and `sm_120` (with Seppia's
@@ -140,10 +140,13 @@ nix flake check -L
 ~~~
 
 The Nix CI workflow checks the flake, the actual generated systemd start
-script using a mock executable, the upstream zero-GPU CPU test gate, and the
+script using a mock executable, the upstream zero-GPU CPU test gate (including
+five repetitions of the multithreaded tests), the installed C++ SDK consumer, and the
 real ELF packages (both prebuilt releases and both CUDA source builds for
 `sm_86`). Smoke checks verify CLI startup, CUDA toolkit metadata, L2 capability
 metadata and dynamic SQLite loading. These are intentionally GPU-less checks,
 not measurements of inference performance or proof of working device access.
+The direct-I/O test runs on the Nix build filesystem via
+`SEPPIA_TEST_DIRECT_IO_DIR`; this directory must support O_DIRECT.
 After installation on NixOS, run `seppia doctor` and a real inference request
 on your GPU before relying on the service.

@@ -25,10 +25,13 @@ stdenv.mkDerivation {
   checkPhase = ''
     runHook preCheck
     export HOME="$TMPDIR/home"
+    export SEPPIA_TEST_DIRECT_IO_DIR="$NIX_BUILD_TOP"
     mkdir -p "$HOME"
     export LD_LIBRARY_PATH="${lib.makeLibraryPath [ openssl sqlite ]}"
     export SSL_CERT_FILE="${cacert}/etc/ssl/certs/ca-bundle.crt"
     python3 ../scripts/premerge_gate.py --step ctest-cpu --build "$PWD"
+    python3 ../scripts/premerge_gate.py --step ctest-mt --build "$PWD" --repeat 5
+    python3 ../scripts/check_sdk_install.py --build "$PWD"
     runHook postCheck
   '';
   installPhase = ''
