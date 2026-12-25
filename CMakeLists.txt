@@ -48,6 +48,7 @@ endif()
 find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+include(CheckCXXCompilerFlag)
 add_subdirectory(third_party)
 
 function(seppia_apply_warnings target)
@@ -282,20 +283,34 @@ seppia_static_library(seppia_models_common_host
   src/models/common/spec/policy.cpp
   src/models/common/spec/suffix.cpp
   src/models/common/spill/avx2.cpp
+  src/models/common/spill/avx2_vnni.cpp
   src/models/common/spill/avx512.cpp
   src/models/common/spill/host.cpp
+  src/models/common/spill/quant_avx2.cpp
+  src/models/common/spill/quant_avx512.cpp
+  src/models/common/spill/quant_scalar.cpp
   src/models/common/vision/probe.cpp
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   if(MSVC)
     set(_sep_avx512_flags /arch:AVX512 /D__F16C__=1 /D__AVX512VNNI__=1 /D__AVX512VBMI__=1 /D__AVX512BF16__=1)
     set(_sep_avx2_flags   /arch:AVX2 /D__F16C__=1)
+    set(_sep_avx2_vnni_flags /arch:AVX2 /D__F16C__=1)
   else()
     set(_sep_avx512_flags -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vnni -mf16c -mfma)
     set(_sep_avx2_flags   -mavx2 -mfma -mf16c -mno-avx512f)
+    check_cxx_compiler_flag("-mavxvnni" SEPPIA_HAS_MAVXVNNI)
+    if(SEPPIA_HAS_MAVXVNNI)
+      set(_sep_avx2_vnni_flags ${_sep_avx2_flags} -mavxvnni)
+    else()
+      set(_sep_avx2_vnni_flags ${_sep_avx2_flags})
+    endif()
   endif()
-  set_source_files_properties(src/models/common/spill/avx512.cpp PROPERTIES COMPILE_OPTIONS "${_sep_avx512_flags}")
-  set_source_files_properties(src/models/common/spill/avx2.cpp   PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
+  set_source_files_properties(src/models/common/spill/avx512.cpp       PROPERTIES COMPILE_OPTIONS "${_sep_avx512_flags}")
+  set_source_files_properties(src/models/common/spill/quant_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_sep_avx512_flags}")
+  set_source_files_properties(src/models/common/spill/avx2.cpp         PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
+  set_source_files_properties(src/models/common/spill/quant_avx2.cpp   PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
+  set_source_files_properties(src/models/common/spill/avx2_vnni.cpp    PROPERTIES COMPILE_OPTIONS "${_sep_avx2_vnni_flags}")
 endif()
 target_link_libraries(seppia_models_common_host PUBLIC seppia_core_host seppia_gpu_host seppia_edit_host seppia_lora_host seppia_weights seppia_text)
 target_link_libraries(seppia_models_common_host PRIVATE nlohmann_json::nlohmann_json)
@@ -1134,6 +1149,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu expert_tier_policy tests/cpu/models/expert_tier_policy.cpp seppia_models_common_host seppia_core_host)
   seppia_add_test(cpu spill_moe_host tests/cpu/models/spill_moe_host.cpp seppia_models_common_host seppia_core_host)
+  seppia_add_test(cpu models_spill_all_quants tests/cpu/models/spill_all_quants.cpp seppia_models_common_host seppia_core_host)
   seppia_add_test(cpu spill_mxfp4_sparse tests/cpu/models/spill_mxfp4_sparse.cpp seppia_models_common_host seppia_model_nemochonk_host seppia_core_host)
   seppia_add_test(cpu kv_math tests/cpu/weights/kv_math.cpp seppia_gpu_host)
   seppia_add_test(cpu tier_host tests/cpu/tier/host.cpp seppia_tier_host)
@@ -1346,6 +1362,7 @@ if(SEPPIA_BUILD_TESTS)
     planner_properties
     expert_tier_policy
     spill_moe_host
+    models_spill_all_quants
     spill_mxfp4_sparse
     serve_stats_http
     serve_openai_spec
@@ -1508,6 +1525,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_exl3 tests/l0/kernels_exl3.cpp seppia_kernels_dense seppia_kernels_moe seppia_model_qwen4 seppia_gpu_cuda)
     seppia_add_test(l0 kernels_moe_mxfp4 tests/l0/kernels_moe_mxfp4.cpp seppia_kernels_moe seppia_nn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_moe_spill_ring tests/l0/kernels_moe_spill_ring.cpp seppia_kernels_moe seppia_nn seppia_gpu_cuda seppia_models_common_host)
+    seppia_add_test(l0 kernels_moe_spill_parity tests/l0/kernels_moe_spill_parity.cpp seppia_models_common seppia_kernels_dense seppia_kernels_moe seppia_nn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_moe_iq_dp4a tests/l0/kernels_moe_iq_dp4a.cpp seppia_kernels_moe seppia_nn seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_dense_router_fused tests/l0/kernels_dense_router_fused.cpp seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_q8_fusion_and_pruned tests/l0/kernels_q8_fusion_and_pruned.cpp seppia_kernels_blas seppia_kernels_dense seppia_kernels_head seppia_kernels_norm seppia_nn seppia_gpu_cuda)
@@ -1575,6 +1593,7 @@ if(SEPPIA_BUILD_TESTS)
       kernels_kv_resident
       kernels_moe_mxfp4
       kernels_moe_spill_ring
+      kernels_moe_spill_parity
       kernels_moe_iq_dp4a
       kernels_dense_router_fused
       kernels_q8_fusion_and_pruned
