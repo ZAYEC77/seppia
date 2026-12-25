@@ -33,6 +33,8 @@ stdenv.mkDerivation {
     mkdir -p "$HOME"
     export LD_LIBRARY_PATH="${lib.makeLibraryPath [ openssl sqlite ]}"
     export SSL_CERT_FILE="${cacert}/etc/ssl/certs/ca-bundle.crt"
+    python3 ../scripts/premerge_gate.py --step ctest-mt --build "$PWD" --filter '^serve_http_torture$' --repeat 20
+    cp Testing/Temporary/LastTest.log http-torture-LastTest.log
     python3 ../scripts/premerge_gate.py --step ctest-cpu --build "$PWD"
     cp Testing/Temporary/LastTest.log cpu-LastTest.log
     python3 ../scripts/premerge_gate.py --step ctest-mt --build "$PWD" --repeat 5
@@ -41,6 +43,7 @@ stdenv.mkDerivation {
   '';
   installPhase = ''
     mkdir -p "$out"
+    cp http-torture-LastTest.log "$out/LastTest-http-torture.log"
     cp cpu-LastTest.log "$out/LastTest.log"
     cp Testing/Temporary/LastTest.log "$out/LastTest-mt.log"
   '';

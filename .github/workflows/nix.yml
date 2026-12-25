@@ -11,6 +11,7 @@ on:
       - "scripts/update_nix_release.py"
       - "scripts/test_update_nix_release.py"
       - "scripts/premerge_gate.py"
+      - "tests/cpu/serve/http_torture.cpp"
       - "CMakeLists.txt"
       - "cmake/**"
   push:
@@ -24,6 +25,7 @@ on:
       - "scripts/update_nix_release.py"
       - "scripts/test_update_nix_release.py"
       - "scripts/premerge_gate.py"
+      - "tests/cpu/serve/http_torture.cpp"
       - "CMakeLists.txt"
       - "cmake/**"
   workflow_dispatch:

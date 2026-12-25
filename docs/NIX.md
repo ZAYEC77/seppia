@@ -175,7 +175,8 @@ nix flake check -L
 
 The Nix CI workflow checks the flake, the actual generated systemd start
 script using a mock executable, the upstream zero-GPU CPU test gate (including
-five repetitions of the multithreaded tests), the installed C++ SDK consumer, and the
+five repetitions of the multithreaded tests and 20 focused repetitions of the
+HTTP shutdown and cancellation torture test), the installed C++ SDK consumer, and the
 real ELF packages (both prebuilt releases and both CUDA source builds for
 `sm_86`). Smoke checks verify CLI startup, CUDA toolkit metadata, L2 capability
 metadata and dynamic SQLite loading. These are intentionally GPU-less checks,
