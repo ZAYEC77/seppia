@@ -186,7 +186,7 @@ GenerateStats Loop::generate(
         }
         req->id = next_req_id_++;
         waiting_.push_back(req);
-        waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+        sync_waiting_gauges_locked();
     }
     cv_.notify_one();
 
@@ -214,7 +214,7 @@ WarmStats Loop::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns)
         if (stopping_) throw std::runtime_error("engine::Loop: loop stopped");
         req->id = next_req_id_++;
         waiting_.push_back(req);
-        waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+        sync_waiting_gauges_locked();
     }
     cv_.notify_one();
     std::unique_lock done_lock(req->done_mu);
@@ -268,6 +268,7 @@ LoopStats Loop::stats() const {
         max_active_slots_.load(std::memory_order_acquire),
         used_ctx_tokens_.load(std::memory_order_relaxed),
         ks.preemptions,
+        parked_request_count_.load(std::memory_order_acquire),
         ks,
         cache_state_.live_slots,
         cache_state_.max_slots,
@@ -414,11 +415,12 @@ void Loop::reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs
     }
     const int target_pages = std::max(init_mapped_pages_, ks.mapped_pages - reclaim_pages);
     if (target_pages >= ks.mapped_pages) return;
+    uint64_t idle_store_id = 0;
     if (idle_slot0_.active) {
-        (void)park_idle_slot0_to_tier();
+        (void)park_idle_slot0_to_tier(0, false, &idle_store_id, true);
         release_idle_slot0();
     }
-    const int after = sync_shrink_kv_pages(target_pages, store_ != nullptr, 0, true);
+    const int after = sync_shrink_kv_pages(target_pages, store_ != nullptr, idle_store_id, true);
     if (after < ks.mapped_pages) {
         perf::state().note("kv_shrink_for_vision_scratch",
                            "reclaimed idle elastic KV pages before vision encode");
@@ -496,27 +498,39 @@ void Loop::maybe_reclaim_idle_vmm(bool force_now) {
         has_idle_since_ = false;
         return;
     }
+    uint64_t idle_store_id = 0;
     if (idle_slot0_.active) {
-        const int parked_tokens = park_idle_slot0_to_tier();
+        const int parked_tokens = park_idle_slot0_to_tier(0, false, &idle_store_id, true);
         const int idle_tokens = static_cast<int>(idle_slot0_.tokens.size());
-        if (parked_tokens <= 0 || (idle_tokens - parked_tokens) > cfg_.min_park_tokens) {
+        if (parked_tokens <= 0 || (idle_tokens - parked_tokens) > cfg_.min_park_tokens ||
+            idle_store_id == 0 || store_->meta(idle_store_id) == nullptr) {
             idle_reclaim_blocked_ = true;
             has_idle_since_ = false;
+            perf::state().note_engine("idle_vmm_reclaim_skipped",
+                                      "warm session exceeds tier budget; preserving L1 VRAM");
             return;
         }
     }
     if (kv_pool_.recent_unparked_branches(cfg_.min_park_tokens, k_max_sync_park_branches + 1,
                                           init_mapped_pages_)
             .size() > k_max_sync_park_branches ||
-        !park_cached_branches_above(init_mapped_pages_)) {
+        !park_cached_branches_above(init_mapped_pages_, idle_store_id)) {
         idle_reclaim_blocked_ = true;
         has_idle_since_ = false;
         return;
     }
     if (idle_slot0_.active) {
+        if (idle_store_id == 0 || store_->meta(idle_store_id) == nullptr) {
+            idle_reclaim_blocked_ = true;
+            has_idle_since_ = false;
+            perf::state().note_engine(
+                "idle_vmm_reclaim_skipped",
+                "warm session evicted from tier before reclaim; preserving L1 VRAM");
+            return;
+        }
         release_idle_slot0();
     }
-    (void)sync_shrink_kv_pages(init_mapped_pages_, true, 0, false);
+    (void)sync_shrink_kv_pages(init_mapped_pages_, true, idle_store_id, false);
     has_idle_since_ = false;
 }
 
@@ -694,6 +708,15 @@ bool Loop::check_device_fatal_noexcept() const noexcept {
     }
 }
 
+void Loop::sync_waiting_gauges_locked() noexcept {
+    waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+    int parked = 0;
+    for (const auto& req : waiting_) {
+        if (req && req->is_resumed) ++parked;
+    }
+    parked_request_count_.store(parked, std::memory_order_release);
+}
+
 void Loop::handle_worker_exception(std::exception_ptr ep, bool known_fatal) noexcept {
     if (known_fatal || check_device_fatal_noexcept()) {
         fatal_device_error_.store(true, std::memory_order_release);
@@ -723,7 +746,7 @@ void Loop::handle_worker_exception(std::exception_ptr ep, bool known_fatal) noex
         {
             std::lock_guard lock(mu_);
             failed_waiting.swap(waiting_);
-            waiting_count_.store(0, std::memory_order_release);
+            sync_waiting_gauges_locked();
         }
         for (auto& req : failed_waiting) {
             {
@@ -788,7 +811,7 @@ void Loop::worker_main() noexcept {
                 while (!waiting_.empty()) {
                     auto req = std::move(waiting_.front());
                     waiting_.pop_front();
-                    waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+                    sync_waiting_gauges_locked();
                     {
                         std::lock_guard dlk(req->done_mu);
                         req->stats.finish = FinishReason::cancelled;
@@ -899,7 +922,7 @@ void Loop::try_admit_waiting() {
                 std::lock_guard lock(mu_);
                 if (!waiting_.empty() && waiting_.front() == cand) {
                     waiting_.pop_front();
-                    waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+                    sync_waiting_gauges_locked();
                 }
             }
             {
@@ -915,8 +938,7 @@ void Loop::try_admit_waiting() {
                 std::lock_guard lock(mu_);
                 if (!waiting_.empty() && waiting_.front() == cand) {
                     waiting_.pop_front();
-                    waiting_count_.store(static_cast<int>(waiting_.size()),
-                                         std::memory_order_release);
+                    sync_waiting_gauges_locked();
                 }
             }
             {
@@ -942,8 +964,7 @@ void Loop::try_admit_waiting() {
                 std::lock_guard lock(mu_);
                 if (!waiting_.empty() && waiting_.front() == cand) {
                     waiting_.pop_front();
-                    waiting_count_.store(static_cast<int>(waiting_.size()),
-                                         std::memory_order_release);
+                    sync_waiting_gauges_locked();
                 }
             }
             {
@@ -968,7 +989,7 @@ void Loop::try_admit_waiting() {
             std::lock_guard lock(mu_);
             if (!waiting_.empty() && waiting_.front() == cand) {
                 waiting_.pop_front();
-                waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+                sync_waiting_gauges_locked();
             }
         }
     }
@@ -1901,7 +1922,7 @@ void Loop::preempt_one_victim() {
     {
         std::lock_guard lock(mu_);
         waiting_.push_front(std::move(victim_ar->req));
-        waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+        sync_waiting_gauges_locked();
     }
 }
 

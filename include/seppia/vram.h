@@ -123,6 +123,7 @@ inline constexpr int fit_resident(std::size_t avail_bytes, std::span<const std::
 constexpr std::size_t host_pin_headroom_bytes(std::size_t total_ram_bytes,
                                               std::size_t pin_headroom_bytes,
                                               bool is_windows) noexcept {
+    if (total_ram_bytes == 0) return 0;
     if (is_windows) {
         constexpr std::size_t k_win_min_headroom_bytes = std::size_t{2} << 30;
         constexpr std::size_t k_win_max_headroom_bytes = std::size_t{8} << 30;
@@ -139,7 +140,7 @@ constexpr std::size_t host_pin_headroom_bytes(std::size_t total_ram_bytes,
 
 constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinned_bytes,
                                         std::size_t pin_limit_bytes, std::size_t pin_headroom_bytes,
-                                        bool has_pin_limit_override, bool is_windows,
+                                        bool /*has_pin_limit_override*/, bool is_windows,
                                         bool is_unified_memory) noexcept {
     if (is_unified_memory) return 0;
     const std::size_t pin_rem_bytes = sat_sub(pin_limit_bytes, pinned_bytes);
@@ -147,23 +148,22 @@ constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinn
         host_pin_headroom_bytes(mem.total_bytes, pin_headroom_bytes, is_windows);
     if (is_windows) {
         constexpr std::size_t k_win_commit_cap_bytes = std::size_t{4352} << 20;
-        constexpr std::size_t k_win_48_gib = std::size_t{48} << 30;
-        constexpr std::size_t k_win_16_gib = std::size_t{16} << 30;
-
         const std::size_t commit_headroom_bytes =
             std::min(k_win_commit_cap_bytes, mem.total_bytes / 4);
         const std::size_t avail_cap_bytes =
             std::min(sat_sub(mem.available_bytes, avail_headroom_bytes),
                      sat_sub(mem.commit_available_bytes, commit_headroom_bytes));
-        const std::size_t ratio_cap_bytes =
-            has_pin_limit_override
-                ? pin_rem_bytes
-                : (mem.total_bytes <= k_win_48_gib
-                       ? std::min(k_win_16_gib, mul_div_floor(mem.available_bytes, 35, 100))
-                       : sat_sub(mem.total_bytes / 2, pinned_bytes));
-        return std::min({avail_cap_bytes, ratio_cap_bytes, pin_rem_bytes});
+        return std::min(avail_cap_bytes, pin_rem_bytes);
     }
     return std::min(pin_rem_bytes, sat_sub(mem.effective_available_bytes(), avail_headroom_bytes));
+}
+
+inline constexpr std::size_t k_host_kv_runtime_pin_reserve_bytes = std::size_t{256} << 20;
+
+constexpr std::size_t avail_pin_for_host_kv(std::size_t avail_pin_bytes) noexcept {
+    const std::size_t reserve_bytes =
+        std::min(avail_pin_bytes / 4, k_host_kv_runtime_pin_reserve_bytes);
+    return sat_sub(avail_pin_bytes, reserve_bytes);
 }
 
 constexpr std::size_t auto_host_kv_budget_bytes(std::size_t total_ram_bytes,
@@ -171,12 +171,52 @@ constexpr std::size_t auto_host_kv_budget_bytes(std::size_t total_ram_bytes,
                                                 std::size_t avail_pin_bytes,
                                                 std::size_t full_snapshot_bytes,
                                                 std::size_t page_bytes) noexcept {
-    constexpr std::size_t k_max_quarter_cap_bytes = std::size_t{32} << 30;
     const std::size_t two_snap = sat_add(full_snapshot_bytes, full_snapshot_bytes);
-    const std::size_t quarter_cap =
-        sat_sub(std::min(total_ram_bytes / 4, k_max_quarter_cap_bytes), pinned_bytes);
-    const std::size_t capped = std::min(avail_pin_bytes, std::max(two_snap, quarter_cap));
+    const std::size_t half_cap = sat_sub(total_ram_bytes / 2, pinned_bytes);
+    const std::size_t capped = std::min(avail_pin_bytes, std::max(two_snap, half_cap));
     return page_bytes > 0 ? (capped / page_bytes) * page_bytes : capped;
+}
+
+constexpr std::size_t host_table_ram_headroom_bytes(const HostMemInfo& mem) noexcept {
+    if (mem.total_bytes == 0) return 0;
+    return std::clamp(mem.total_bytes / 8, std::size_t{1} << 30, std::size_t{4} << 30);
+}
+
+struct HostTableCacheChoice {
+    std::size_t bytes = 0;
+    std::size_t unclamped_bytes = 0;
+    bool clamped = false;
+};
+
+constexpr HostTableCacheChoice resolve_host_table_cache_bytes(
+    std::size_t table_bytes, std::optional<std::size_t> requested,
+    const HostMemInfo& mem) noexcept {
+    constexpr std::size_t k_min_bytes = std::size_t{64} << 20;
+    if (table_bytes == 0) return {};
+    const std::size_t reserve_bytes = host_table_ram_headroom_bytes(mem);
+    const std::size_t spare_bytes = sat_sub(mem.effective_available_bytes(), reserve_bytes);
+    if (requested.has_value()) {
+        if (*requested == 0) return {};
+        const std::size_t want_bytes = std::min(*requested, table_bytes);
+        if (mem.total_bytes > 0 && want_bytes > spare_bytes) {
+            return {spare_bytes, want_bytes, true};
+        }
+        return {want_bytes, want_bytes, false};
+    }
+    if (mem.total_bytes == 0) return {};
+    const std::size_t budget_bytes = std::min(spare_bytes / 4, table_bytes);
+    return budget_bytes >= k_min_bytes ? HostTableCacheChoice{budget_bytes, budget_bytes, false}
+                                       : HostTableCacheChoice{};
+}
+
+constexpr std::size_t choose_vram_park_bounce_bytes(std::size_t full_snapshot_bytes,
+                                                    std::size_t vram_headroom_bytes) noexcept {
+    if (full_snapshot_bytes == 0) return 0;
+    constexpr std::size_t k_min_bounce_bytes = std::size_t{16} << 20;
+    constexpr std::size_t k_max_bounce_bytes = std::size_t{64} << 20;
+    const std::size_t cap_bytes =
+        std::clamp(vram_headroom_bytes / 64, k_min_bounce_bytes, k_max_bounce_bytes);
+    return std::min(full_snapshot_bytes, cap_bytes);
 }
 
 }  // namespace seppia::vram

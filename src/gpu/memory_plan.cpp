@@ -29,7 +29,6 @@ constexpr int k_min_ctx_tokens = 16;
 constexpr int k_kv_resident_slab_pages = 512;
 constexpr std::size_t k_kv_resident_plane_align_bytes = 256;
 constexpr std::size_t k_kv_resident_transient_prefill_stage_budget_bytes = std::size_t{64} << 20;
-constexpr std::size_t k_max_park_bounce_bytes = std::size_t{16} << 20;
 constexpr std::size_t k_prepare_blas_workspace_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_prepare_graph_per_layer_bytes = std::size_t{3} << 20;
 constexpr std::size_t k_prepare_graph_per_layer_per_bucket_bytes = std::size_t{1} << 20;
@@ -125,7 +124,9 @@ std::string validate_inputs(std::span<const DeviceSnapshot> devices,
                    " exceeds total_vram_bytes";
         }
     }
-    if (request.ctx.tokens < k_min_ctx_tokens) return "ctx.tokens must be >= 16";
+    if (!request.ctx.is_uncapped_auto() && request.ctx.tokens < k_min_ctx_tokens) {
+        return "ctx.tokens must be >= 16";
+    }
     if (request.max_batch_slots < 1) return "max_batch_slots must be >= 1";
     if (request.max_decode_m < 1) return "max_decode_m must be >= 1";
     if (request.kv_pool_tokens && *request.kv_pool_tokens < k_min_ctx_tokens) {
@@ -261,20 +262,6 @@ std::string format_kv_fit_hint(const std::array<int, kv::k_format_count>& max_ct
                std::string(kv::name_of(best_format));
     }
     return {};
-}
-
-std::size_t direct_ple_cache_bytes(std::size_t aux_mmap_bytes,
-                                   std::optional<std::size_t> requested_bytes,
-                                   const HostMemInfo& mem) noexcept {
-    if (aux_mmap_bytes == 0 || (requested_bytes && *requested_bytes == 0)) return 0;
-    const std::size_t available_bytes = mem.effective_available_bytes();
-    const std::size_t spare_bytes =
-        mem.total_bytes > 0 ? vram::sat_sub(available_bytes, mem.total_bytes / 8) : available_bytes;
-    if (requested_bytes) {
-        const std::size_t capped_bytes = std::min(*requested_bytes, aux_mmap_bytes);
-        return mem.total_bytes > 0 ? std::min(capped_bytes, spare_bytes) : capped_bytes;
-    }
-    return mem.total_bytes > 0 ? std::min(spare_bytes / 4, aux_mmap_bytes / 4) : 0;
 }
 
 Snapshot observe_snapshot(std::span<const DeviceSnapshot> devices, const HostSnapshot& host,
@@ -962,8 +949,9 @@ struct PlannerState {
             policy.ple_io == PleIoPreference::ram
                 ? footprint.aux_mmap_bytes
                 : (policy.ple_io == PleIoPreference::direct
-                       ? direct_ple_cache_bytes(footprint.aux_mmap_bytes, request.ple_cache_bytes,
-                                                host.mem)
+                       ? vram::resolve_host_table_cache_bytes(footprint.aux_mmap_bytes,
+                                                              request.ple_cache_bytes, host.mem)
+                             .bytes
                        : 0);
         plan.lm_head_q6 = request.lm_head_q6 && footprint.lm_head_q6_bytes > 0;
         plan.resolved_spill_mode = placement.mode;
@@ -1015,10 +1003,12 @@ struct PlannerState {
                 const auto& pin_acc = find_account(observed, k_pin);
                 const auto& ram_acc = find_account(observed, k_ram);
                 const auto& commit_acc = find_account(observed, k_commit);
-                const std::size_t avail_pin_bytes =
+                const std::size_t raw_avail_pin_bytes =
                     std::min({vram::sat_sub(pin_acc.free_bytes, load_pin_bytes),
                               vram::sat_sub(ram_acc.free_bytes, load_ram_bytes),
                               vram::sat_sub(commit_acc.free_bytes, load_ram_bytes)});
+                const std::size_t avail_pin_bytes =
+                    vram::avail_pin_for_host_kv(raw_avail_pin_bytes);
                 plan.host_kv_budget_bytes = vram::auto_host_kv_budget_bytes(
                     host.mem.total_bytes, add(host.pinned_bytes, load_pin_bytes), avail_pin_bytes,
                     add(reserved_kv_base_bytes, footprint.bytes_per_checkpoint), host.page_bytes);
@@ -1079,11 +1069,15 @@ struct PlannerState {
             footprint.aliases_prefill_decode_scratch
                 ? std::max(prefill_working_bytes, footprint.decode_scratch_bytes)
                 : add(prefill_working_bytes, footprint.decode_scratch_bytes);
+        const auto& primary_acc = observed.limits.front().account;
+        const std::size_t primary_vram_headroom_bytes =
+            vram::sat_sub(primary_acc.free_bytes, primary_acc.floor_bytes);
         const std::size_t park_bounce_bytes =
             (footprint.num_layers > 0 && footprint.supports_tier_parking &&
              request.charge_park_bounce)
-                ? std::min(k_max_park_bounce_bytes,
-                           add(reserved_kv_base_bytes, footprint.bytes_per_checkpoint))
+                ? vram::choose_vram_park_bounce_bytes(
+                      add(reserved_kv_base_bytes, footprint.bytes_per_checkpoint),
+                      primary_vram_headroom_bytes)
                 : std::size_t{0};
         const std::size_t prepare_blas_bytes =
             (footprint.num_layers > 0 && request.charge_blas_workspace)
@@ -1145,16 +1139,14 @@ struct PlannerState {
             charge_resource(prepare_costs, Phase::prepare, primary_resource, initial_kv_bytes);
             if (uses_kv_resident) {
                 charge_host(prepare_costs, Phase::prepare, init_host_kv_bytes, true);
-            } else {
-                charge_host(prepare_costs, Phase::prepare, plan.host_kv_budget_bytes, true);
             }
 
+            const std::size_t host_kv_grow_bytes =
+                uses_kv_resident ? grow_host_kv_bytes : plan.host_kv_budget_bytes;
             auto& continuation = choice.protected_path;
             continuation.clear();
             charge_resource(continuation, Phase::grow, primary_resource, kv_vram_grow_bytes);
-            if (uses_kv_resident) {
-                charge_host(continuation, Phase::grow, grow_host_kv_bytes, true);
-            }
+            charge_host(continuation, Phase::grow, host_kv_grow_bytes, true);
             if (policy.vision == VisionMode::dynamic) {
                 const std::size_t vision_peak_bytes =
                     footprint.vision_dynamic_peak_bytes ? footprint.vision_dynamic_peak_bytes
@@ -1164,9 +1156,7 @@ struct PlannerState {
                                 vision_peak_bytes);
             }
             charge_resource(continuation, Phase::shrink, primary_resource, 0, kv_vram_grow_bytes);
-            if (uses_kv_resident) {
-                release_host(continuation, Phase::shrink, grow_host_kv_bytes, true);
-            }
+            release_host(continuation, Phase::shrink, host_kv_grow_bytes, true);
 
             choice.fill.clear();
             choice.filled_path.clear();
@@ -1288,95 +1278,111 @@ struct PlannerState {
             const bool is_permitted = format_rank == 0 || !request.is_kv_format_explicit;
             const std::size_t profile_order =
                 add(mul(format_rank, kv::k_format_count), variant.profile_order);
-            const auto check_competitive = [&]() {
+            const auto check_competitive = [&](int cap_tokens) {
                 const Preference& winner_pref = best.selected.preference;
-                return is_permitted && (!best.is_feasible || best.fitted_ctx_tokens < target.tokens ||
+                return is_permitted && (!best.is_feasible || best.fitted_ctx_tokens < cap_tokens ||
                                         profile_order <= winner_pref.profile_order);
             };
-            bool is_competitive = check_competitive();
-            if (!is_competitive && format_max_ctx == target.tokens) continue;
-
-            int min_ctx = std::max(k_min_ctx_tokens, request.kv_pool_floor_tokens);
-            if (!is_competitive) min_ctx = std::max(min_ctx, format_max_ctx + 1);
-            if (target.mode == CtxMode::fixed && !request.pressures.empty()) {
-                min_ctx = target.tokens;
+            int format_target_tokens = target.tokens;
+            if (request.ctx.is_uncapped_auto() && footprint.max_position_embeddings <= 0) {
+                const KvFormatFootprint& kv_fmt =
+                    footprint.kv_by_format[static_cast<std::size_t>(format)];
+                if (kv_fmt.page_tokens > 0 && kv_fmt.bytes_per_page() > 0) {
+                    const int max_pages = std::numeric_limits<int>::max() / kv_fmt.page_tokens;
+                    const int fit_pages =
+                        kv_fmt.fitting_pages(devices.front().total_vram_bytes, max_pages);
+                    format_target_tokens =
+                        std::max(k_min_ctx_tokens,
+                                 std::min(target.tokens, fit_pages * kv_fmt.page_tokens));
+                }
             }
-            if (min_ctx > target.tokens) continue;
-            const int max_ctx =
-                minimum_only && target.mode == CtxMode::auto_fit ? min_ctx : target.tokens;
 
             if (request.kv_resident_mode != KvResidentMode::fixed) {
-                const auto fits_context = [&](int ctx_tokens) {
-                    if (evaluate_candidate(variant, placement, floor_inventory, format, format_rank,
-                                           ctx_tokens, 0, false, false, true)) {
-                        return true;
-                    }
-                    if (!is_coupled_hybrid) return false;
-                    for (int prefix = 1; prefix <= extra_slots; ++prefix) {
-                        if (evaluate_candidate(variant, placement,
-                                               build_inventory(placement, schedule, prefix), format,
-                                               format_rank, ctx_tokens, prefix, false, false,
-                                               true)) {
+                const bool is_vram_competitive = check_competitive(format_target_tokens);
+                int min_ctx = std::max(k_min_ctx_tokens, request.kv_pool_floor_tokens);
+                if (!is_vram_competitive) min_ctx = std::max(min_ctx, format_max_ctx + 1);
+                if (target.mode == CtxMode::fixed && !request.pressures.empty()) {
+                    min_ctx = format_target_tokens;
+                }
+                if ((is_vram_competitive || format_max_ctx != format_target_tokens) &&
+                    min_ctx <= format_target_tokens) {
+                    const int max_ctx = minimum_only && target.mode == CtxMode::auto_fit
+                                            ? min_ctx
+                                            : format_target_tokens;
+                    const auto fits_context = [&](int ctx_tokens) {
+                        if (evaluate_candidate(variant, placement, floor_inventory, format,
+                                               format_rank, ctx_tokens, 0, false, false, true)) {
                             return true;
                         }
-                    }
-                    return false;
-                };
-                const Interval ctx_range{min_ctx, max_ctx, true};
-                const auto fitted_ctx = largest_fitting({&ctx_range, 1}, fits_context);
-                if (fitted_ctx) {
-                    format_max_ctx = std::max(format_max_ctx, *fitted_ctx);
-                    const Preference& winner_pref = best.selected.preference;
-                    const bool skip_full =
-                        !is_competitive ||
-                        (target.mode == CtxMode::fixed && *fitted_ctx != target.tokens) ||
-                        (best.is_feasible &&
-                         (*fitted_ctx < best.fitted_ctx_tokens ||
-                          (*fitted_ctx == best.fitted_ctx_tokens &&
-                           (profile_order > winner_pref.profile_order ||
-                            (profile_order == winner_pref.profile_order && !request.pool_limits &&
-                             (variant.dispatch_order > winner_pref.dispatch_order ||
-                              (variant.dispatch_order == winner_pref.dispatch_order &&
-                               best.selected.capacity.is_fully_resident &&
-                               !best.selected.preference.uses_kv_resident)))))));
-                    if (!skip_full) {
-                        if (extra_slots == 0) {
-                            evaluate_candidate(variant, placement, floor_inventory, format,
-                                               format_rank, *fitted_ctx, 0, true, true, false);
-                        } else if (is_coupled_hybrid) {
-                            const Interval prefix_range{0, extra_slots, false};
-                            const auto winning_prefix =
-                                largest_fitting({&prefix_range, 1}, [&](int prefix) {
-                                    return evaluate_candidate(
-                                        variant, placement,
-                                        build_inventory(placement, schedule, prefix), format,
-                                        format_rank, *fitted_ctx, prefix, true, false, true);
-                                });
-                            if (winning_prefix) {
-                                evaluate_candidate(
-                                    variant, placement,
-                                    build_inventory(placement, schedule, *winning_prefix), format,
-                                    format_rank, *fitted_ctx, *winning_prefix, true, true, false);
+                        if (!is_coupled_hybrid) return false;
+                        for (int prefix = 1; prefix <= extra_slots; ++prefix) {
+                            if (evaluate_candidate(variant, placement,
+                                                   build_inventory(placement, schedule, prefix),
+                                                   format, format_rank, ctx_tokens, prefix, false,
+                                                   false, true)) {
+                                return true;
                             }
-                        } else {
-                            PoolConfig protected_pool{};
-                            if (evaluate_candidate(variant, placement, floor_inventory, format,
-                                                   format_rank, *fitted_ctx, 0, true, false, true,
-                                                   nullptr, &protected_pool)) {
-                                const Interval prefix_range{1, extra_slots, true};
+                        }
+                        return false;
+                    };
+                    const Interval ctx_range{min_ctx, max_ctx, true};
+                    const auto fitted_ctx = largest_fitting({&ctx_range, 1}, fits_context);
+                    if (fitted_ctx) {
+                        format_max_ctx = std::max(format_max_ctx, *fitted_ctx);
+                        const Preference& winner_pref = best.selected.preference;
+                        const bool skip_full =
+                            !is_vram_competitive ||
+                            (target.mode == CtxMode::fixed && *fitted_ctx != target.tokens) ||
+                            (best.is_feasible &&
+                             (*fitted_ctx < best.fitted_ctx_tokens ||
+                              (*fitted_ctx == best.fitted_ctx_tokens &&
+                               (profile_order > winner_pref.profile_order ||
+                                (profile_order == winner_pref.profile_order &&
+                                 !request.pool_limits &&
+                                 (variant.dispatch_order > winner_pref.dispatch_order ||
+                                  (variant.dispatch_order == winner_pref.dispatch_order &&
+                                   best.selected.capacity.is_fully_resident &&
+                                   !best.selected.preference.uses_kv_resident)))))));
+                        if (!skip_full) {
+                            if (extra_slots == 0) {
+                                evaluate_candidate(variant, placement, floor_inventory, format,
+                                                   format_rank, *fitted_ctx, 0, true, true, false);
+                            } else if (is_coupled_hybrid) {
+                                const Interval prefix_range{0, extra_slots, false};
                                 const auto winning_prefix =
                                     largest_fitting({&prefix_range, 1}, [&](int prefix) {
                                         return evaluate_candidate(
                                             variant, placement,
                                             build_inventory(placement, schedule, prefix), format,
-                                            format_rank, *fitted_ctx, prefix, false, false, true,
-                                            &protected_pool);
+                                            format_rank, *fitted_ctx, prefix, true, false, true);
                                     });
-                                const int chosen_prefix = winning_prefix.value_or(0);
-                                evaluate_candidate(
-                                    variant, placement,
-                                    build_inventory(placement, schedule, chosen_prefix), format,
-                                    format_rank, *fitted_ctx, chosen_prefix, true, true, false);
+                                if (winning_prefix) {
+                                    evaluate_candidate(
+                                        variant, placement,
+                                        build_inventory(placement, schedule, *winning_prefix),
+                                        format, format_rank, *fitted_ctx, *winning_prefix, true,
+                                        true, false);
+                                }
+                            } else {
+                                PoolConfig protected_pool{};
+                                if (evaluate_candidate(variant, placement, floor_inventory, format,
+                                                       format_rank, *fitted_ctx, 0, true, false,
+                                                       true, nullptr, &protected_pool)) {
+                                    const Interval prefix_range{1, extra_slots, true};
+                                    const auto winning_prefix =
+                                        largest_fitting({&prefix_range, 1}, [&](int prefix) {
+                                            return evaluate_candidate(
+                                                variant, placement,
+                                                build_inventory(placement, schedule, prefix),
+                                                format, format_rank, *fitted_ctx, prefix, false,
+                                                false, true, &protected_pool);
+                                        });
+                                    const int chosen_prefix = winning_prefix.value_or(0);
+                                    evaluate_candidate(
+                                        variant, placement,
+                                        build_inventory(placement, schedule, chosen_prefix), format,
+                                        format_rank, *fitted_ctx, chosen_prefix, true, true, false);
+                                }
                             }
                         }
                     }
@@ -1392,7 +1398,7 @@ struct PlannerState {
                 is_kv_supported(fmt_layout);
             if (!can_kv_res) continue;
 
-            is_competitive = check_competitive();
+            const bool is_competitive = check_competitive(target.tokens);
             if (!is_competitive && format_max_ctx == target.tokens) continue;
 
             const int min_slots = request.is_max_batch_explicit ? request.max_batch_slots : 1;
@@ -1552,7 +1558,8 @@ struct PlannerState {
     }
 
     MemoryPlan choose(kv::Format preferred_format) {
-        const CtxLimit target = request.context_limit(footprint);
+        const CtxLimit target =
+            request.context_limit(footprint, devices.front().total_vram_bytes);
         std::vector<kv::Format> formats{preferred_format};
         for (std::size_t idx = 0; idx < kv::k_format_count; ++idx) {
             const auto candidate_format = static_cast<kv::Format>(idx);
