@@ -447,6 +447,9 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                 .win_slot_stride_bytes = state_->win_slot_stride,
                 .shape = gshape,
             };
+            if (state_->kv_resident.is_active()) {
+                state_->kv_resident.fill_pack_fields(static_cast<int>(fi), pk);
+            }
             kernels::attn::gqa_pack_kv_slots(pk, c.stream);
 
             kernels::attn::QsaIndexAppendSlots ap{};
@@ -468,28 +471,39 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
             ap.head_dim = model_.indexer_head_dim;
             ap.compress_ratio = model_.indexer_compress_ratio;
             kernels::attn::qsa_index_append_slots(ap, c.stream);
-        } else if (block_table != nullptr && is_prefill) {
-            kernels::attn::GqaPackKvPaged pk{
-                .format = state_->kv_fmt,
-                .k = k,
-                .v = v,
-                .tokens = rows,
-                .pos0 = pos0,
-                .block_table = block_table,
-                .max_pages = max_pages,
-                .k_cache = state_->kv_k[fi],
-                .v_cache = state_->kv_v[fi],
-                .aux_cache = state_->kv_aux[fi],
-                .k_page_stride_bytes = state_->kv_k_page_stride,
-                .v_page_stride_bytes = state_->kv_v_page_stride,
-                .aux_page_stride_bytes = state_->kv_aux_page_stride,
-                .k_sink = k_sink_slot,
-                .v_sink = v_sink_slot,
-                .k_win = k_win_slot,
-                .v_win = v_win_slot,
-                .shape = gshape,
-            };
-            kernels::attn::gqa_pack_kv_paged(pk, c.stream);
+        } else if (block_table != nullptr &&
+                   (is_prefill || (state_->kv_resident.is_active() && pos_dev == nullptr))) {
+            if (state_->kv_resident.is_active() && rows > kernels::attn::k_kv_page_tokens) {
+                state_->kv_resident.prefill_pack_and_d2h(
+                    static_cast<int>(fi), state_->kv_fmt, gshape, k, v, rows, pos0, block_table,
+                    state_->host_slot_pages[static_cast<std::size_t>(slot_id)], state_->kv_k[fi],
+                    state_->kv_v[fi], state_->kv_aux[fi], c.stream);
+            } else {
+                kernels::attn::GqaPackKvPaged pk{
+                    .format = state_->kv_fmt,
+                    .k = k,
+                    .v = v,
+                    .tokens = rows,
+                    .pos0 = pos0,
+                    .block_table = block_table,
+                    .max_pages = max_pages,
+                    .k_cache = state_->kv_k[fi],
+                    .v_cache = state_->kv_v[fi],
+                    .aux_cache = state_->kv_aux[fi],
+                    .k_page_stride_bytes = state_->kv_k_page_stride,
+                    .v_page_stride_bytes = state_->kv_v_page_stride,
+                    .aux_page_stride_bytes = state_->kv_aux_page_stride,
+                    .k_sink = k_sink_slot,
+                    .v_sink = v_sink_slot,
+                    .k_win = k_win_slot,
+                    .v_win = v_win_slot,
+                    .shape = gshape,
+                };
+                if (state_->kv_resident.is_active()) {
+                    state_->kv_resident.fill_pack_fields(static_cast<int>(fi), pk);
+                }
+                kernels::attn::gqa_pack_kv_paged(pk, c.stream);
+            }
 
             kernels::attn::QsaIndexAppendPaged ap{
                 .k_raw = k_idx_raw,
@@ -671,8 +685,12 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
         const std::size_t ws_b =
             kernels::attn::gqa_prefill_scratch_bytes(state_->kv_fmt, kv_len, gshape);
         auto pf_ws = c.alloc_ws(ws_b);
-        if (!c.is_measuring()) {
-            kernels::attn::GqaPrefill pf{
+        if (c.is_measuring()) {
+            if (state_->kv_resident.is_active()) {
+                state_->kv_resident.measure_prefill_stage(static_cast<int>(fi), c);
+            }
+        } else {
+            const kernels::attn::GqaPrefill pf{
                 .q = q,
                 .format = state_->kv_fmt,
                 .k_cache = state_->kv_k[fi],
@@ -701,12 +719,23 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                 .v_page_stride_bytes = state_->kv_v_page_stride,
                 .aux_page_stride_bytes = state_->kv_aux_page_stride,
             };
-            kernels::attn::gqa_prefill(pf, c.stream);
+            if (state_->kv_resident.is_active() && block_table != nullptr) {
+                state_->kv_resident.run_prefill(static_cast<int>(fi), pf, state_->kv_k[fi],
+                                                state_->kv_v[fi], state_->kv_aux[fi], c);
+            } else {
+                kernels::attn::gqa_prefill(pf, c.stream);
+            }
         }
     } else if (slots_dev != nullptr) {
         const std::size_t ws_b = kernels::attn::gqa_decode_paged_scratch_bytes(rows, gshape);
         auto dec_ws = c.alloc_ws(ws_b);
         if (!c.is_measuring()) {
+            if (state_->kv_resident.is_active()) {
+                state_->kv_resident.resolve_and_copy(
+                    static_cast<int>(fi), slots_dev, bucket_slots, state_->dev_block_tables,
+                    state_->max_pages_per_slot, selected_blocks_ptr, top_blocks, false,
+                    state_->kv_k[fi], state_->kv_v[fi], state_->kv_aux[fi], c.stream);
+            }
             kernels::attn::GqaDecodePaged dec{
                 .q = q,
                 .format = state_->kv_fmt,
@@ -737,6 +766,11 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                 .out = attn_out.data,
                 .shape = gshape,
                 .sms = facts().sms,
+                .res_table = state_->kv_resident.is_active()
+                                 ? state_->kv_resident.res_table(static_cast<int>(fi))
+                                 : nullptr,
+                .res_table_pages =
+                    state_->kv_resident.is_active() ? state_->kv_resident.max_pages() : 0,
             };
             (void)kernels::attn::gqa_decode_paged(dec, c.stream);
         }
@@ -771,7 +805,18 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                 .max_pages = max_pages,
                 .shape = gshape,
                 .sms = facts().sms,
+                .res_table = state_->kv_resident.is_active()
+                                 ? state_->kv_resident.res_table(static_cast<int>(fi))
+                                 : nullptr,
+                .res_table_pages =
+                    state_->kv_resident.is_active() ? state_->kv_resident.max_pages() : 0,
             };
+            if (state_->kv_resident.is_active() && block_table != nullptr && pos_dev == nullptr) {
+                state_->kv_resident.resolve_and_copy_solo(
+                    static_cast<int>(fi), pos0, rows, block_table, max_pages, selected_blocks_ptr,
+                    top_blocks, false, state_->kv_k[fi], state_->kv_v[fi], state_->kv_aux[fi],
+                    c.stream);
+            }
             (void)kernels::attn::gqa_decode(dec, c.stream);
         }
     }
@@ -1564,7 +1609,9 @@ void NemochonkRuntime::run_or_replay_step(const StepGraphKey& key,
         finish_spill();
         return;
     }
-    const auto res = model::capture_or_replay(step_graphs_, key, s, [&] {
+    StepGraphKey effective_key = key;
+    if (state_->kv_resident.is_active()) effective_key.flags |= k_step_kv_resident;
+    const auto res = model::capture_or_replay(step_graphs_, effective_key, s, [&] {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);
         emit(c);

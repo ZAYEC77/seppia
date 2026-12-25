@@ -106,6 +106,12 @@ Facts read(int device_index) {
                                  cudaGetErrorString(err) + ")");
     }
 
+    int can_map_host = 0;
+    if (cudaDeviceGetAttribute(&can_map_host, cudaDevAttrCanMapHostMemory, device_index) ==
+        cudaSuccess) {
+        f.can_map_host_memory = (can_map_host != 0);
+    }
+
     int coop = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, device_index));
 
