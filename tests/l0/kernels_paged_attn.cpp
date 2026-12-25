@@ -2175,7 +2175,7 @@ bool test_gqa_paged_seal_regime_sweep(GpuContext& ctx, Rng& rng, kv::Format fmt)
         static_cast<std::size_t>(k_chunk2) * k_shape.q_heads * k_shape.head_dim;
     DeviceArray<uint16_t> d_q(to_bf16(randn_bf16(rng, q_elems, 0.35)));
     DeviceArray<uint16_t> d_out_ref(q_elems), d_out_pg(q_elems);
-    const std::size_t psc = attn::gqa_prefill_scratch_bytes(fmt, k_chunk2, k_shape);
+    const std::size_t psc = attn::gqa_prefill_scratch_bytes(fmt, k_max_tokens, k_shape);
     DeviceArray<uint8_t> d_psc(std::max<std::size_t>(psc, 256u));
 
     pack_ref(k_max_tokens);
@@ -3531,20 +3531,23 @@ bool test_gqa_row_shared_q8_split_kv_parity(GpuContext& ctx, Rng& rng) {
             attn::gqa_decode_paged(paged, ctx.stream.get());
             ctx.sync();
 
+            const auto bits_solo = d_out_solo.download();
+            const auto bits_paged = d_out_paged.download();
             const auto got_solo = bf16_download(d_out_solo);
             const auto got_paged = bf16_download(d_out_paged);
             const double err_solo = rel_l2(got_solo, ref_full);
             const double err_paged = rel_l2(got_paged, ref_full);
             const std::vector<double> solo_d(got_solo.begin(), got_solo.end());
             const double err_diff = rel_l2(got_paged, solo_d);
+            const bool bit_exact = (bits_solo == bits_paged);
             const double max_err =
                 (fmt == kv::Format::fp8) ? 0.035 : ((fmt == kv::Format::int8) ? 0.015 : 0.005);
             const bool pass = std::isfinite(err_solo) && std::isfinite(err_paged) &&
-                              err_solo < max_err && err_paged < max_err && err_diff < 1e-3;
+                              err_solo < max_err && err_paged < max_err && bit_exact;
             ok &= pass;
-            std::printf("%s gqa_row_shared_q8_split_kv[hd=%d %s] solo=%.5f paged=%.5f diff=%.5f\n",
+            std::printf("%s gqa_row_shared_q8_split_kv[hd=%d %s] solo=%.5f paged=%.5f diff=%.5f exact=%d\n",
                         pass ? "PASS" : "FAIL", hd, kv::name_of(fmt).data(), err_solo, err_paged,
-                        err_diff);
+                        err_diff, bit_exact ? 1 : 0);
         }
     }
     vram.check_clean("gqa_row_shared_q8_split_kv_parity");
