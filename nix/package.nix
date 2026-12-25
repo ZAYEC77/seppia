@@ -43,6 +43,10 @@ cudaPackages.backendStdenv.mkDerivation {
   ];
 
   cmakeFlags = [
+    # Keep the SDK CMake export relocatable (including cmake --install --prefix).
+    (lib.cmakeFeature "CMAKE_INSTALL_INCLUDEDIR" "include")
+    (lib.cmakeFeature "CMAKE_INSTALL_LIBDIR" "lib")
+    (lib.cmakeFeature "CMAKE_INSTALL_BINDIR" "bin")
     (lib.cmakeBool "SEPPIA_ENABLE_CUDA" true)
     (lib.cmakeBool "SEPPIA_BUILD_CLI" true)
     (lib.cmakeBool "SEPPIA_BUILD_TESTS" false)

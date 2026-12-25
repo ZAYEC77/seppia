@@ -38,6 +38,8 @@ stdenvNoCC.mkDerivation {
     runHook preInstall
     mkdir -p "$out"
     cp -a bin lib LICENSE THIRD_PARTY_NOTICES.txt "$out/"
+    # The official archive omits SDK headers; do not advertise a broken SDK.
+    rm -rf "$out/lib/cmake/Seppia"
     runHook postInstall
   '';
 

@@ -53,7 +53,9 @@ seppia.packages.x86_64-linux.seppia.override {
 ~~~
 
 The prebuilt packages intentionally track a fixed upstream release, not the
-moving source checkout. Updating a release requires updating both version and
+moving source checkout. The official binary archives are CLI-only (the SDK
+headers are not included); use a source package for the installed C++ SDK.
+Updating a release requires updating both version and
 asset hashes in `nix/binary.nix`. `flake.lock` fixes the nixpkgs dependency
 revision (and thus the source-build toolkit).
 
