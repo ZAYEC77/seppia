@@ -1106,7 +1106,7 @@ class Loader {
                 }
                 const std::vector<float> factors =
                     model::read_gguf_nvfp4_expert_scales(bundle_, t.name, num_experts);
-                out_fac = upload_f32(factors);
+                out_fac = upload_expert_factors(factors, t.name + ".factors", on_host, alloc_host);
                 out_fmt = weights::ExpertFormat::nvfp4;
                 return;
             }
@@ -1467,7 +1467,8 @@ class Loader {
                         uploader_, stream_);
                 ex.w13 = res.w13;
                 ex.w13_scale = res.w13_scale;
-                ex.w13_factor = upload_f32(res.factors);
+                ex.w13_factor = upload_expert_factors(
+                    res.factors, wg.name + "+" + wu.name + ".factors", on_host, alloc_host);
                 ex.w13_format = weights::ExpertFormat::nvfp4;
                 ex.gate_up = weights::GateUpLayout::interleaved;
             } else {
@@ -1530,6 +1531,18 @@ class Loader {
     }
 
   private:
+    template <class AllocHostFn>
+    const float* upload_expert_factors(std::span<const float> factors, std::string_view tag,
+                                       bool on_host, AllocHostFn&& alloc_host) {
+        if (on_host) {
+            const std::size_t bytes = factors.size() * sizeof(float);
+            cuda::PinnedHost& m = alloc_host(bytes, tag);
+            std::memcpy(m.data(), factors.data(), bytes);
+            return reinterpret_cast<const float*>(m.device_ptr());
+        }
+        return upload_f32(factors);
+    }
+
     template <class AllocHostFn>
     std::byte* alloc_expert_plane(std::size_t bytes, std::string_view tag, bool on_host,
                                   AllocHostFn&& alloc_host, const void*& dev_out) {
@@ -1731,8 +1744,9 @@ class Loader {
             }
         }
 
-        ex.w13_factor = upload_f32(w13_factors);
-        ex.w2_factor = upload_f32(down_s2);
+        ex.w13_factor =
+            upload_expert_factors(w13_factors, pfx + "w13.factors", on_host, alloc_host);
+        ex.w2_factor = upload_expert_factors(down_s2, pfx + "w2.factors", on_host, alloc_host);
         ex.w13_format = weights::ExpertFormat::nvfp4;
         ex.w2_format = weights::ExpertFormat::nvfp4;
         ex.gate_up = weights::GateUpLayout::interleaved;
@@ -2074,20 +2088,8 @@ gpu::LayerExpertPlan layer_expert_plan_for(const gpu::MemoryPlan& plan, int laye
     return gpu::LayerExpertPlan{.layer = layer, .primary_vram_slots = experts};
 }
 
-bool is_layer_spilled(const gpu::LayerExpertPlan& lp, int experts) noexcept {
-    return lp.peer_vram_slots == 0 && lp.primary_vram_slots < experts;
-}
-
 bool is_layer_host_backed(const gpu::LayerExpertPlan& lp, int experts) noexcept {
     return lp.peer_vram_slots == 0 && (lp.primary_vram_slots < experts || lp.ram_slots > 0);
-}
-
-std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* dev) noexcept {
-    if (dev == nullptr) return 0;
-    for (const cuda::PinnedHost& m : pool) {
-        if (m.device_ptr() == dev) return m.bytes();
-    }
-    return 0;
 }
 
 void repack_moe_s8tc_layer(weights::Expert& ex, std::vector<cuda::PinnedHost>* moe_pinned,
@@ -2121,6 +2123,7 @@ void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Str
     std::vector<weights::MoeS8tcHostJob> host_jobs;
     host_jobs.reserve(w.layers.size() * 2u);
     for (LayerWeights& lw : w.layers) {
+        if (lw.moe.spill_index >= 0) continue;
         repack_moe_s8tc_layer(lw.moe.experts, &w.moe_pinned, &host_jobs, experts, inter, hidden,
                               stream);
     }
@@ -2128,70 +2131,32 @@ void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Str
     cuda::sync_setup(stream);
 }
 
+bool try_build_hybrid_spill(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
+                            Stream stream) {
+    std::vector<PinnedSpillLayerBinding> bindings;
+    bindings.reserve(w.layers.size());
+    for (std::size_t il = 0; il < w.layers.size(); ++il) {
+        bindings.push_back(PinnedSpillLayerBinding{
+            .layer_id = static_cast<int>(il),
+            .experts = &w.layers[il].moe.experts,
+            .spill_index = &w.layers[il].moe.spill_index,
+        });
+    }
+    w.spill_moe = try_create_pinned_hybrid_spill(
+        cfg.memory_plan, nn::moe_shape(model, false), w.moe_pinned, bindings, cfg.kv_grow,
+        cfg.facts, stream, "qwen4");
+    if (!w.spill_moe) return false;
+    w.moe_cache.bind_spill(*w.spill_moe);
+    return true;
+}
+
 void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model, Stream stream) {
     const gpu::MemoryPlan& mem_plan = cfg.memory_plan;
     const int experts = model.experts;
-    if (mem_plan.resolved_spill_mode == SpillMode::hybrid && mem_plan.has_spilled_experts) {
-        SpillMoeConfig scfg{};
-        scfg.device_id =
-            mem_plan.cards.empty() ? 0 : mem_plan.cards[0].device_id;
-        scfg.max_decode_rows = k_spill_max_decode_rows;
-        scfg.is_wddm = os::k_is_windows;
-        scfg.use_l2_prefetch = true;
-        scfg.use_vmm = cfg.kv_grow;
-        std::vector<std::size_t> spill_layer_indices;
-        int total_spilled_layers = 0;
-        const auto e_cnt = static_cast<std::size_t>(experts);
-        for (std::size_t il = 0; il < w.layers.size(); ++il) {
-            const gpu::LayerExpertPlan lp =
-                layer_expert_plan_for(mem_plan, static_cast<int>(il), experts);
-            if (!is_layer_spilled(lp, experts)) continue;
-            ++total_spilled_layers;
-            if (lp.primary_vram_slots <= 0) continue;
-            const weights::Expert& ex = w.layers[il].moe.experts;
-            if (ex.w13_format != weights::ExpertFormat::mxfp4 ||
-                ex.w2_format != weights::ExpertFormat::mxfp4 ||
-                ex.w13_layout != weights::ExpertLayout::row_major ||
-                ex.w2_layout != weights::ExpertLayout::row_major) {
-                continue;
-            }
-            const std::size_t w13_tot = pinned_bytes(w.moe_pinned, ex.w13);
-            const std::size_t w2_tot = pinned_bytes(w.moe_pinned, ex.w2);
-            if (w13_tot == 0 || w2_tot == 0 || (w13_tot % e_cnt) != 0 || (w2_tot % e_cnt) != 0) {
-                continue;
-            }
-            SpillMoeLayerDesc desc{};
-            desc.layer = static_cast<int>(il);
-            desc.vram_slots = lp.primary_vram_slots;
-            desc.slot_weight = 1.0f;
-            desc.w13_stride_bytes = w13_tot / e_cnt;
-            desc.w2_stride_bytes = w2_tot / e_cnt;
-            desc.host_experts = ex;
-            desc.shape = nn::moe_shape(model, false);
-            if (scfg.use_vmm && cuda::vmm_supported(scfg.device_id)) {
-                desc.initial_slots = std::min(desc.vram_slots, desc.shape.top_k);
-            }
-            scfg.layers.push_back(desc);
-            spill_layer_indices.push_back(il);
-        }
-        if (!scfg.layers.empty() &&
-            static_cast<int>(scfg.layers.size()) == total_spilled_layers) {
-            w.spill_moe = SpillMoe::create(scfg, cfg.facts, stream);
-            w.moe_cache.bind_spill(*w.spill_moe);
-            for (std::size_t si = 0; si < spill_layer_indices.size(); ++si) {
-                LayerWeights& lw = w.layers[spill_layer_indices[si]];
-                lw.moe.experts = w.spill_moe->layer_gpu_view(static_cast<int>(si));
-                lw.moe.spill_index = static_cast<int>(si);
-            }
-            char msg[224];
-            std::snprintf(msg, sizeof(msg),
-                          "qwen4: spill-moe hybrid active (%zu layers, m_cross=%d, %.2f GiB pinned host)",
-                          spill_layer_indices.size(), w.spill_moe->crossover_tokens(),
-                          static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) / k_gib_bytes);
-            log::info(msg);
-            return;
-        }
-    }
+    const int moe_inter = model.inter_size;
+    const bool hybrid_active = try_build_hybrid_spill(w, cfg, model, stream);
+    repack_moe_s8tc_weights(w, experts, moe_inter, model.hidden, stream);
+    if (hybrid_active) return;
 
     std::size_t vram = 0;
     int cached = 0;
@@ -2702,7 +2667,6 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         log::info(msg);
     }
     ld.release_scratch();
-    repack_moe_s8tc_weights(*w, experts, moe_inter, hidden, stream);
     build_caches(*w, cfg, model, stream);
     w->heap.trim();
 
