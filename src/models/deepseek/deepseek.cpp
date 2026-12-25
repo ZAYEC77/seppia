@@ -1,6 +1,8 @@
 #include "models/deepseek/deepseek.h"
+#include "models/common/vision_vram.h"
 
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -9,7 +11,9 @@
 #include "kernels/head/head.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
+#include "models/common/qcache.h"
 #include "models/common/registry.h"
+#include "models/common/spec/draft_io.h"
 #include "models/common/spec/round.h"
 #include "models/deepseek/engram.h"
 #include "models/deepseek/forward.h"
@@ -51,12 +55,10 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     schedule_ = Schedule::from_model_path(cfg_.model_path, cfg_.model);
 
     weights_ = load_weights(cfg_, schedule_, cfg_.facts, stream_.get());
-    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.model.has_vision) {
-        const auto vpath = cfg_.vision_path.value_or(cfg_.model_path);
+    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
         vision_ = std::make_unique<VisionEncoder>(
-            vpath, schedule_.vision, weights_->cfg.hidden, cfg_.facts,
-            cfg_.profile.precision.paths, stream_.get(),
-            cfg_.vision_mode == gpu::VisionMode::resident);
+            *cfg_.vision_path, schedule_.vision, weights_->cfg.hidden, cfg_.facts, cfg_.profile.precision.paths,
+            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
     }
 
     ckpt_logits_dev_ =
@@ -67,7 +69,7 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     sampler_cnt_dev_ = cuda::DeviceBuffer(std::max<std::size_t>(swb.counter_bytes, 256u));
     CUDA_CHECK(cudaMemsetAsync(sampler_cnt_dev_.data(), 0, sampler_cnt_dev_.bytes(), stream_.get()));
     mapped_kv_pages_ = 0;
-    batch_sampler_.init(weights_->cfg.vocab_size, 1, 8);
+    batch_sampler_.init(weights_->cfg.vocab_size, 1, 8, stream_.get());
 
     uint64_t h = 14695981039346656037ULL;
     const ModelConfig& mc = weights_->cfg;
@@ -99,11 +101,14 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     mix_i(mc.has_vision ? 1 : 0);
     mix_i(mc.has_mtp ? 1 : 0);
     h = math::fnv1a64(os::path_utf8(cfg_.model_path), h);
+    h = math::hash_combine(h, qcache::fingerprint(cfg_.model_path, cfg_.extra_weights));
     for (const auto& extra : cfg_.extra_weights) {
         h = math::fnv1a64(os::path_utf8(extra), h);
     }
     h = math::hash_combine(h, weights_->active_lora_hash);
     model_hash_ = h;
+
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, cfg_.use_cuda_graphs, false, true);
 }
 
 DeepSeekRuntime::~DeepSeekRuntime() noexcept {
@@ -138,8 +143,7 @@ std::unique_ptr<draft::Drafter> DeepSeekRuntime::make_native_drafter(
     const auto path = settings.weights_path.value_or(cfg_.model_path);
     auto dw = load_dspark_weights(path, weights_->cfg, settings, cfg_.facts, stream_.get());
     return std::make_unique<DeepSeekDSpark>(std::move(dw), shared_drafter_weights(), settings,
-                                            cfg_.facts, cfg_.profile.precision.paths, cfg_.use_cuda_graphs,
-                                            stream_.get());
+                                            cfg_.facts, cfg_.profile.precision.paths, stream_.get());
 }
 
 std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const noexcept {
@@ -148,7 +152,7 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
     const auto mla_fmt = (kv_format_ == kv::Format::bf16)
                              ? kernels::attn::mla::LatentKvFormat::fp16
                              : kernels::attn::mla::LatentKvFormat::fp8_fp4;
-    constexpr int k_max_b = 8;
+    constexpr int k_max_b = k_step_batch_tokens;
     const std::size_t win_row_b = kernels::attn::mla::window_row_bytes(mla_fmt);
     std::size_t total =
         static_cast<std::size_t>(mc.num_layers) *
@@ -162,11 +166,13 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
         total = vram::sat_add(total, static_cast<std::size_t>(2 + 2 * k_max_b) *
                                          static_cast<std::size_t>(mc.head_dim) * sizeof(float));
     }
+    const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
+    const int chunk_cap = std::max(k_max_b, chunk_tokens);
     const int block_sz =
         mc.candidate_block_size > 0 ? mc.candidate_block_size : k_candidate_block_size;
     const std::size_t mask_stride =
         static_cast<std::size_t>(std::max(1, (max_comp_any + block_sz - 1) / block_sz));
-    total = vram::sat_add(total, static_cast<std::size_t>(k_prefill_chunk_tokens) * mask_stride);
+    total = vram::sat_add(total, static_cast<std::size_t>(chunk_cap) * mask_stride);
 
     const int hc = mc.hc_count > 0 ? mc.hc_count : k_hc_count;
     total = vram::sat_add(total, static_cast<std::size_t>(k_max_b) * static_cast<std::size_t>(hc) *
@@ -182,7 +188,7 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
             const std::size_t rb =
                 weights_->layers[static_cast<std::size_t>(lid)].engram_host.row_bytes();
             total = vram::sat_add(
-                total, static_cast<std::size_t>(k_prefill_chunk_tokens) *
+                total, static_cast<std::size_t>(chunk_cap) *
                            static_cast<std::size_t>(k_engram_total_heads) * rb);
         }
     }
@@ -190,28 +196,22 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
     try {
         const std::size_t scratch_b =
             measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
-                                  k_prefill_chunk_tokens, ctx_tokens);
+                                  chunk_tokens, ctx_tokens);
         total = vram::sat_add(total, scratch_b);
     } catch (...) {
     }
     return total;
 }
 
-std::size_t DeepSeekRuntime::finalize_reserve_bytes() const noexcept {
-    if (state_ != nullptr) return 0;
-    const int eff_ctx = (cfg_.memory_plan.fitted_ctx_tokens > 0)
-                            ? std::min(max_ctx_, cfg_.memory_plan.fitted_ctx_tokens)
-                            : max_ctx_;
-    return estimate_state_non_kv_bytes(std::max(16, eff_ctx));
-}
-
 void DeepSeekRuntime::ensure_state() {
     if (state_ != nullptr) return;
+    const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     const std::size_t scratch_bytes =
         measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
-                              k_prefill_chunk_tokens, max_ctx_);
-    state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, max_ctx_, 8,
-                                            scratch_bytes, stream_.get());
+                              chunk_tokens, max_ctx_);
+    state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, max_ctx_,
+                                            k_step_batch_tokens, chunk_tokens, scratch_bytes,
+                                            stream_.get());
     reserve_state_engram_stages();
     mapped_kv_pages_ = (max_ctx_ + 15) / 16;
 }
@@ -241,16 +241,59 @@ void DeepSeekRuntime::init_batch_pool(const PoolConfig& cfg) {
     checkpoint_slots_ = std::max(0, cfg.checkpoint_slots);
     batch_pool_initialized_ = true;
     const int target_ctx = fitted_ctx > 0 ? fitted_ctx : max_ctx_;
-    if (!state_ || target_ctx != max_ctx_) {
+    const bool chunk_changed =
+        cfg.prefill_chunk_tokens > 0 && cfg.prefill_chunk_tokens != cfg_.profile.prefill_chunk_tokens;
+    if (chunk_changed) cfg_.profile.prefill_chunk_tokens = cfg.prefill_chunk_tokens;
+    if (!state_ || target_ctx != max_ctx_ || chunk_changed) {
         max_ctx_ = target_ctx;
         state_.reset();
         ensure_state();
     }
     mapped_kv_pages_ = req_pages;
     if (!batch_sampler_.is_initialized()) {
-        batch_sampler_.init(weights_->cfg.vocab_size, 1, 8);
+        batch_sampler_.init(weights_->cfg.vocab_size, 1, 8, stream_.get());
     }
     state_->clear_graphs();
+}
+
+void DeepSeekRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
+                                        std::span<const int> verify_row_buckets,
+                                        std::size_t vram_floor_bytes) {
+    if (!cfg_.use_cuda_graphs || !batch_pool_initialized_) return;
+    const bool decode = std::ranges::find(slot_buckets, 1) != slot_buckets.end();
+    if (!decode && verify_row_buckets.empty()) return;
+    ensure_state();
+    if (!weights_->supports_in_graph_experts) {
+        if (decode) prepare_batch(*this, {.slots = 1, .rows = 1, .allow_graph = false});
+        return;
+    }
+
+    try {
+        state_->graphs.prepare(vram_floor_bytes, [&] {
+            if (decode) prepare_batch(*this, {1, 1});
+            for (int width : verify_widths_) {
+                const bool requested =
+                    std::ranges::find(verify_row_buckets, width) != verify_row_buckets.end();
+                if (width == 1 ? !decode : !requested && !bound_drafter_) continue;
+
+                for (int pos = width == 1 ? 1 : 0; pos <= 1; ++pos) {
+                    prepare_solo(*this, pos + width, [&](std::span<const int32_t> tokens) {
+                        if (pos) {
+                            set_inputs(tokens.first(1), 0);
+                            (void)run_step_eager(1);
+                            cuda::sync_setup(stream_.get());
+                        }
+                        set_inputs(tokens.subspan(pos), pos);
+                        (void)run_step_impl(width, true, width > 1);
+                    });
+                }
+            }
+        });
+    } catch (...) {
+        state_->engram_worker.cancel_noexcept();
+        cuda::drain_teardown(state_->engram_copy_stream.get());
+        throw;
+    }
 }
 
 void DeepSeekRuntime::reset_state() {
@@ -295,6 +338,19 @@ SlotSampleResult DeepSeekRuntime::sample_slot_logits(int32_t slot_id, const Slot
         sampling, bitmask_host, bitmask_stride_words, stream_.get());
 }
 
+SlotSampleResult DeepSeekRuntime::sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                                    int64_t logits_stride_elems, int row_idx,
+                                                    const SlotSampling& sampling,
+                                                    const uint32_t* bitmask_host,
+                                                    int bitmask_stride_words) {
+    SEPPIA_CHECK(slot_id == 0 && batch_sampler_.is_initialized() && logits_dev != nullptr &&
+                     row_idx >= 0,
+                 "deepseek::sample_logits_row: invalid arguments");
+    return batch_sampler_.sample_single_logits(
+        0, logits_dev + static_cast<int64_t>(row_idx) * logits_stride_elems, logits_stride_elems,
+        sampling, bitmask_host, bitmask_stride_words, stream_.get());
+}
+
 BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
     SEPPIA_CHECK(batch_sampler_.is_initialized() && !req.slots.empty(),
                  "deepseek::step_batch: invalid request");
@@ -304,7 +360,9 @@ BatchResult DeepSeekRuntime::step_batch(const BatchRequest& req) {
     set_inputs(std::span<const int32_t>(&tok, 1), s0.seq_tokens);
     const float* logits = req.allow_graph ? run_step(1) : run_step_eager(1);
     auto* mut_logits = const_cast<float*>(logits);
-    batch_sampler_.emit_apply_and_sample(mut_logits, weights_->cfg.vocab_size, req, stream_.get());
+    const SamplerGraphKey sk = batch_sampler_.select_graph_key(req, false, false);
+    batch_sampler_.emit_apply_and_sample(mut_logits, weights_->cfg.vocab_size, req, stream_.get(),
+                                         sk.has_modifiers);
     return batch_sampler_.download_and_commit(req, stream_.get(), logits, weights_->cfg.vocab_size);
 }
 
@@ -374,26 +432,32 @@ void DeepSeekRuntime::reserve_state_engram_stages() {
     state_->reserve_engram_stages(rbytes);
 }
 
-GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, int island) const noexcept {
-    int max_comp = 0;
-    for (const auto& kv : state_->kv_sources) max_comp = std::max(max_comp, kv.compress_len);
+GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, bool record_verify_history,
+                                         int island) const noexcept {
     const int idx_topk = weights_->cfg.indexer_budget > 0 ? weights_->cfg.indexer_budget
                                                           : k_indexer_topk;
     const int l2_thresh =
         (weights_->cfg.candidate_topk_blocks > 0 ? weights_->cfg.candidate_topk_blocks
                                                  : k_candidate_topk_blocks) *
         (weights_->cfg.candidate_block_size > 0 ? weights_->cfg.candidate_block_size
-                                                : k_candidate_block_size) *
-        32;
+                                                : k_candidate_block_size);
+    uint32_t source_mode_mask = 0u;
+    for (std::size_t si = 0; si < state_->kv_sources.size() && si < 16u; ++si) {
+        const auto& kv = state_->kv_sources[si];
+        const int delta = (kv.ratio == 1) ? m : (((pending_pos_ & 1) + m) / 2);
+        const int post_comp = kv.compress_len + delta;
+        const uint32_t mode = (post_comp > l2_thresh) ? 2u : ((post_comp > idx_topk) ? 1u : 0u);
+        source_mode_mask |= (mode << (static_cast<unsigned>(si) * 2u));
+    }
     return GraphKey{
         .width = m,
         .pos_mode = pending_pos_ & 1,
         .kv_format = static_cast<int>(state_->kv_fmt),
         .head_mode = 0,
         .pruned_top_k = 0,
-        .sparse_indexer_active = max_comp > idx_topk,
-        .level2_active = max_comp > l2_thresh,
+        .source_mode_mask = source_mode_mask,
         .record_taps = record_taps,
+        .record_verify_history = record_verify_history,
         .spec_mode = m > 1 ? 1 : 0,
         .active_lora_hash = weights_->active_lora_hash,
         .edit_plan_hash = edit_plan_.hash,
@@ -406,7 +470,8 @@ GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, int island) co
 
 const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record_verify_history) {
     ensure_state();
-    SEPPIA_CHECK(m > 0 && m <= 8, "deepseek::DeepSeekRuntime::run_step: m out of range");
+    SEPPIA_CHECK(m > 0 && m <= state_->max_batch,
+                 "deepseek::DeepSeekRuntime::run_step: m out of range");
     const bool record_taps = bound_drafter_ != nullptr && bound_drafter_->has_taps();
 
     struct LoadedEngram {
@@ -425,7 +490,9 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
     }
 
     auto islands_clean = [&]() -> bool {
-        if (active_engrams.size() > 2u || pending_tokens_.empty()) return false;
+        if (active_engrams.size() > state_->engram_ready_ev.size() || pending_tokens_.empty()) {
+            return false;
+        }
         for (const auto& eng : active_engrams) {
             if (eng.layer_id <= 0 || eng.layer_id >= weights_->cfg.num_layers) return false;
             const int kv_src = schedule_.kv_source_of(eng.layer_id);
@@ -460,9 +527,14 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
         }
     };
 
+    auto run_graph = [&](const GraphKey& key, const char* fallback_msg, auto&& launch) {
+        auto& metric = (m > 1) ? perf::state().spec_graph : perf::state().decode_graph;
+        model::replay_or_emit(state_->graphs, key, stream_.get(), metric,
+                              "decode_graph_fallback", fallback_msg, launch);
+    };
+
     if (can_graph && active_engrams.empty()) {
-        const GraphKey key = make_graph_key(m, record_taps, -1);
-        const uint64_t gkey = key.hash();
+        const GraphKey key = make_graph_key(m, record_taps, record_verify_history, -1);
         auto launch = [&]() {
             nn::Ctx c =
                 nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream_.get());
@@ -483,11 +555,9 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
             run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths,
                         fargs);
         };
-        if (state_->graphs.replay_or_capture(gkey, stream_.get(), launch)) {
-            perf::state().decode_graph.hit(true);
-            advance_state_after_graph();
-            return static_cast<const float*>(state_->logits_dev.data());
-        }
+        run_graph(key, "deepseek: step graph capture failed", launch);
+        advance_state_after_graph();
+        return static_cast<const float*>(state_->logits_dev.data());
     } else if (can_graph && !active_engrams.empty() && islands_clean()) {
         for (std::size_t i = 0; i < active_engrams.size(); ++i) {
             const auto& eng = active_engrams[i];
@@ -496,7 +566,8 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
                 static_cast<std::size_t>(m) * static_cast<std::size_t>(k_engram_total_heads);
             const std::size_t stage_bytes = total_rows * lw.engram_host.row_bytes();
             auto& stage = state_->engram_stages[static_cast<std::size_t>(eng.stage_idx)];
-            if (stage.capacity_bytes() < stage_bytes) stage.reserve(stage_bytes);
+            SEPPIA_CHECK(stage.capacity_bytes() >= stage_bytes,
+                         "deepseek::run_step: unbound Engram staging");
             HostTablePrefetchJob job{};
             job.slot = static_cast<int>(i);
             job.table = &lw.engram_host.host_table();
@@ -509,8 +580,7 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
 
         auto run_island = [&](int island_id, int l0, int l1, bool do_embed, bool do_head,
                               bool use_preuploaded) {
-            const GraphKey key = make_graph_key(m, record_taps, island_id);
-            const uint64_t gkey = key.hash();
+            const GraphKey key = make_graph_key(m, record_taps, record_verify_history, island_id);
             auto launch = [&]() {
                 nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(),
                                           stream_.get());
@@ -539,7 +609,7 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
                 run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts,
                             cfg_.profile.precision.paths, fargs);
             };
-            state_->graphs.replay_or_capture(gkey, stream_.get(), launch);
+            run_graph(key, "deepseek: island graph capture failed", launch);
         };
 
         run_island(0, 0, active_engrams[0].layer_id, true, false, false);
@@ -560,7 +630,6 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
             run_island(static_cast<int>(i + 1u), eng.layer_id, l_end, false, is_last, true);
         }
 
-        perf::state().decode_graph.hit(true);
         advance_state_after_graph();
         return static_cast<const float*>(state_->logits_dev.data());
     }
@@ -613,7 +682,7 @@ const float* DeepSeekRuntime::decode_logits(int32_t token, int position) {
 }
 
 PrefillResult DeepSeekRuntime::prefill_layer_major(
-    const PrefillRequest& req, const std::vector<cuda::DeviceBuffer>& img_embs) {
+    const PrefillRequest& req, const std::vector<EncodedImageSlice>& img_embs) {
     PrefillResult res{};
     const int total = static_cast<int>(req.tokens.size());
     const ModelConfig& cfg = weights_->cfg;
@@ -626,9 +695,7 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         schedule_.kv_source_layer_ids.empty() ? -1 : schedule_.kv_source_layer_ids.back();
     const int mask_stride = state_->l20_block_mask_stride;
 
-    std::size_t free_vram = 0;
-    std::size_t total_vram = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+    const std::size_t free_vram = cuda::device_vram_info().free_bytes;
     const std::size_t per_tok_bytes =
         static_cast<std::size_t>(hc_count) * hidden * sizeof(__nv_bfloat16) +
         static_cast<std::size_t>(hc_count) * sizeof(float) +
@@ -639,8 +706,6 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         per_tok_bytes > 0 ? static_cast<int>(budget_vram / per_tok_bytes) : 1024, 512, 4096);
 
     const std::vector<int32_t> init_recent = state_->recent_tokens;
-    std::size_t img_cursor = 0;
-    int img_row_cursor = 0;
 
     for (int sb_off = 0; sb_off < total; sb_off += max_sb) {
         if (req.cancel.is_requested()) {
@@ -651,6 +716,7 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         const bool is_last_sb = (sb_off + sb_n == total);
         const int rem_after_sb = total - (sb_off + sb_n);
 
+        const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
         cuda::DeviceBuffer carry_x(static_cast<std::size_t>(sb_n) * hc_count * hidden *
                                    sizeof(__nv_bfloat16));
         cuda::DeviceBuffer carry_pre(static_cast<std::size_t>(sb_n) * hc_count * sizeof(float));
@@ -658,9 +724,9 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         cuda::DeviceBuffer sb_l20_mask(static_cast<std::size_t>(sb_n) *
                                        static_cast<std::size_t>(std::max(1, mask_stride)));
         cuda::DeviceBuffer sb_mask_dev(static_cast<std::size_t>(sb_n));
-        cuda::DeviceBuffer chunk_toks(static_cast<std::size_t>(k_prefill_chunk_tokens) *
+        cuda::DeviceBuffer chunk_toks(static_cast<std::size_t>(chunk_tokens) *
                                       sizeof(int32_t));
-        cuda::DeviceBuffer chunk_emb(static_cast<std::size_t>(k_prefill_chunk_tokens) * hidden *
+        cuda::DeviceBuffer chunk_emb(static_cast<std::size_t>(chunk_tokens) * hidden *
                                      sizeof(__nv_bfloat16));
 
         std::vector<uint8_t> h_mask(static_cast<std::size_t>(sb_n), 0u);
@@ -677,8 +743,8 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         CUDA_CHECK(cudaMemcpyAsync(sb_mask_dev.data(), h_mask.data(), static_cast<std::size_t>(sb_n),
                                    cudaMemcpyHostToDevice, stream_.get()));
 
-        for (int off = 0; off < sb_n; off += k_prefill_chunk_tokens) {
-            const int n = std::min(k_prefill_chunk_tokens, sb_n - off);
+        for (int off = 0; off < sb_n; off += chunk_tokens) {
+            const int n = std::min(chunk_tokens, sb_n - off);
             CUDA_CHECK(cudaMemcpyAsync(chunk_toks.data(), h_safe.data() + off,
                                        static_cast<std::size_t>(n) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, stream_.get()));
@@ -689,27 +755,20 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
                            nn::Tensor<__nv_bfloat16>{static_cast<__nv_bfloat16*>(chunk_emb.data()),
                                                      n, hidden});
             if (!img_embs.empty()) {
-                for (int i = 0; i < n; ++i) {
-                    if (h_mask[static_cast<std::size_t>(off + i)] != 0u &&
-                        img_cursor < img_embs.size()) {
-                        const int img_rows = static_cast<int>(
-                            img_embs[img_cursor].bytes() / (static_cast<std::size_t>(hidden) * 2u));
-                        if (img_row_cursor < img_rows) {
-                            const auto* src =
-                                static_cast<const __nv_bfloat16*>(img_embs[img_cursor].data()) +
-                                static_cast<std::size_t>(img_row_cursor) * hidden;
-                            auto* dst = static_cast<__nv_bfloat16*>(chunk_emb.data()) +
-                                        static_cast<std::size_t>(i) * hidden;
-                            CUDA_CHECK(cudaMemcpyAsync(dst, src,
-                                                       static_cast<std::size_t>(hidden) * 2u,
-                                                       cudaMemcpyDeviceToDevice, stream_.get()));
-                            ++img_row_cursor;
-                            if (img_row_cursor >= img_rows) {
-                                ++img_cursor;
-                                img_row_cursor = 0;
-                            }
-                        }
-                    }
+                const int chunk_beg = req.start_pos + sb_off + off;
+                const int chunk_end = chunk_beg + n;
+                for (const EncodedImageSlice& sl : img_embs) {
+                    const int lo = std::max(chunk_beg, sl.begin_pos);
+                    const int hi = std::min(chunk_end, sl.end_pos);
+                    if (lo >= hi) continue;
+                    const int count = hi - lo;
+                    const auto* src = static_cast<const __nv_bfloat16*>(sl.emb.data()) +
+                                      static_cast<std::size_t>(lo - sl.begin_pos) * hidden;
+                    auto* dst = static_cast<__nv_bfloat16*>(chunk_emb.data()) +
+                                static_cast<std::size_t>(lo - chunk_beg) * hidden;
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        dst, src, static_cast<std::size_t>(count) * hidden * sizeof(uint16_t),
+                        cudaMemcpyDeviceToDevice, stream_.get()));
                 }
             }
             auto* dst_x = static_cast<__nv_bfloat16*>(carry_x.data()) +
@@ -736,9 +795,8 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
             const int local_warm_end = std::clamp(gb.warm_start + gb.warm_rows - sb_off, 0, sb_n);
 
             if (local_warm_end > local_warm_beg) {
-                for (int off = local_warm_beg; off < local_warm_end;
-                     off += k_prefill_chunk_tokens) {
-                    const int n = std::min(k_prefill_chunk_tokens, local_warm_end - off);
+                for (int off = local_warm_beg; off < local_warm_end; off += chunk_tokens) {
+                    const int n = std::min(chunk_tokens, local_warm_end - off);
                     nn::Ctx cw = nn::Ctx::over(state_->scratch.data(),
                                                state_->scratch.capacity_bytes(), stream_.get());
                     const auto* cx = static_cast<const __nv_bfloat16*>(carry_x.data()) +
@@ -761,8 +819,8 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
             const bool is_kv_src = schedule_.is_kv_source(l);
             const int kv_src_idx = is_kv_src ? schedule_.kv_source_slot(l) : -1;
 
-            for (int off = local_full_beg; off < sb_n; off += k_prefill_chunk_tokens) {
-                const int n = std::min(k_prefill_chunk_tokens, sb_n - off);
+            for (int off = local_full_beg; off < sb_n; off += chunk_tokens) {
+                const int n = std::min(chunk_tokens, sb_n - off);
                 const int global_off = sb_off + off;
                 prev_buf.clear();
                 if (global_off < 8) {
@@ -881,6 +939,11 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
     return res;
 }
 
+std::size_t DeepSeekRuntime::vision_encode_scratch_bytes(
+    std::span<const PromptImage> images) const {
+    return measure_vision_request(images, vision_.get());
+}
+
 PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
     ensure_state();
     PrefillResult res{};
@@ -889,11 +952,24 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
     if (req.start_pos == 0) state_->reset(stream_.get());
 
     const int hidden = weights_->cfg.hidden;
-    std::vector<cuda::DeviceBuffer> img_embs;
-    if (!req.images.empty() && vision_ != nullptr && vision_->loaded()) {
-        img_embs.reserve(req.images.size());
-        for (const auto& img : req.images) {
-            img_embs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px));
+    const int full_end = req.start_pos + total;
+    std::vector<EncodedImageSlice> img_embs;
+    if (!req.images.empty()) {
+        SEPPIA_CHECK(has_vision(), "deepseek::prefill: prompt contains images but vision is disabled");
+        const auto active = filter_active_prompt_images(req.images, vision_grid(), req.start_pos, full_end);
+        if (cfg_.has_user_vram_limit) {
+            VisionVramReclaimContext ctx{};
+            ctx.required_floor = cfg_.required_vram_floor();
+            (void)VisionVramGuard::acquire(ctx, vision_encode_scratch_bytes(active));
+        }
+        img_embs.reserve(active.size());
+        for (const auto& img : active) {
+            cuda::DeviceBuffer enc =
+                vision_->encode(img.rgb->data(), img.height_px, img.width_px);
+            const int img_rows =
+                static_cast<int>(enc.bytes() / (static_cast<std::size_t>(hidden) * sizeof(uint16_t)));
+            img_embs.push_back(
+                EncodedImageSlice{img.token_pos, img.token_pos + img_rows, std::move(enc)});
         }
     }
 
@@ -901,23 +977,21 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
         return prefill_layer_major(req, img_embs);
     }
 
-    std::size_t img_cursor = 0;
-    int img_row_cursor = 0;
+    const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     const int tail_start = std::max(0, total - k_prompt_skip_tail_tokens);
-    cuda::DeviceBuffer chunk_toks(static_cast<std::size_t>(k_prefill_chunk_tokens) *
-                                  sizeof(int32_t));
-    cuda::DeviceBuffer chunk_mask(static_cast<std::size_t>(k_prefill_chunk_tokens));
-    cuda::DeviceBuffer chunk_emb(static_cast<std::size_t>(k_prefill_chunk_tokens) * hidden *
+    cuda::DeviceBuffer chunk_toks(static_cast<std::size_t>(chunk_tokens) * sizeof(int32_t));
+    cuda::DeviceBuffer chunk_mask(static_cast<std::size_t>(chunk_tokens));
+    cuda::DeviceBuffer chunk_emb(static_cast<std::size_t>(chunk_tokens) * hidden *
                                  sizeof(__nv_bfloat16));
-    cuda::DeviceBuffer chunk_taps(static_cast<std::size_t>(k_prefill_chunk_tokens) * 3u * hidden *
+    cuda::DeviceBuffer chunk_taps(static_cast<std::size_t>(chunk_tokens) * 3u * hidden *
                                   sizeof(__nv_bfloat16));
 
-    for (int off = 0; off < total; off += k_prefill_chunk_tokens) {
+    for (int off = 0; off < total; off += chunk_tokens) {
         if (req.cancel.is_requested()) {
             res.cancelled = true;
             return res;
         }
-        const int n = std::min(k_prefill_chunk_tokens, total - off);
+        const int n = std::min(chunk_tokens, total - off);
         const bool is_last_chunk = (off + n == total);
         const bool skip_chunk =
             cfg_.allow_prompt_skip && !req.record_taps && (off + n <= tail_start);
@@ -950,26 +1024,20 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
             emb_op.forward(c_emb, static_cast<const int32_t*>(chunk_toks.data()), n,
                            nn::Tensor<__nv_bfloat16>{static_cast<__nv_bfloat16*>(chunk_emb.data()),
                                                      n, hidden});
-            for (int i = 0; i < n; ++i) {
-                if (mask[static_cast<std::size_t>(i)] != 0u && img_cursor < img_embs.size()) {
-                    const int img_rows = static_cast<int>(
-                        img_embs[img_cursor].bytes() / (static_cast<std::size_t>(hidden) * 2u));
-                    if (img_row_cursor < img_rows) {
-                        const auto* src =
-                            static_cast<const __nv_bfloat16*>(img_embs[img_cursor].data()) +
-                            static_cast<std::size_t>(img_row_cursor) * hidden;
-                        auto* dst = static_cast<__nv_bfloat16*>(chunk_emb.data()) +
-                                    static_cast<std::size_t>(i) * hidden;
-                        CUDA_CHECK(cudaMemcpyAsync(dst, src,
-                                                   static_cast<std::size_t>(hidden) * 2u,
-                                                   cudaMemcpyDeviceToDevice, stream_.get()));
-                        ++img_row_cursor;
-                        if (img_row_cursor >= img_rows) {
-                            ++img_cursor;
-                            img_row_cursor = 0;
-                        }
-                    }
-                }
+            const int chunk_beg = req.start_pos + off;
+            const int chunk_end = chunk_beg + n;
+            for (const EncodedImageSlice& sl : img_embs) {
+                const int lo = std::max(chunk_beg, sl.begin_pos);
+                const int hi = std::min(chunk_end, sl.end_pos);
+                if (lo >= hi) continue;
+                const int count = hi - lo;
+                const auto* src = static_cast<const __nv_bfloat16*>(sl.emb.data()) +
+                                  static_cast<std::size_t>(lo - sl.begin_pos) * hidden;
+                auto* dst = static_cast<__nv_bfloat16*>(chunk_emb.data()) +
+                            static_cast<std::size_t>(lo - chunk_beg) * hidden;
+                CUDA_CHECK(cudaMemcpyAsync(
+                    dst, src, static_cast<std::size_t>(count) * hidden * sizeof(uint16_t),
+                    cudaMemcpyDeviceToDevice, stream_.get()));
             }
             emb_override = static_cast<const __nv_bfloat16*>(chunk_emb.data());
         }
@@ -1032,121 +1100,353 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
     return res;
 }
 
+void DeepSeekRuntime::ensure_spec_buffers() {
+    if (spec_logits_scratch_dev_ != nullptr) return;
+    const int vocab = weights_->cfg.vocab_size;
+    constexpr int k_max_rows = 8;
+    constexpr std::size_t k_align = 256;
+    const int bm_words = kernels::head::bitmask_words(vocab);
+    const int bm_stride = kernels::head::bitmask_stride_words(vocab);
+
+    std::size_t db = 0;
+    auto add_d = [&](std::size_t n) {
+        db = math::align_up(db, k_align);
+        const std::size_t off = db;
+        db += n;
+        return off;
+    };
+    const std::size_t d_pen = add_d(penalty_dev_bytes(vocab));
+    const std::size_t d_bm = add_d(static_cast<std::size_t>(k_max_rows) *
+                                   static_cast<std::size_t>(bm_stride) * sizeof(uint32_t));
+    const std::size_t d_log = add_d(static_cast<std::size_t>(k_max_rows) *
+                                    static_cast<std::size_t>(vocab) * sizeof(float));
+    const std::size_t d_probs = add_d(static_cast<std::size_t>(k_max_rows) *
+                                      static_cast<std::size_t>(vocab) * sizeof(float));
+    const std::size_t d_resid = add_d(static_cast<std::size_t>(vocab) * sizeof(float));
+    const std::size_t d_draft = add_d(static_cast<std::size_t>(k_max_rows) * sizeof(int32_t));
+    const std::size_t d_acc = add_d(sizeof(kernels::head::AcceptResult));
+
+    spec_buf_dev_ = cuda::Arena(db);
+    auto* dbase = static_cast<std::byte*>(spec_buf_dev_.data());
+    bind_penalty_dev(dbase + d_pen, vocab, penalty_buf_);
+    bitmask_buf_.dev_words = reinterpret_cast<uint32_t*>(dbase + d_bm);
+    bitmask_buf_.words = bm_words;
+    bitmask_buf_.stride_words = bm_stride;
+    spec_logits_scratch_dev_ = reinterpret_cast<float*>(dbase + d_log);
+    spec_verify_probs_dev_ = reinterpret_cast<float*>(dbase + d_probs);
+    spec_verify_resid_dev_ = reinterpret_cast<float*>(dbase + d_resid);
+    spec_draft_tokens_dev_ = reinterpret_cast<int32_t*>(dbase + d_draft);
+    spec_accept_dev_ = reinterpret_cast<kernels::head::AcceptResult*>(dbase + d_acc);
+
+    std::size_t hb = 0;
+    auto add_h = [&](std::size_t n) {
+        hb = math::align_up(hb, k_align);
+        const std::size_t off = hb;
+        hb += n;
+        return off;
+    };
+    const std::size_t h_pen = add_h(penalty_host_bytes());
+    const std::size_t h_bm = add_h(static_cast<std::size_t>(k_max_rows) *
+                                   static_cast<std::size_t>(bm_stride) * sizeof(uint32_t));
+    const std::size_t h_acc = add_h(sizeof(kernels::head::AcceptResult));
+    const std::size_t h_draft = add_h(static_cast<std::size_t>(k_max_rows) * sizeof(int32_t));
+    const std::size_t h_cnt = add_h(sizeof(int32_t));
+    const std::size_t h_tok = add_h(sizeof(int32_t));
+
+    std::byte* hbase = nullptr;
+    if (auto pinned = cuda::try_pin(hb, 0, nullptr,
+                                    "deepseek_spec_pageable")) {
+        spec_buf_host_ = std::move(*pinned);
+        hbase = static_cast<std::byte*>(spec_buf_host_.data());
+    } else {
+        perf::state().note("deepseek_spec_pageable",
+                           "deepseek: spec staging fell back to pageable RAM");
+        spec_buf_pageable_.resize(hb);
+        hbase = spec_buf_pageable_.data();
+    }
+    bind_penalty_host(hbase + h_pen, penalty_buf_);
+    bitmask_buf_.host_words = reinterpret_cast<uint32_t*>(hbase + h_bm);
+    spec_accept_host_ = reinterpret_cast<kernels::head::AcceptResult*>(hbase + h_acc);
+    spec_draft_tokens_host_ = reinterpret_cast<int32_t*>(hbase + h_draft);
+    spec_draft_count_host_ = reinterpret_cast<int32_t*>(hbase + h_cnt);
+    spec_out_token_host_ = reinterpret_cast<int32_t*>(hbase + h_tok);
+}
+
 SpecStats DeepSeekRuntime::run_spec_decode(
     const float* first_logits_dev, int start_pos, int max_new_tokens, const Sampling& sampling,
     std::span<const int32_t> stop_ids, draft::Drafter& drafter,
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
-    std::span<const int32_t> /*prompt_ids*/, const SpecRoundHook* hook) {
+    std::span<const int32_t> prompt_ids, const SpecRoundHook* hook) {
     SpecStats stats{};
     stats.finish = FinishReason::length;
     if (max_new_tokens <= 0 || first_logits_dev == nullptr) return stats;
     ensure_state();
 
-    nn::Sampler sampler{};
-    sampler.params.temperature = sampling.temperature;
-    sampler.params.top_k = sampling.top_k.value_or(0);
-    sampler.params.top_p = sampling.top_p;
+    ensure_spec_buffers();
+    Stream s = stream_.get();
+    const int vocab = weights_->cfg.vocab_size;
+    nn::Sampler sampler{to_sampling_params(sampling)};
     kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0};
     kernels::head::Workspace hws{sampler_ws_dev_.data(), sampler_ws_dev_.bytes(),
                                  static_cast<uint32_t*>(sampler_cnt_dev_.data()),
                                  sampler_cnt_dev_.bytes()};
+    const kernels::head::VerifyScratch vsc{spec_verify_probs_dev_, spec_verify_resid_dev_, nullptr,
+                                           nullptr};
+    LogitModifier modifier;
+    modifier.begin(penalty_buf_, sampling, prompt_ids, s);
+    TokenConstraint* const constraint = sampling.constraint.get();
+    const bool forced_mode = !sampling.forced.empty();
 
     auto sample_one = [&](const float* logits_row) -> int32_t {
-        nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), stream_.get());
-        nn::Tensor<const float> lt{logits_row, 1, weights_->cfg.vocab_size};
-        if (sampling.temperature <= 0.0f) {
-            sampler.argmax(c, lt, static_cast<int32_t*>(sample_out_dev_.data()),
-                           weights_->cfg.vocab_size, hws);
+        const float* modified =
+            modifier.apply(logits_row, spec_logits_scratch_dev_, nullptr, 1, vocab, s);
+        const float* masked = apply_single_bitmask(bitmask_buf_, modified, spec_logits_scratch_dev_,
+                                                   vocab, vocab, constraint, s);
+        nn::Ctx c =
+            nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
+        nn::Tensor<const float> lt{masked, 1, vocab};
+        if (sampler.params.temperature <= 0.0f) {
+            sampler.argmax(c, lt, static_cast<int32_t*>(sample_out_dev_.data()), vocab, hws);
         } else {
-            sampler.sample(c, lt, rng, static_cast<int32_t*>(sample_out_dev_.data()),
-                           weights_->cfg.vocab_size, hws);
+            sampler.sample(c, lt, rng, static_cast<int32_t*>(sample_out_dev_.data()), vocab, hws);
         }
-        int32_t out_tok = 0;
-        CUDA_CHECK(cudaMemcpyAsync(&out_tok, sample_out_dev_.data(), sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, stream_.get()));
-        cuda::sync_download(stream_.get());
-        return out_tok;
+        CUDA_CHECK(cudaMemcpyAsync(spec_out_token_host_, sample_out_dev_.data(), sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+        return *spec_out_token_host_;
     };
 
-    int32_t anchor = sample_one(first_logits_dev);
-    ++stats.generated_tokens;
-    if (is_stop_token(anchor, stop_ids)) {
-        stats.finish = FinishReason::stop;
-        return stats;
+    int32_t anchor = forced_mode ? sampling.forced[0] : sample_one(first_logits_dev);
+    validate_sampled_token(anchor, vocab);
+    if (constraint != nullptr) {
+        constraint->accept(anchor);
+        constraint->commit();
     }
-    if (on_tokens && !on_tokens(std::span<const int32_t>(&anchor, 1))) {
-        stats.finish = FinishReason::stop;
+    modifier.commit(std::span<const int32_t>(&anchor, 1), s);
+    ++stats.generated_tokens;
+
+    const bool go_initial = !on_tokens || on_tokens(std::span<const int32_t>(&anchor, 1));
+    const bool hit_stop0 = is_stop_token(anchor, stop_ids);
+    const bool hit_len0 =
+        stats.generated_tokens >= max_new_tokens ||
+        (forced_mode && static_cast<std::size_t>(stats.generated_tokens) >= sampling.forced.size());
+    const bool hit_ctx0 = start_pos >= max_ctx_;
+    const bool hit_cancel0 = !go_initial || cancel.is_requested();
+    if (hit_stop0 || hit_len0 || hit_ctx0 || hit_cancel0) {
+        stats.finish = finish_reason_of(hit_cancel0, hit_stop0, hit_len0, hit_ctx0);
         return stats;
     }
 
     int pos = start_pos;
-    std::vector<int32_t> draft_host;
+    std::array<int32_t, 8> verify_toks{};
+    std::array<int32_t, 8> committed{};
     while (stats.generated_tokens < max_new_tokens) {
         if (cancel.is_requested()) {
+            stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             return stats;
         }
-        if (hook != nullptr && hook->before_round && !hook->before_round(pos, 5)) {
+        const int rem_ctx = max_ctx_ - pos;
+        if (rem_ctx <= 0) {
             stats.finish = FinishReason::ctx_limit;
             return stats;
         }
-        const draft::Proposal prop =
-            drafter.propose(anchor, pos, sampling.temperature, rng.seed + stats.rounds, stream_.get());
-        const int n_draft = std::min(prop.max_tokens, max_new_tokens - stats.generated_tokens);
-        if (n_draft <= 0) {
+        int rem_gen = max_new_tokens - stats.generated_tokens;
+        if (forced_mode) {
+            rem_gen = std::min(rem_gen, static_cast<int>(sampling.forced.size()) -
+                                            stats.generated_tokens);
+        }
+        if (rem_gen <= 0) {
+            stats.finish = FinishReason::length;
+            return stats;
+        }
+
+        const SoloConstraintGate gate = eval_solo_constraint_gate(constraint, rem_gen, 5, 15, 5);
+
+        if (!forced_mode && gate.has_pending_forced) {
+            const int take = std::min(
+                {static_cast<int>(constraint->pending_forced_tokens().size()), rem_gen, rem_ctx});
+            if (take > 0) {
+                if (hook != nullptr && hook->before_round && !hook->before_round(pos, take)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    return stats;
+                }
+                const PendingForcedStep pf =
+                    take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
+                const int n_f = static_cast<int>(pf.emitted.size());
+                (void)prefill(PrefillRequest{.tokens = pf.feed,
+                                             .start_pos = pos,
+                                             .record_taps = drafter.has_taps(),
+                                             .cancel = cancel,
+                                             .wants_logits = false},
+                              &drafter);
+                modifier.commit(pf.emitted, s);
+                pos += n_f;
+                anchor = pf.emitted.back();
+                stats.generated_tokens += n_f;
+                ++stats.rounds;
+                const bool hit_len_f = stats.generated_tokens >= max_new_tokens;
+                const bool hit_ctx_f = pos >= max_ctx_;
+                const bool hit_cancel_f =
+                    cancel.is_requested() || (on_tokens && !on_tokens(pf.emitted));
+                if (pf.hit_stop || hit_len_f || hit_ctx_f || hit_cancel_f) {
+                    stats.drafter_synced = !hit_cancel_f;
+                    stats.finish = finish_reason_of(hit_cancel_f, pf.hit_stop, hit_len_f, hit_ctx_f);
+                    return stats;
+                }
+                if (hook != nullptr && hook->after_round && !hook->after_round(pos, pf.emitted)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    return stats;
+                }
+                continue;
+            }
+        }
+
+        const int req_rows = forced_mode ? 1 : std::min({5, rem_ctx, std::max(1, gate.rem_spec)});
+        if (hook != nullptr && hook->before_round && !hook->before_round(pos, req_rows)) {
+            stats.drafter_synced = false;
+            stats.finish = FinishReason::cancelled;
+            return stats;
+        }
+
+        if (forced_mode) {
             const float* nxt = decode_logits(anchor, pos);
-            const int32_t tok = sample_one(nxt);
+            (void)nxt;
+            const int32_t tok = sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
+            validate_sampled_token(tok, vocab);
+            const std::array<int32_t, 1> tok_arr{tok};
+            const SpecRoundCommit rc =
+                commit_spec_round_tokens(tok_arr, rem_gen, stop_ids, constraint, true);
+            modifier.commit(tok_arr, s);
             ++pos;
             anchor = tok;
-            if (hook != nullptr && hook->after_round) {
-                (void)hook->after_round(pos, std::span<const int32_t>(&tok, 1));
-            }
-            ++stats.generated_tokens;
-            if (is_stop_token(tok, stop_ids)) {
-                stats.finish = FinishReason::stop;
+            ++stats.rounds;
+            stats.generated_tokens += rc.emit_tokens;
+            const bool hit_len =
+                stats.generated_tokens >= max_new_tokens ||
+                static_cast<std::size_t>(stats.generated_tokens) >= sampling.forced.size();
+            const bool hit_ctx = pos >= max_ctx_;
+            const bool hit_cancel = cancel.is_requested() || (on_tokens && !on_tokens(tok_arr));
+            if (rc.hit_stop || hit_len || hit_ctx || hit_cancel) {
+                stats.drafter_synced = false;
+                stats.finish = finish_reason_of(hit_cancel, rc.hit_stop, hit_len, hit_ctx);
                 return stats;
             }
-            if (on_tokens && !on_tokens(std::span<const int32_t>(&tok, 1))) {
-                stats.finish = FinishReason::stop;
+            if (hook != nullptr && hook->after_round && !hook->after_round(pos, tok_arr)) {
+                stats.drafter_synced = false;
+                stats.finish = FinishReason::cancelled;
                 return stats;
             }
             continue;
         }
 
-        draft_host.resize(static_cast<std::size_t>(n_draft));
-        CUDA_CHECK(cudaMemcpyAsync(draft_host.data(), prop.tokens_dev,
-                                   static_cast<std::size_t>(n_draft) * sizeof(int32_t),
-                                   cudaMemcpyDeviceToHost, stream_.get()));
-        cuda::sync_download(stream_.get());
-
-        std::vector<int32_t> verify_toks;
-        verify_toks.reserve(static_cast<std::size_t>(n_draft + 1));
-        verify_toks.push_back(anchor);
-        verify_toks.insert(verify_toks.end(), draft_host.begin(), draft_host.end());
-
-        state_->save_draft_checkpoint(pos, static_cast<int>(verify_toks.size()), stream_.get());
-        set_inputs(verify_toks, pos);
-        const float* ver_logits = run_step_impl(static_cast<int>(verify_toks.size()), true, true);
-
-        std::vector<int32_t> accepted;
-        int32_t next_anchor = anchor;
-        for (int i = 0; i <= n_draft; ++i) {
-            const int32_t target_tok =
-                sample_one(ver_logits + static_cast<std::size_t>(i) * weights_->cfg.vocab_size);
-            accepted.push_back(target_tok);
-            next_anchor = target_tok;
-            if (i < n_draft && target_tok == draft_host[static_cast<std::size_t>(i)]) {
-                ++stats.accepted_tokens;
-                continue;
+        const int max_k = std::min({4, drafter.max_tokens(), gate.rem_spec - 1, rem_ctx - 1});
+        int n_draft = 0;
+        draft::Proposal prop{};
+        if (max_k > 0) {
+            prop = drafter.propose(anchor, pos, sampler.params.temperature,
+                                   rng.seed + static_cast<uint64_t>(stats.rounds), s);
+            n_draft = download_draft_tokens(prop, max_k, spec_draft_count_host_,
+                                            spec_draft_tokens_host_, s);
+            const bool may_act =
+                constraint != nullptr && constraint->may_activate_within(n_draft);
+            if (constraint != nullptr && (gate.constrain_round || may_act) && n_draft > 0) {
+                n_draft = clip_constrained_draft(
+                    constraint, std::span<const int32_t>(spec_draft_tokens_host_,
+                                                         static_cast<std::size_t>(n_draft)));
             }
-            break;
         }
 
-        if (accepted.size() < verify_toks.size()) {
-            state_->rollback_draft_checkpoint(pos, static_cast<int>(verify_toks.size()),
-                                              static_cast<int>(accepted.size()), stream_.get());
-            for (std::size_t i = 0; i < accepted.size(); ++i) {
-                state_->recent_tokens.push_back(verify_toks[i]);
+        if (n_draft <= 0) {
+            const float* nxt = decode_logits(anchor, pos);
+            const int32_t tok = sample_one(nxt);
+            validate_sampled_token(tok, vocab);
+            const std::array<int32_t, 1> tok_arr{tok};
+            const SpecRoundCommit rc =
+                commit_spec_round_tokens(tok_arr, rem_gen, stop_ids, constraint, true);
+            modifier.commit(tok_arr, s);
+            drafter.finish_round({}, nullptr,
+                                 reinterpret_cast<const uint16_t*>(state_->taps_dev.data()),
+                                 pos + 1, s);
+            ++pos;
+            anchor = tok;
+            ++stats.rounds;
+            stats.generated_tokens += rc.emit_tokens;
+            const bool hit_len = stats.generated_tokens >= max_new_tokens;
+            const bool hit_ctx = pos >= max_ctx_;
+            const bool hit_cancel = cancel.is_requested() || (on_tokens && !on_tokens(tok_arr));
+            if (rc.hit_stop || hit_len || hit_ctx || hit_cancel) {
+                stats.drafter_synced = !hit_cancel;
+                stats.finish = finish_reason_of(hit_cancel, rc.hit_stop, hit_len, hit_ctx);
+                return stats;
+            }
+            if (hook != nullptr && hook->after_round && !hook->after_round(pos, tok_arr)) {
+                stats.drafter_synced = false;
+                stats.finish = FinishReason::cancelled;
+                return stats;
+            }
+            continue;
+        }
+
+        const int m = n_draft + 1;
+        verify_toks[0] = anchor;
+        for (int i = 0; i < n_draft; ++i) {
+            verify_toks[static_cast<std::size_t>(i + 1)] = spec_draft_tokens_host_[i];
+        }
+
+        state_->save_draft_checkpoint(pos, m, s);
+        set_inputs(std::span<const int32_t>(verify_toks.data(), static_cast<std::size_t>(m)), pos);
+        const float* ver_logits = run_step_impl(m, true, true);
+
+        CUDA_CHECK(cudaMemcpyAsync(spec_draft_tokens_dev_, spec_draft_tokens_host_,
+                                   static_cast<std::size_t>(n_draft) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, s));
+        const float* mod_logits = modifier.apply(ver_logits, spec_logits_scratch_dev_,
+                                                 spec_draft_tokens_dev_, m, vocab, s);
+        if (gate.constrain_round) {
+            if (mod_logits != spec_logits_scratch_dev_) {
+                CUDA_CHECK(cudaMemcpyAsync(spec_logits_scratch_dev_, mod_logits,
+                                           static_cast<std::size_t>(m) * vocab * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, s));
+                mod_logits = spec_logits_scratch_dev_;
+            }
+            apply_batch_bitmask(bitmask_buf_, spec_logits_scratch_dev_, vocab, vocab,
+                                std::span<const int32_t>(spec_draft_tokens_host_,
+                                                         static_cast<std::size_t>(n_draft)),
+                                constraint, s);
+        }
+        const draft::Proposal clipped =
+            draft::bind_verify_proposal(prop, spec_draft_tokens_dev_, n_draft, false);
+        nn::Ctx vc = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(), s);
+        sampler.verify(vc, {mod_logits, m, vocab}, clipped, rng, spec_accept_dev_, vocab, vsc, hws);
+        CUDA_CHECK(cudaMemcpyAsync(spec_accept_host_, spec_accept_dev_,
+                                   sizeof(kernels::head::AcceptResult), cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+
+        const int raw_accepted = std::clamp(spec_accept_host_->accepted, 0, n_draft);
+        const int32_t next_tok = spec_accept_host_->next;
+        for (int i = 0; i < raw_accepted; ++i) {
+            committed[static_cast<std::size_t>(i)] = spec_draft_tokens_host_[i];
+        }
+        committed[static_cast<std::size_t>(raw_accepted)] = next_tok;
+        const int raw_round_len = raw_accepted + 1;
+        validate_sampled_tokens(
+            std::span<const int32_t>(committed.data(), static_cast<std::size_t>(raw_round_len)),
+            vocab);
+
+        const SpecRoundCommit rc = commit_spec_round_tokens(
+            std::span<const int32_t>(committed.data(), static_cast<std::size_t>(raw_round_len)),
+            rem_gen, stop_ids, constraint, gate.constrain_round);
+        const int emit_n = rc.emit_tokens;
+        const int round_len = std::min(rc.round_tokens, emit_n);
+        const int keep_acc = std::max(0, round_len - 1);
+
+        if (round_len < m) {
+            state_->rollback_draft_checkpoint(pos, m, round_len, s);
+            for (int i = 0; i < round_len; ++i) {
+                state_->recent_tokens.push_back(verify_toks[static_cast<std::size_t>(i)]);
                 if (state_->recent_tokens.size() > 8u) {
                     state_->recent_tokens.erase(state_->recent_tokens.begin());
                 }
@@ -1155,27 +1455,35 @@ SpecStats DeepSeekRuntime::run_spec_decode(
             state_->draft_ckpt.active = false;
         }
 
+        const std::span<const int32_t> emit_span(committed.data(),
+                                                 static_cast<std::size_t>(round_len));
+        modifier.commit(emit_span, s);
         ++stats.rounds;
-        drafter.finish_round(accepted, nullptr,
-                             reinterpret_cast<const uint16_t*>(state_->taps_dev.data()), pos,
-                             stream_.get());
-        pos += static_cast<int>(accepted.size());
-        anchor = next_anchor;
+        stats.draft_tokens += n_draft;
+        stats.accepted_tokens += keep_acc;
+        stats.generated_tokens += round_len;
+        drafter.finish_round(
+            std::span<const int32_t>(committed.data(), static_cast<std::size_t>(keep_acc)), nullptr,
+            reinterpret_cast<const uint16_t*>(state_->taps_dev.data()), pos + 1, s);
+        pos += round_len;
+        anchor = committed[static_cast<std::size_t>(round_len - 1)];
         if (hook != nullptr && hook->after_round) {
-            (void)hook->after_round(pos, accepted);
+            (void)hook->after_round(pos, emit_span);
         }
 
-        for (int32_t t : accepted) {
-            ++stats.generated_tokens;
-            if (is_stop_token(t, stop_ids)) {
-                stats.finish = FinishReason::stop;
-                return stats;
-            }
-            if (on_tokens && !on_tokens(std::span<const int32_t>(&t, 1))) {
-                stats.finish = FinishReason::stop;
-                return stats;
-            }
-            if (stats.generated_tokens >= max_new_tokens) return stats;
+        const bool hit_len = stats.generated_tokens >= max_new_tokens;
+        const bool hit_ctx = pos >= max_ctx_;
+        const bool hit_cancel =
+            cancel.is_requested() || (on_tokens && !emit_span.empty() && !on_tokens(emit_span));
+        if (rc.hit_stop || hit_len || hit_ctx || hit_cancel) {
+            stats.drafter_synced = !hit_cancel;
+            stats.finish = finish_reason_of(hit_cancel, rc.hit_stop, hit_len, hit_ctx);
+            return stats;
+        }
+        if (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_span)) {
+            stats.drafter_synced = false;
+            stats.finish = FinishReason::cancelled;
+            return stats;
         }
     }
     return stats;

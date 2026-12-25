@@ -17,6 +17,7 @@
 #include "kernels/moe/moe.h"
 #include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
+#include "models/common/kv_resident.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/sampler.h"
@@ -55,84 +56,13 @@ namespace seppia::models::qwen4 {
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
-inline constexpr int k_max_checkpoint_slots = 32;
+inline constexpr int k_max_checkpoint_slots = models::k_max_checkpoint_slots;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
 inline constexpr int k_lm_head_strip_rows = 8;
-inline constexpr int k_max_step_rows = 64;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
-inline constexpr int k_step_graph_cache_cap = 160;
-inline constexpr std::array<uint8_t, 9> k_step_row_buckets_24g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
-inline constexpr std::array<uint8_t, 9> k_step_row_buckets_48g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
-
-constexpr uint8_t pick_step_row_bucket(int rows, std::size_t vram_bytes) noexcept {
-    (void)vram_bytes;
-    if (rows <= 1) return 1;
-    if (rows <= 4) return 4;
-    if (rows <= 8) return 8;
-    if (rows <= 16) return 16;
-    if (rows <= 20) return 20;
-    if (rows <= 24) return 24;
-    if (rows <= 32) return 32;
-    if (rows <= 48) return 48;
-    return 64;
-}
-
-constexpr uint8_t pick_solo_verify_rows(int rows, std::size_t vram_bytes) noexcept {
-    if (rows <= k_max_decode_m) {
-        return static_cast<uint8_t>(rows > 1 ? rows : 1);
-    }
-    return pick_step_row_bucket(rows, vram_bytes);
-}
-
-enum class StepHeadKind : uint8_t {
-    pruned_argmax = 0,
-    pruned_topk = 1,
-    dense_logits = 2,
-    prefill_last = 3,
-};
-
-enum class StepKind : uint8_t {
-    linear_decode = 0,
-    solo_verify_only = 1,
-    solo_drafter_mega = 2,
-    batch_verify = 3,
-};
-
-inline constexpr uint8_t k_step_flag_paged = 1u << 0;
-inline constexpr uint8_t k_step_flag_cvec_steer = 1u << 1;
-inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
-inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
-inline constexpr uint8_t k_step_flag_sparse_qsa = 1u << 4;
-inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
-inline constexpr uint8_t k_step_flag_batch_tree = 1u << 6;
-
-struct StepGraphKey {
-    uint8_t bucket_rows = 1;
-    StepHeadKind head_kind = StepHeadKind::dense_logits;
-    StepKind mode = StepKind::linear_decode;
-    uint8_t flags = 0;
-    uint8_t bucket_slots = 1;
-
-    constexpr bool paged() const noexcept { return (flags & k_step_flag_paged) != 0u; }
-    constexpr bool has_cvec_steer() const noexcept {
-        return (flags & k_step_flag_cvec_steer) != 0u;
-    }
-    constexpr bool has_modifiers() const noexcept {
-        return (flags & k_step_flag_has_modifiers) != 0u;
-    }
-    constexpr bool has_bitmask() const noexcept {
-        return (flags & k_step_flag_has_bitmask) != 0u;
-    }
-    constexpr bool sparse_qsa() const noexcept {
-        return (flags & k_step_flag_sparse_qsa) != 0u;
-    }
-    constexpr bool draft_ctx_proj() const noexcept {
-        return (flags & k_step_flag_draft_ctx_proj) != 0u;
-    }
-    constexpr bool batch_tree() const noexcept { return (flags & k_step_flag_batch_tree) != 0u; }
-    constexpr bool operator==(const StepGraphKey&) const noexcept = default;
-};
+inline constexpr int k_step_graph_cache_cap = 256;
+inline constexpr int k_short_prefill_tokens = 16;
 
 struct StepInDev {
     int32_t tokens[k_max_step_rows]{};
@@ -388,6 +318,7 @@ struct PleWeights {
 struct MoeWeights {
     const __nv_bfloat16* router_w = nullptr;
     weights::Expert experts{};
+    kernels::moe::ExpertLora expert_lora{};
     kernels::moe::cache::Table cache{};
     int spill_index = -1;
     weights::Dense shared_gate{};
@@ -413,8 +344,8 @@ struct Weights {
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
-    model::MoeCacheBank moe_cache;
     std::unique_ptr<SpillMoe> spill_moe;
+    model::MoeCacheBank moe_cache;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
@@ -458,6 +389,7 @@ struct State {
 
     cuda::Arena kv_fixed_arena;
     cuda::VmmReservoir kv_reservoir;
+    model::KvResident kv_resident;
     SpillMoe::PrefillGuard* active_spill_prefill = nullptr;
     int pending_spill_settle_rows = 0;
     cuda::DmaBatch park_dma;
@@ -507,6 +439,17 @@ struct State {
     kernels::SlotTreeCommit* dev_flush_gdn_commits = nullptr;
     PendingGdnState pending_gdn{};
 
+    bool has_solo_stash(int rows) const noexcept {
+        if (rows < 1 || rows > gdn_stash_max_rows || num_full < 1 ||
+            num_full > static_cast<int>(seal_kv_stash.size()) || !dev_block_tables ||
+            max_pages_per_slot < 1 || !dev_flush_gdn_slots || !host_flush_gdn_slots_pinned ||
+            !dev_flush_gdn_accepted || !host_flush_gdn_accepted_pinned) return false;
+        for (int i = 0; i < num_full; ++i) {
+            if (!seal_kv_stash[static_cast<std::size_t>(i)]) return false;
+        }
+        return true;
+    }
+
     int max_slots = 1;
     int max_kv_pages = 0;
     int mapped_kv_pages = 0;
@@ -548,6 +491,12 @@ struct State {
     float* dev_batch_logits = nullptr;
     uint16_t* dev_batch_taps = nullptr;
     int batch_logits_rows = 0;
+
+    std::vector<int32_t> batch_ple_row_ids;
+    cuda::Arena mega_rollback_arena;
+    float* mega_ple_conv_bak = nullptr;
+    std::array<float*, kv::k_max_full_visits> mega_qsa_tail_bak{};
+    void* mega_seal_win_bak = nullptr;
 
     std::vector<std::vector<int32_t>> host_slot_pages;
     std::vector<std::array<int32_t, k_max_ple_ngram - 1>> host_slot_ple_prev{1, {-1, -1}};
@@ -693,9 +642,14 @@ class Qwen4Runtime final : public ModelRuntime {
         return kv_cache_bytes(state_->kv_fmt, ctx_tokens, model_);
     }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
+    bool pruned_unembed_active() const noexcept override {
+        return state_ != nullptr && state_->pruned_unembed.ready;
+    }
     image::GridSpec vision_grid() const noexcept override {
         return image::GridSpec{.tile_px = vision_kernels::k_tile_px};
     }
+    std::size_t vision_encode_scratch_bytes(
+        std::span<const PromptImage> images) const override;
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override;
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
@@ -705,15 +659,18 @@ class Qwen4Runtime final : public ModelRuntime {
     std::unique_ptr<draft::Drafter> make_native_drafter(
         draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
-    std::size_t finalize_reserve_bytes() const noexcept override;
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
+    void recover() override;
     bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) override {
         flush_pending_gdn_if_needed(stream_.get());
         return false;
     }
 
     BatchSpec batch_spec() const noexcept override;
+    std::vector<gpu::Backing> working_arenas() const override {
+        return arena_backings(state_->decode_scratch, state_->prefill_scratch, state_->fixed_io_arena);
+    }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
@@ -726,16 +683,30 @@ class Qwen4Runtime final : public ModelRuntime {
     void copy_slot(SlotRef dst, SlotRef src) override;
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override;
+    void invalidate_kv_pages(std::span<const int32_t> page_ids) override;
+    std::size_t host_kv_pages_bytes(std::span<const int32_t> page_ids) const override;
+    void pack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                            std::size_t len_bytes, std::byte* dst) const override;
+    void unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                              std::size_t len_bytes, const std::byte* src) override;
+    KvResidentRuntimeStats kv_resident_stats() const noexcept override;
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
+    SlotSampleResult sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                       int64_t logits_stride_elems, int row_idx,
+                                       const SlotSampling& sampling,
+                                       const uint32_t* bitmask_host = nullptr,
+                                       int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
-    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                           void* dst_dev, std::size_t dst_cap_bytes,
-                           std::size_t byte_offset = 0, Stream aux_stream = nullptr) override;
-    void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                      const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
-                      Stream aux_stream = nullptr) override;
+    void prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
+    bool describe_page_segments(std::span<const int32_t> page_ids,
+                                std::optional<SlotRef> state_slot,
+                                cuda::PackPlan& plan) const override;
+    void finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) override;
+    std::vector<int32_t> pack_slot_metadata(SlotRef state_slot) const override;
+    void unpack_slot_metadata(SlotRef state_slot,
+                              std::span<const int32_t> metadata) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -747,7 +718,9 @@ class Qwen4Runtime final : public ModelRuntime {
     std::vector<PrefillResult> prefill_batch(std::span<const PrefillRequest> reqs,
                                              draft::Drafter* drafter = nullptr) override;
     bool supports_logprobs() const noexcept override { return true; }
-    bool supports_paged_solo_spec() const noexcept override { return true; }
+    bool supports_paged_solo_spec() const noexcept override {
+        return !(state_ && state_->kv_resident.is_active());
+    }
 
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
@@ -758,7 +731,14 @@ class Qwen4Runtime final : public ModelRuntime {
                               const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+    void clear_caches() override { clear_all_graphs(); }
     SpillStats spill_stats() const noexcept override;
+    void bind_expert_dispatch(bool direct) override {
+        step_graphs_.bind_experts(direct, stream_.get());
+    }
+    model::MoeCacheBank* expert_cache() noexcept override {
+        return weights_ ? &weights_->moe_cache : nullptr;
+    }
     ElasticCacheState elastic_cache_state() const noexcept override {
         return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,
                                                                weights_->spill_moe.get())
@@ -767,6 +747,8 @@ class Qwen4Runtime final : public ModelRuntime {
     int effective_prefill_chunk_tokens() const noexcept override {
         return state_ ? state_->prefill_chunk_cap : 0;
     }
+    std::size_t measure_prefill_scratch_bytes(int m_chunk) const;
+    std::size_t measure_step_scratch_bytes(const StepGraphKey& key) const;
     KvMemoryStats kv_memory_stats() const noexcept override {
         KvMemoryStats out{};
         if (!state_) return out;
@@ -787,16 +769,17 @@ class Qwen4Runtime final : public ModelRuntime {
   private:
     friend class MtpDrafter;
 
-    nn::Linear make_linear(const weights::Dense& w) const noexcept;
+    nn::Linear make_linear(const weights::Dense& w, int chunk_rows = 0) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
     int prefill_chunk_cap() const noexcept;
     void run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
                                   nn::Tensor<const __nv_bfloat16> x,
                                   nn::Tensor<__nv_bfloat16> out, bool q8_ready,
-                                  const nn::QuantAct* prefill_act = nullptr, int q8_slot = 0) const;
+                                  const nn::QuantAct* prefill_act = nullptr, int q8_slot = 0,
+                                  bool is_prefill = true) const;
     nn::Tensor<__nv_bfloat16> run_linear_bf16_prepared(
         nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x, bool q8_ready,
-        const nn::QuantAct* prefill_act = nullptr, int q8_slot = 0) const;
+        const nn::QuantAct* prefill_act = nullptr, int q8_slot = 0, bool is_prefill = true) const;
     const float* next_layer_norm_w(int layer_idx, int end_layer, bool fuse_head_norm,
                                    int tokens = 0) const noexcept;
     bool next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fuse_head_norm,
@@ -815,6 +798,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void grow_kv_mapped(int target_tokens);
     void shrink_kv_mapped(int target_tokens);
     void stage_ple_from_slot(int slot, int slot_id, std::span<const int32_t> tokens);
+    void stage_ple_slot0_for_step(std::span<const int32_t> tokens);
+    bool allow_staged_ple_graph() const noexcept;
     void submit_ple_prefetch_rows(int slot, std::vector<int32_t> row_ids);
     void submit_ple_prefetch(int slot, std::span<const int32_t> tokens,
                              std::span<const int32_t> prev_tokens);
@@ -835,17 +820,16 @@ class Qwen4Runtime final : public ModelRuntime {
                                     int32_t* dev_tokens_dst, bool upload_ple_prev,
                                     cudaStream_t stream);
     void emit_prefill_logits(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> hc_state,
-                             nn::Tensor<const __nv_bfloat16> final_h_all,
                              std::span<PrefillSlice> slices) const;
     void run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices, int total_tokens,
                            bool use_ple_async, bool ple_uva, int chunk_ple_slot,
                            const std::function<void()>& on_ple_consumed, const int32_t* mrope_host,
-                           std::span<const PrefillImageSpan> image_spans, bool reuse_tap_final_h,
+                           std::span<const PrefillImageSpan> image_spans,
                            draft::Drafter* active_drafter, bool async_solo_draft, bool paged_solo);
     void emit_attn_out(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> in,
                        nn::Tensor<__nv_bfloat16> out, bool in_q8_ready,
                        const kernels_q4::HcWriteSpec* hc_write,
-                       const nn::QuantAct* prefill_act = nullptr) const;
+                       const nn::QuantAct* prefill_act = nullptr, bool is_prefill = true) const;
     void shift_slot_ple_prev(int slot_id, std::span<const int32_t> tokens) noexcept;
     void stage_embed_if_host(std::span<const int32_t> tokens);
     void wait_step_in_consumed() noexcept;
@@ -862,11 +846,12 @@ class Qwen4Runtime final : public ModelRuntime {
                                          nn::Tensor<const __nv_bfloat16> pre_normed,
                                          float* inject_out, bool xn_q8_ready, bool emit_x_q8,
                                          uint16_t* taps, int num_taps, int tap_slot,
-                                         bool& x_q8_ready,
-                                         HcPrefillCache* hc_cache = nullptr) const;
+                                         bool& x_q8_ready, HcPrefillCache* hc_cache = nullptr,
+                                         bool is_prefill = true) const;
 
     struct DeferredStash {
         bool use_banks = false;
+        bool solo_stash = false;
         __nv_bfloat16* ple_conv_in = nullptr;
         __nv_bfloat16* const* qsa_k_idx = nullptr;
         const kernels::TreeSpec* tree_spec = nullptr;
@@ -875,7 +860,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,
                        int tokens, const DeferredStash* deferred, const int32_t* ple_tokens_dev,
                        int slot_id = 0, std::span<const PrefillSlotSlice> prefill_slices = {},
-                       const BatchStepSlots* batch_slots = nullptr) const;
+                       const BatchStepSlots* batch_slots = nullptr, bool is_prefill = true) const;
     nn::Tensor<__nv_bfloat16> run_gdn_layer(
         nn::Ctx& c, const LayerWeights& lw, int gdn_idx, nn::Tensor<const __nv_bfloat16> x,
         bool x_q8_ready, bool is_prefill, const DeferredStash* deferred, int slot_id = 0,
@@ -917,8 +902,11 @@ class Qwen4Runtime final : public ModelRuntime {
     void flush_pending_gdn_if_needed(Stream stream = nullptr);
     void commit_solo_non_gdn_deferred(int keep_tokens, int round_pos, bool compact_tree,
                                       bool need_dflash_taps, Stream s);
+    void ensure_mega_rollback_arena();
+    void snapshot_mega_rollback_state(int round_pos, int tree_m, Stream s);
+    void rollback_mega_truncated_state(const kernels::TreeCommit& keep_commit, int keep_tokens,
+                                       int raw_tokens, int round_pos, Stream s);
     std::size_t measure_decode_scratch_bytes(int max_batch_rows) const;
-    std::size_t measure_prefill_scratch_bytes(int m_chunk) const;
     std::size_t measure_slot_state_bytes() const noexcept;
     std::size_t measure_spec_verify_row_bytes() const noexcept;
     std::size_t kv_page_bytes_total() const noexcept;
@@ -943,7 +931,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool wants_raw_hc_ = false;
-    model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
+    model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
     draft::DraftPolicy solo_draft_policy_{};
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;

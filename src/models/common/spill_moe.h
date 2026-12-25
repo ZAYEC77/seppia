@@ -1,9 +1,10 @@
 #pragma once
 
-#include "kernels/common/expert_types.h"
+#include "seppia/expert_types.h"
 #include "models/common/spill/host.h"
 #include "seppia/engine.h"
 #include "seppia/gpu_facts.h"
+#include "seppia/memory_plan.h"
 #include "seppia/types.h"
 
 #include <algorithm>
@@ -12,12 +13,22 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
 namespace seppia::cuda {
+class PinnedHost;
 class VmmReservoir;
 }
+
+namespace seppia::model {
+struct MoeCacheView;
+}
+
+namespace seppia::os {
+class MappedFile;
+}  // namespace seppia::os
 
 namespace seppia::models {
 
@@ -142,6 +153,32 @@ constexpr PrefillSpanPlan plan_prefill_span_with_vmm_borrow(
     return best;
 }
 
+constexpr int compute_spilled_prefill_split_tokens(std::size_t off_gpu_expert_bytes,
+                                                   double pcie_gbps) noexcept {
+    if (off_gpu_expert_bytes == 0) return 0;
+    const double bw = (pcie_gbps > 0.5 && pcie_gbps < 1e6) ? pcie_gbps : 12.0;
+    const double stream_ms = static_cast<double>(off_gpu_expert_bytes) / (bw * 1e6);
+    constexpr double k_tokens_per_stream_ms = 24.0;
+    constexpr int k_min_split_tokens = 4096;
+    constexpr int k_max_split_tokens = 65536;
+    const double raw = stream_ms * k_tokens_per_stream_ms;
+    if (raw <= static_cast<double>(k_min_split_tokens)) return k_min_split_tokens;
+    int stride = k_min_split_tokens;
+    while (stride < k_max_split_tokens && static_cast<double>(stride) < raw) {
+        stride <<= 1;
+    }
+    return stride;
+}
+
+constexpr std::size_t prefill_span_borrow_cap_bytes(std::size_t lendable_vmm_bytes,
+                                                    std::size_t current_mapped_bytes,
+                                                    std::size_t off_gpu_bytes) noexcept {
+    if (lendable_vmm_bytes == 0) return 0;
+    const std::size_t divisor = (off_gpu_bytes > current_mapped_bytes) ? std::size_t{4}
+                                                                       : std::size_t{8};
+    return lendable_vmm_bytes / divisor;
+}
+
 template <class Fn>
 void for_each_contiguous_run(std::span<const int32_t> ids, Fn&& fn) {
     std::size_t i = 0;
@@ -168,17 +205,42 @@ struct SpillMoeLayerDesc {
     float slot_weight = 1.0f;
     std::size_t w13_stride_bytes = 0;
     std::size_t w2_stride_bytes = 0;
+    std::array<std::size_t, k_spill_planes> plane_strides{};
     kernels::Expert host_experts{};
     kernels::MoeShape shape{};
+    const os::MappedFile* w13_file = nullptr;
+    const os::MappedFile* w2_file = nullptr;
+    std::array<const os::MappedFile*, k_spill_planes> plane_files{};
     bool is_host_unpinned = false;
+    bool is_drafter_layer = false;
+    int initial_slots = 0;
 };
+
+bool resolve_pinned_host_experts(std::span<const cuda::PinnedHost> pinned,
+                                 const kernels::Expert& dev_expert, const kernels::MoeShape& shape,
+                                 kernels::Expert& host_expert_out,
+                                 std::array<std::size_t, k_spill_planes>& plane_strides_out);
+
+struct PinnedSpillLayerBinding {
+    int layer_id = 0;
+    kernels::Expert* experts = nullptr;
+    int* spill_index = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<PinnedSpillLayerBinding>);
+
+class SpillMoe;
+
+std::unique_ptr<SpillMoe> try_create_pinned_hybrid_spill(
+    const gpu::MemoryPlan& plan, const kernels::MoeShape& shape,
+    std::span<const cuda::PinnedHost> moe_pinned, std::span<const PinnedSpillLayerBinding> layers,
+    bool use_vmm, const gpu::Facts& facts, Stream stream, std::string_view log_prefix);
 
 struct SpillMoeConfig {
     int device_id = 0;
     int max_decode_rows = 32;
-    bool is_wddm = false;
     bool use_l2_prefetch = true;
     bool use_vmm = true;
+    bool require_profitable = false;
     LruPolicyConfig policy{};
     std::vector<SpillMoeLayerDesc> layers;
     std::vector<std::shared_ptr<const void>> host_owners;
@@ -227,11 +289,11 @@ class SpillMoe {
     void begin_window(Stream compute_stream);
     void record_layer_ring(int layer_index, int rows, const int32_t* ids_dev,
                            int32_t* remapped_ids_dev, const uint16_t* x_bf16_dev,
-                           Stream moe_stream, bool enable_pdl);
+                           Stream moe_stream, bool enable_pdl, bool record_log = true);
     void record_layer_merge(int layer_index, int rows, const int32_t* ids_dev, const float* wts_dev,
                             float* out_f32_dev, bool is_per_slot_output,
                             const void* next_dense_weight, std::size_t next_dense_bytes,
-                            Stream moe_stream, bool enable_pdl);
+                            Stream moe_stream, bool enable_pdl, bool record_done_event = true);
     void after_graph_launch(Stream compute_stream);
     void settle_accepted(int accepted_rows);
     PrefillGuard begin_prefill(int prompt_tokens, std::size_t need_scratch_bytes,
@@ -241,10 +303,16 @@ class SpillMoe {
     void recover(Stream compute_stream);
 
     std::size_t set_kv_lend_bytes(std::size_t target_lent_bytes, Stream compute_stream);
+    model::MoeCacheView cache_view(bool startup = false);
+    void fill(Stream stream);
+    void fence_lending();
+    void commit_slots(std::span<const int> counts, Stream stream);
     void set_reservoir(cuda::VmmReservoir* reservoir) noexcept;
     SpillStats stats() const noexcept;
 
     int layer_count() const noexcept;
+    int layer_id(int layer_index) const noexcept;
+    int num_experts(int layer_index) const noexcept;
     int live_slots(int layer_index) const noexcept;
     int max_slots(int layer_index) const noexcept;
     int crossover_tokens() const noexcept;
@@ -253,6 +321,11 @@ class SpillMoe {
     bool is_fallback_vmm() const noexcept;
 
   private:
+    static kernels::Expert prepare_prefill_wave_cb(void* ctx, int wave_idx, Stream stream);
+    static void finish_prefill_wave_cb(void* ctx, int wave_idx, Stream stream);
+    void restore_slots(std::span<const int> counts, Stream stream, cuda::VmmReservoir* reservoir);
+    void lend_slots(const model::MoeCacheView& view, std::span<const int> counts, Stream stream,
+                    cuda::VmmReservoir* reservoir);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

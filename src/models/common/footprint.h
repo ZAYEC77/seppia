@@ -1,63 +1,73 @@
 #pragma once
 
+#include "core/bump.h"
+#include "core/check.h"
+#include "core/checked.h"
 #include "core/checkpoint.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
+#include "lora/lora.h"
+#include "models/common/adapter_stage.h"
 #include "models/common/dflash2_config.h"
+#include "models/common/exl3_host.h"
+#include "models/common/registry.h"
+#include "models/common/spill/host.h"
+#include "models/common/vision/probe.h"
 #include "models/common/weight_layout.h"
 #include "seppia/kv.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/model_config.h"
 #include "seppia/vram.h"
 #include "seppia/weights_policy.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace seppia::models {
 
-inline constexpr std::size_t k_kv_vmm_granularity_bytes = std::size_t{2} << 20;
-
-constexpr std::size_t kv_vmm_rounding_bytes(int full_layers,
-                                            std::size_t planes_per_layer) noexcept {
-    if (full_layers <= 0 || planes_per_layer == 0) return 0;
-    return static_cast<std::size_t>(full_layers) * planes_per_layer * k_kv_vmm_granularity_bytes;
+constexpr std::size_t sampler_per_slot_state_bytes(int vocab_size) noexcept {
+    if (vocab_size <= 0) return 0;
+    constexpr std::size_t k_align = 256;
+    const std::size_t counts =
+        math::align_up(static_cast<std::size_t>(vocab_size) * sizeof(uint32_t), k_align);
+    const std::size_t bias = math::align_up(
+        static_cast<std::size_t>(k_max_logit_bias) * (sizeof(int32_t) + sizeof(float)), k_align);
+    const int bm_words = (vocab_size + 31) / 32;
+    const int bm_stride = math::align_up(bm_words, 64);
+    const std::size_t bm =
+        math::align_up(static_cast<std::size_t>(bm_stride) * sizeof(uint32_t), k_align);
+    return counts + bias + bm;
 }
 
-struct ClampedPrefillChunk {
-    int chunk_tokens = 1;
-    std::size_t scratch_bytes = 0;
-};
+constexpr std::size_t sampler_per_verify_row_bytes(int vocab_size) noexcept {
+    if (vocab_size <= 0) return 0;
+    constexpr std::size_t k_align = 256;
+    const auto wb = kernels::head::workspace_bytes(1);
+    return math::align_up(wb.scratch_bytes + sizeof(int32_t) * 2, k_align);
+}
 
-template <class MeasureFn>
-ClampedPrefillChunk clamp_prefill_chunk_to_vram(
-    int target_chunk, int min_chunk, std::size_t est_free_bytes, std::size_t plan_scratch_bytes,
-    std::size_t pruned_unembed_bytes, std::size_t vram_floor_bytes,
-    std::size_t non_prefill_reserve_bytes,
-    MeasureFn&& measure_fn) noexcept(noexcept(measure_fn(1))) {
-    int chunk = std::max(1, target_chunk);
-    std::size_t scratch = measure_fn(chunk);
-    const std::size_t pre_pool_raw =
-        vram::sat_add(vram::sat_add(est_free_bytes, plan_scratch_bytes), pruned_unembed_bytes);
-    if (pre_pool_raw == 0 || chunk <= min_chunk) {
-        return {chunk, scratch};
+constexpr int step_down_prefill_chunk(int chunk, int min_chunk) noexcept {
+    const int floor_chunk = std::max(1, min_chunk);
+    if (chunk <= floor_chunk) return floor_chunk;
+    if (chunk > 1024) {
+        const int next = ((chunk - 1) / 1024) * 1024;
+        return std::max(floor_chunk, next);
     }
-    const std::size_t pre_pool_avail = vram::sat_sub(pre_pool_raw, vram_floor_bytes);
-    const std::size_t prefill_budget = vram::sat_sub(pre_pool_avail, non_prefill_reserve_bytes);
-    while (chunk > min_chunk && scratch > prefill_budget) {
-        chunk = std::max(min_chunk, chunk / 2);
-        scratch = measure_fn(chunk);
-    }
-    return {chunk, scratch};
+    return std::max(floor_chunk, chunk / 2);
 }
 
 inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& fp,
@@ -77,22 +87,12 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
             continue;
         }
         const int page_tokens = std::max(1, sp.block_tokens);
-        const std::size_t per_visit =
-            static_cast<std::size_t>(cfg.kv_heads) *
-            (sp.k_block_bytes + sp.v_block_bytes + sp.aux_block_bytes);
-        const std::size_t page_bytes =
-            static_cast<std::size_t>(cfg.effective_full_visits()) * per_visit +
-            extra_bytes_per_token * static_cast<std::size_t>(page_tokens);
-        const std::size_t planes_per_visit =
-            2u + (sp.aux_block_bytes > 0 ? 1u : 0u) + (extra_bytes_per_token > 0 ? 1u : 0u);
-        const std::size_t vmm_rounding =
-            kv_vmm_rounding_bytes(cfg.effective_full_visits(), planes_per_visit);
-        fp.kv_by_format[i] = gpu::KvFormatFootprint{
-            .page_tokens = page_tokens,
-            .bytes_per_page = page_bytes,
-            .fixed_bytes = kv::fixed_bytes(fmt, cfg),
-            .vmm_rounding_bytes = vmm_rounding,
-        };
+        const auto heads = static_cast<std::size_t>(cfg.kv_heads);
+        auto& layout = fp.kv_by_format[i];
+        layout = gpu::KvFormatFootprint::layered(
+            page_tokens, static_cast<std::size_t>(cfg.effective_full_visits()),
+            heads * sp.k_block_bytes, heads * sp.v_block_bytes, heads * sp.aux_block_bytes);
+        layout.index = {extra_bytes_per_token * static_cast<std::size_t>(page_tokens), 1};
     }
 }
 
@@ -112,79 +112,109 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
             continue;
         }
         const kv::MlaSpec mla = kv::mla_spec(fmt, cfg);
-        const std::size_t page_bytes =
-            static_cast<std::size_t>(cfg.effective_full_visits()) * mla.page_bytes();
-        const std::size_t vmm_rounding = kv_vmm_rounding_bytes(cfg.effective_full_visits(), 2u);
-        fp.kv_by_format[i] = gpu::KvFormatFootprint{
-            .page_tokens = mla.page_tokens,
-            .bytes_per_page = page_bytes,
-            .fixed_bytes = 0,
-            .vmm_rounding_bytes = vmm_rounding,
-        };
+        const auto page = static_cast<std::size_t>(mla.page_tokens);
+        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+            mla.page_tokens, static_cast<std::size_t>(cfg.effective_full_visits()),
+            page * mla.latent_pos_bytes, page * mla.compressed_pos_bytes,
+            page * mla.indexer_pos_bytes);
     }
 }
 
-inline std::size_t sum_lora_bytes(
-    std::span<const std::pair<std::filesystem::path, float>> loras) noexcept {
-    std::size_t total = 0;
-    for (const auto& [path, scale] : loras) {
-        (void)scale;
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(path, ec) && !ec) {
-            total += static_cast<std::size_t>(std::filesystem::file_size(path, ec));
-        } else if (std::filesystem::is_directory(path, ec) && !ec) {
-            for (const auto& entry : std::filesystem::directory_iterator(path, ec)) {
-                if (ec) break;
-                if (entry.is_regular_file(ec) && !ec) {
-                    const std::string ext = entry.path().extension().string();
-                    if (ext == ".safetensors" || ext == ".gguf") {
-                        total += static_cast<std::size_t>(entry.file_size(ec));
-                    }
-                }
-            }
-        }
-    }
-    return total;
-}
+using NativeDrafter = draft::Kind (*)(const checkpoint::Bundle&, const ModelConfig&);
+using SidecarDrafter = draft::Kind (*)(const checkpoint::Bundle&);
 
-inline std::size_t s8tc_repacked_bytes(const checkpoint::TensorInfo& ti) noexcept {
-    if (ti.shape.size() != 2 || ti.shape[0] <= 0 || ti.shape[1] <= 0) return 0;
-    const auto fmt = model::storage_to_dense(ti.storage);
-    if (!fmt.has_value()) return 0;
-    const weights::FormatSpec sp = weights::dense_spec(*fmt);
-    const std::size_t cols = static_cast<std::size_t>(ti.shape[0]);
-    const std::size_t rows = static_cast<std::size_t>(ti.shape[1]);
-    if (sp.s8tc_tile_bytes == 0 || (cols % 32u) != 0 ||
-        (cols % static_cast<std::size_t>(sp.qk)) != 0) {
-        return 0;
-    }
-    const std::size_t row_tiles = (rows + 15u) / 16u;
-    const std::size_t col_tiles = cols / 32u;
-    return row_tiles * col_tiles * sp.s8tc_tile_bytes;
-}
+struct TensorNamingSchema {
+    std::span<const std::string_view> embed_stems{};
+    std::span<const std::string_view> head_stems{};
+    std::span<const std::string_view> vision_prefixes{};
+    std::span<const std::string_view> drafter_prefixes{};
+    std::span<const std::string_view> layer_prefixes{};
+    std::span<const std::string_view> expert_markers{};
+    std::span<const std::string_view> host_table_markers{};
+    std::span<const int> safetensors_sublayer_to_layer{};
+    NativeDrafter native_drafter = nullptr;
+    SidecarDrafter sidecar_drafter = nullptr;
+};
 
-inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
-                                        weights::DenseFormat dense_fmt) noexcept {
-    std::size_t b = ti.bytes;
-    const bool is_float =
-        ti.storage == weights::Storage::bf16 || ti.storage == weights::Storage::f16 ||
-        ti.storage == weights::Storage::f32;
-    if (is_float && (dense_fmt == weights::DenseFormat::int8 ||
-                     dense_fmt == weights::DenseFormat::fp8 ||
-                     dense_fmt == weights::DenseFormat::mxfp8)) {
-        b /= 2;
-    } else if (is_float && dense_fmt == weights::DenseFormat::int4) {
-        b /= 4;
-    } else if (!is_float) {
-        b = std::max(b, s8tc_repacked_bytes(ti));
-    }
-    return math::align_up(b, std::size_t{256});
+static_assert(std::is_trivially_copyable_v<TensorNamingSchema>);
+static_assert(!std::is_polymorphic_v<TensorNamingSchema>);
+
+inline constexpr std::array<std::string_view, 7> k_default_embed_stems = {
+    "token_embd",
+    "tok_embeddings",
+    "model.embed_tokens",
+    "embed_tokens",
+    "model.language_model.embed_tokens",
+    "language_model.tok_embeddings",
+    "language_model.embed_tokens",
+};
+inline constexpr std::array<std::string_view, 6> k_default_head_stems = {
+    "output",
+    "lm_head",
+    "model.lm_head",
+    "model.language_model.lm_head",
+    "language_model.output",
+    "language_model.lm_head",
+};
+inline constexpr std::array<std::string_view, 15> k_default_vision_prefixes = {
+    "model.visual.",
+    "visual.",
+    "model.vision_tower.",
+    "model.vision_adapter.",
+    "model.vision_projection.",
+    "vision_tower.",
+    "vision_encoder.",
+    "vision_language_adapter.",
+    "vision_language_projection.",
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+    "v.",
+    "mm.",
+    "vision_adapter.",
+    "vision_projection.",
+};
+inline constexpr std::array<std::string_view, 4> k_default_drafter_prefixes = {
+    "mtp.",
+    "model.mtp.",
+    "language_model.mtp.",
+    "mtp_",
+};
+inline constexpr std::array<std::string_view, 4> k_default_layer_prefixes = {
+    "blk.",
+    "model.layers.",
+    "model.language_model.layers.",
+    "layers.",
+};
+inline constexpr std::array<std::string_view, 4> k_default_expert_markers = {
+    "_exps.weight",
+    "_exps.scale",
+    ".mlp.experts.",
+    ".experts.",
+};
+inline constexpr std::array<std::string_view, 2> k_default_host_table_markers = {
+    "per_layer_token_embd",
+    ".ple_embedding.",
+};
+
+constexpr TensorNamingSchema standard_tensor_schema(NativeDrafter native_drafter = nullptr) noexcept {
+    return TensorNamingSchema{
+        .embed_stems = k_default_embed_stems,
+        .head_stems = k_default_head_stems,
+        .vision_prefixes = k_default_vision_prefixes,
+        .drafter_prefixes = k_default_drafter_prefixes,
+        .layer_prefixes = k_default_layer_prefixes,
+        .expert_markers = k_default_expert_markers,
+        .host_table_markers = k_default_host_table_markers,
+        .native_drafter = native_drafter,
+    };
 }
 
 inline std::string_view strip_tensor_weight_suffix(std::string_view name) noexcept {
     constexpr std::string_view k_sfxs[] = {
-        ".weight", ".weight_scale_2", ".weight_scale", ".weight_packed", ".weight_global_scale",
-        ".trellis",
+        ".weight",       ".weight_scale_2", ".weight_scale_inv", ".weight_scale",
+        ".weight_packed", ".weight_global_scale", ".scales",     ".trellis",
+        ".suh",          ".svh",            ".mcg",              ".mul1",
+        ".scale",        ".input_scale",    ".input_global_scale",
     };
     for (const std::string_view sfx : k_sfxs) {
         if (name.ends_with(sfx)) return name.substr(0, name.size() - sfx.size());
@@ -192,128 +222,506 @@ inline std::string_view strip_tensor_weight_suffix(std::string_view name) noexce
     return {};
 }
 
-inline bool is_embed_tensor_name(std::string_view name) noexcept {
+inline bool is_input_scale_tensor_name(std::string_view name) noexcept {
+    return name.ends_with(".input_scale") || name.ends_with(".input_global_scale");
+}
+
+inline bool is_scale_tensor_name(std::string_view name) noexcept {
+    return name.ends_with(".scale") || name.ends_with(".weight_scale") ||
+           name.ends_with(".weight_scale_2") || name.ends_with(".weight_global_scale") ||
+           name.ends_with(".weight_scale_inv") || is_input_scale_tensor_name(name);
+}
+
+inline bool is_weight_payload_tensor_name(std::string_view name) noexcept {
+    return name.ends_with(".weight") || name.ends_with(".weight_packed") ||
+           name.ends_with(".trellis");
+}
+
+enum class DenseRole { dense, embed, head };
+
+struct DenseTensor {
+    const checkpoint::TensorInfo& src;
+    DenseRole role;
+    const lora::Stack* adapters;
+    weights::Dense weight{};
+    bool can_repack = false;
+    std::size_t fold_bytes = 0;
+
+    DenseTensor(const checkpoint::TensorInfo& ti, DenseRole role_, const lora::Stack* stack = nullptr)
+        : src(ti), role(role_), adapters(stack) {
+        const auto shape = model::effective_tensor_shape(src, 2);
+        if (shape.size() != 2 || (!src.name.empty() && !is_weight_payload_tensor_name(src.name))) {
+            return;
+        }
+        for (auto dim : shape) {
+            SEPPIA_CHECK(dim > 0 && dim <= std::numeric_limits<int>::max(),
+                         "invalid dense matrix dimension");
+        }
+        const bool reversed = src.source_container == weights::Container::gguf;
+        weight.rows = static_cast<int>(shape[reversed ? 1 : 0]);
+        weight.cols = static_cast<int>(shape[reversed ? 0 : 1]);
+        model::check_tensor(src, {weight.rows, weight.cols});
+        weight.format = model::storage_to_dense(src.storage).value_or(weights::DenseFormat::bf16);
+    }
+
+    bool adapted(std::string_view key) const {
+        return adapters && lora::has_entries(*adapters, lora::Apply::fold, key);
+    }
+
+    const lora::Linear* folded_linear() const {
+        if (!adapters) return nullptr;
+        const auto stem = strip_tensor_weight_suffix(src.name);
+        if (stem.empty()) return nullptr;
+        if (src.name.ends_with(".weight")) {
+            return lora::active_linear(*adapters, lora::Apply::fold, src.name);
+        }
+        return lora::active_linear(*adapters, lora::Apply::fold, std::string(stem) + ".weight");
+    }
+
+    bool floating() const noexcept {
+        return weight.rows > 0 && weights::is_float_storage(src.storage);
+    }
+
+    std::size_t tiled_bytes() const noexcept {
+        return kernels::dense::s8tc_matrix_bytes(weight.format, weight.rows, weight.cols);
+    }
+
+    model::DensePlanes encoded(bool allow_tiles = false, bool split_q8 = false) {
+        if (weight.rows == 0) return {src.bytes};
+        const int rows = weight.rows;
+        const int cols = weight.cols;
+        if (floating()) return {model::matrix_elements(rows, cols) * sizeof(uint16_t)};
+        if (src.storage == weights::Storage::nvfp4_ggml) {
+            weight.format = weights::DenseFormat::nvfp4;
+            return model::nvfp4_planes(rows, cols);
+        }
+        if (allow_tiles) {
+            const auto tiled = tiled_bytes();
+            if (tiled != 0) {
+                weight.layout = weights::DenseLayout::s8tc_16x32;
+                return {tiled};
+            }
+        }
+        if (split_q8 && src.storage == weights::Storage::q8_0) {
+            return model::split_q8_planes(rows, cols);
+        }
+        return {src.bytes};
+    }
+
+    model::DensePlanes stacked(weights::DenseFormat fmt, bool allow_tiles) {
+        if (!floating()) return encoded(allow_tiles);
+        const auto planes = model::stacked_float_planes(fmt, weight.rows, weight.cols);
+        if (planes.scale_bytes != 0) weight.format = fmt;
+        return planes;
+    }
+
+    model::DensePlanes row_quant(weights::DenseFormat fmt) {
+        if (fmt != weights::DenseFormat::fp8 && fmt != weights::DenseFormat::int8) {
+            return encoded();
+        }
+        weight.format = fmt;
+        return model::row_quant_planes(weight.rows, weight.cols);
+    }
+};
+
+inline model::DensePlanes stacked_layout(DenseTensor& tensor, const FootprintProbeInput& in,
+                                         bool allow_tiles = true) {
+    if (tensor.role == DenseRole::embed) return tensor.encoded();
+    const auto fmt = in.profile.precision.dense;
+    if (tensor.role == DenseRole::head) {
+        const auto head = in.weight_policy ? in.weight_policy->head : fmt;
+        return tensor.stacked(model::resolve_head_format(head, in.facts),
+                              allow_tiles && tensor.src.storage == weights::Storage::q6_k);
+    }
+    return tensor.stacked(model::resolve_online_format(fmt, in.facts), allow_tiles);
+}
+
+template <class Eligible>
+inline bool stack_matching_rows(DenseTensor& tensor, const checkpoint::Bundle& bundle,
+                                std::initializer_list<std::string_view> suffixes, Eligible eligible) {
+    const std::string_view name = tensor.src.name;
+    for (const auto part : suffixes) {
+        if (!name.ends_with(part)) continue;
+        const std::string prefix(name.substr(0, name.size() - part.size()));
+        int rows = 0;
+        for (const auto other : suffixes) {
+            const auto* ti = bundle.find(prefix + std::string(other));
+            if (!ti || tensor.adapted(ti->name)) return false;
+            const DenseTensor member(*ti, DenseRole::dense);
+            if (member.weight.cols != tensor.weight.cols || !eligible(member)) return false;
+            rows = model::add_matrix_rows(rows, member.weight.rows);
+        }
+        tensor.weight.rows = part == *suffixes.begin() ? rows : 0;
+        return true;
+    }
+    return false;
+}
+
+inline bool stack_float_rows(DenseTensor& tensor, const checkpoint::Bundle& bundle,
+                             std::initializer_list<std::string_view> suffixes) {
+    return stack_matching_rows(tensor, bundle, suffixes,
+                               [](const DenseTensor& member) { return member.floating(); });
+}
+
+inline bool f32_vector(std::string_view name) noexcept {
+    return name.ends_with("norm.weight") || name.ends_with("norm.bias") ||
+           name.ends_with(".ssm_conv1d.weight") || name.ends_with(".ssm_a") ||
+           name.ends_with(".ssm_dt.bias") || name.ends_with(".linear_attn.conv1d.weight") ||
+           name.ends_with(".linear_attn.A_log") || name.ends_with(".linear_attn.dt_bias");
+}
+
+inline bool router_matrix(std::string_view name) noexcept {
+    return name.ends_with(".mlp.gate.weight") || name.ends_with(".ffn_gate_inp.weight");
+}
+
+inline bool bf16_projection(std::string_view name) noexcept {
+    return name.ends_with(".linear_attn.in_proj_a.weight") ||
+           name.ends_with(".linear_attn.in_proj_b.weight") || name.ends_with(".ssm_alpha.weight") ||
+           name.ends_with(".ssm_beta.weight") || name.ends_with(".ssm_beta_alpha.weight") ||
+           name.ends_with(".shared_expert_gate.weight") ||
+           name.ends_with(".ffn_gate_inp_shexp.weight") || router_matrix(name);
+}
+
+inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
+    const auto stem = strip_tensor_weight_suffix(name);
+    return std::ranges::find(k_default_embed_stems, stem) != k_default_embed_stems.end() ||
+           std::ranges::find(k_default_head_stems, stem) != k_default_head_stems.end() ||
+           bf16_projection(name);
+}
+
+struct ProjectionPolicy {
+    bool native_fp8 = false;
+    bool retain_quantized_folds = false;
+    std::size_t fold_scratch = 0;
+    bool (*extra_bf16_projection)(std::string_view) noexcept = nullptr;
+    bool (*extra_fp8_repack_exclude)(std::string_view) noexcept = nullptr;
+
+    bool is_bf16_projection(std::string_view name) const noexcept {
+        return bf16_projection(name) || (extra_bf16_projection && extra_bf16_projection(name));
+    }
+
+    bool is_excluded_fp8_repack(std::string_view name) const noexcept {
+        return is_excluded_fp8_repack_tensor(name) || is_bf16_projection(name) ||
+               (extra_fp8_repack_exclude && extra_fp8_repack_exclude(name));
+    }
+};
+
+inline model::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear& target,
+                                         const FootprintProbeInput& in,
+                                         const checkpoint::Bundle& bundle, ProjectionPolicy policy) {
+    using F = weights::DenseFormat;
+    if (!is_weight_payload_tensor_name(tensor.src.name)) return {};
+    const int rows = target.rows, cols = target.cols;
+    const auto stage = model::projection_fold_stage(bundle, *tensor.adapters, target.key, rows,
+                                                     cols, policy.fold_scratch);
+    tensor.fold_bytes = stage.bytes();
+    const auto dense = in.profile.precision.dense;
+    const bool head = tensor.role == DenseRole::head;
+    const bool bf16 = tensor.role == DenseRole::embed || policy.is_bf16_projection(target.key) ||
+                      target.key.ends_with(".block_inject_weight.weight");
+    const auto fmt = bf16 ? F::bf16
+                   : head ? model::resolve_head_format(in.weight_policy ? in.weight_policy->head
+                                                                         : dense, in.facts)
+                          : model::resolve_online_format(dense, in.facts);
+    const bool quantized = policy.retain_quantized_folds && !tensor.floating() &&
+                           !bf16 && !(head && fmt == F::bf16);
+    const bool repack = tensor.role == DenseRole::dense && !policy.is_excluded_fp8_repack(target.key) &&
+                        in.dense_repack == gpu::DenseRepackMode::fp8 && in.facts.has_fp8;
+    const auto layout = model::folded_projection(rows, cols, fmt, quantized, repack);
+    if (layout.format == F::q8_0) {
+        tensor.fold_bytes = checked::add(tensor.fold_bytes, model::k_align_bytes);
+    }
+    tensor.weight.rows = rows;
+    tensor.weight.cols = cols;
+    tensor.weight.format = layout.format;
+    return layout.planes;
+}
+
+inline std::optional<model::DensePlanes> scaled_projection_layout(
+    DenseTensor& tensor, const FootprintProbeInput& in, const checkpoint::Bundle& bundle,
+    ProjectionPolicy policy) {
+    using F = weights::DenseFormat;
+    using S = weights::Storage;
+    const auto& src = tensor.src;
+    const std::string_view name = src.name;
+    const bool fp8 = policy.native_fp8;
+    if (name.ends_with(".weight_scale") || name.ends_with(".weight_scale_inv")) {
+        const auto stem = strip_tensor_weight_suffix(name);
+        if (name.ends_with(".weight_scale") && model::detect_nvfp4_dense(bundle, stem)) {
+            return model::DensePlanes{};
+        }
+        const auto* payload = fp8 ? bundle.find(std::string(stem) + ".weight") : nullptr;
+        if (payload && payload->storage == S::fp8_e4m3 && payload->shape.size() == 2) {
+            return model::DensePlanes{};
+        }
+    }
+    if (!is_weight_payload_tensor_name(name)) return std::nullopt;
+    auto& w = tensor.weight;
+    const bool dense = tensor.role == DenseRole::dense;
+    if (src.storage == S::u8) {
+        const auto names = model::detect_nvfp4_dense(bundle, strip_tensor_weight_suffix(name));
+        if (!names || names->weight != name) {
+            SEPPIA_CHECK(!name.ends_with(".weight_packed") && !bundle.contains(src.name + "_scale") &&
+                             !bundle.contains(src.name + "_scale_2"),
+                         "incomplete NVFP4 projection " + src.name);
+            return std::nullopt;
+        }
+        w.cols = model::add_matrix_rows(w.cols, w.cols);
+        const auto source = model::read_nvfp4_dense_source(bundle, *names, w.rows, w.cols);
+        const bool shared = name.find(".mlp.shared_expert.") != std::string_view::npos;
+        const bool swizzle = dense && !shared && in.facts.has_block_scaled_mma &&
+                             in.supports_nvfp4_gemm;
+        const bool repack = fp8 && shared && !in.facts.has_block_scaled_mma && in.facts.has_fp8;
+        const auto layout = model::nvfp4_layout(w.rows, w.cols, source.factors.act_scale, swizzle,
+                                                repack);
+        w.format = layout.format;
+        return layout.planes;
+    }
+    if (src.storage != S::fp8_e4m3) return std::nullopt;
+    const auto source = model::detect_fp8_dense(bundle, src, w.rows, w.cols);
+    if (!source) return std::nullopt;
+    SEPPIA_CHECK(fp8, "unsupported native FP8 dense weight " + src.name);
+    if (dense && source->stackable(w.rows, w.cols)) {
+        auto accepts = [&](const DenseTensor& member) {
+            const auto part = model::detect_fp8_dense(bundle, member.src, member.weight.rows,
+                                                      member.weight.cols);
+            return part && part->format == source->format &&
+                   part->stackable(member.weight.rows, member.weight.cols);
+        };
+        if (!stack_matching_rows(tensor, bundle, {".self_attn.q_proj.weight",
+                                                  ".self_attn.k_proj.weight",
+                                                  ".self_attn.v_proj.weight"}, accepts)) {
+            stack_matching_rows(tensor, bundle, {".linear_attn.in_proj_qkv.weight",
+                                                 ".linear_attn.in_proj_z.weight"}, accepts);
+        }
+        if (!w.rows) return model::DensePlanes{};
+    }
+    const auto target = dense && !policy.is_bf16_projection(name)
+                            ? model::resolve_online_format(in.profile.precision.dense, in.facts)
+                            : F::bf16;
+    const auto layout = model::fp8_layout(source->format, target, w.rows, w.cols);
+    w.format = layout.format;
+    return layout.planes;
+}
+
+inline model::DensePlanes gguf_projection_layout(DenseTensor& tensor,
+                                                const FootprintProbeInput& in,
+                                                const checkpoint::Bundle& bundle,
+                                                bool tiles, bool allow_fp8) {
+    using Projection = model::QuantizedProjection;
+    const auto& src = tensor.src;
+    const std::string_view name = src.name;
+    const bool repack = in.dense_repack == gpu::DenseRepackMode::fp8 && in.facts.has_fp8;
+    const auto accept = [&](const Projection& layout) {
+        tensor.can_repack = layout.can_repack;
+        tensor.weight.rows = layout.rows;
+        return layout.planes;
+    };
+    const auto stack = [&]<std::size_t N>(const std::string_view (&parts)[N], bool raw)
+        -> std::optional<model::DensePlanes> {
+        for (const auto part : parts) {
+            if (!name.ends_with(part)) continue;
+            const std::string prefix(name.substr(0, name.size() - part.size()));
+            Projection::Part sources[N]{};
+            for (std::size_t i = 0; i < N; ++i) {
+                const auto* t = bundle.find(prefix + std::string(parts[i]));
+                if (!t || tensor.adapted(t->name)) return std::nullopt;
+                const DenseTensor member(*t, DenseRole::dense);
+                if (member.weight.cols != tensor.weight.cols ||
+                    (!raw && (member.weight.rows % 16) != 0)) return std::nullopt;
+                sources[i] = {t, member.weight.rows};
+            }
+            const auto layout = Projection::select(sources, tensor.weight.cols,
+                {.allow_tiles = tiles, .repack_fp8 = repack, .allow_raw = raw});
+            if (!layout) return std::nullopt;
+            if (part != parts[0]) return model::DensePlanes{};
+            return accept(*layout);
+        }
+        return std::nullopt;
+    };
+    if (auto qkv = stack({".attn_q.weight", ".attn_k.weight", ".attn_v.weight"}, true)) {
+        return *qkv;
+    }
+    if (auto gdn = stack({".attn_qkv_gate.weight", ".ssm_beta_alpha.weight"}, false)) {
+        return *gdn;
+    }
+    const Projection::Part single[] = {{&src, tensor.weight.rows}};
+    const auto layout = Projection::select(single, tensor.weight.cols,
+        {.allow_tiles = tiles, .allow_fp8 = allow_fp8, .repack_fp8 = repack});
+    return layout ? accept(*layout) : tensor.encoded(tiles);
+}
+
+inline bool has_merged_projection(const checkpoint::Bundle& bundle, std::string_view name) {
+    if (!name.ends_with(".weight")) return false;
+    name.remove_suffix(7);
+    const auto pos = name.rfind('.');
+    if (pos == std::string_view::npos) return false;
+    const auto part = name.substr(pos + 1);
+    const auto has = [&](const char* suffix) {
+        return bundle.contains(std::string(name.substr(0, pos + 1)) + suffix);
+    };
+    if (part == "attn_q" || part == "attn_k" || part == "attn_v") return has("attn_qkv.weight");
+    if (part == "attn_qkv" || part == "attn_gate") return has("attn_qkv_gate.weight");
+    if (part == "ssm_beta" || part == "ssm_alpha") return has("ssm_beta_alpha.weight");
+    if (part == "ffn_norm") return has("post_attention_norm.weight");
+    return false;
+}
+
+inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
+                                                     const FootprintProbeInput& in,
+                                                     const checkpoint::Bundle& bundle,
+                                                     ProjectionPolicy policy,
+                                                     bool allow_tiles = true) {
+    if (const auto* target = tensor.folded_linear()) {
+        return folded_layout(tensor, *target, in, bundle, policy);
+    }
+    const std::string_view name = tensor.src.name;
+    if (tensor.role == DenseRole::dense) {
+        if (tensor.src.source_container == weights::Container::gguf &&
+            has_merged_projection(bundle, name)) return {};
+        if (f32_vector(name)) return model::vector_planes<float>(tensor.src.numel());
+        if (router_matrix(name)) return model::vector_planes<uint16_t>(tensor.src.numel());
+        if (tensor.src.source_container == weights::Container::gguf && tensor.weight.rows &&
+            !tensor.floating()) {
+            return gguf_projection_layout(tensor, in, bundle, allow_tiles,
+                                          !policy.is_excluded_fp8_repack(name));
+        }
+    }
+    if (!tensor.floating() && tensor.src.source_container == weights::Container::safetensors) {
+        if (auto scaled = scaled_projection_layout(tensor, in, bundle, policy)) return *scaled;
+    }
+    if (tensor.role != DenseRole::dense || !tensor.floating()) {
+        return stacked_layout(tensor, in, allow_tiles);
+    }
+    if (tensor.src.source_container == weights::Container::safetensors) {
+        const bool stacked =
+            stack_float_rows(tensor, bundle, {".self_attn.q_proj.weight", ".self_attn.k_proj.weight",
+                                              ".self_attn.v_proj.weight"}) ||
+            stack_float_rows(tensor, bundle, {".linear_attn.in_proj_qkv.weight",
+                                              ".linear_attn.in_proj_z.weight",
+                                              ".linear_attn.in_proj_b.weight",
+                                              ".linear_attn.in_proj_a.weight"}) ||
+            stack_float_rows(tensor, bundle, {".linear_attn.in_proj_qkv.weight",
+                                              ".linear_attn.in_proj_z.weight"});
+        if (stacked) return tensor.weight.rows ? stacked_layout(tensor, in) : model::DensePlanes{};
+        if (stack_float_rows(tensor, bundle, {".linear_attn.in_proj_b.weight",
+                                              ".linear_attn.in_proj_a.weight"})) {
+            return tensor.weight.rows ? tensor.encoded() : model::DensePlanes{};
+        }
+    }
+    if (policy.is_bf16_projection(name)) return tensor.encoded();
+    return stacked_layout(tensor, in);
+}
+
+inline std::size_t s8tc_repacked_bytes(const checkpoint::TensorInfo& ti) {
+    return DenseTensor(ti, DenseRole::dense).tiled_bytes();
+}
+
+inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
+                                        weights::DenseFormat dense_fmt) {
+    DenseTensor tensor(ti, DenseRole::dense);
+    return tensor.stacked(dense_fmt, true).reserved_bytes();
+}
+
+inline bool is_host_scalar_scale_tensor(std::string_view name,
+                                        const checkpoint::TensorInfo& ti) noexcept {
+    if (!name.ends_with(".scale") && !name.ends_with(".weight_scale_2") &&
+        !name.ends_with(".weight_global_scale") && !name.ends_with(".mcg") &&
+        !name.ends_with(".mul1")) {
+        return false;
+    }
+    return ti.shape.empty() || (ti.shape.size() == 1u && ti.shape[0] == 1);
+}
+
+inline bool span_contains_exact(std::span<const std::string_view> list,
+                                std::string_view val) noexcept {
+    for (const std::string_view s : list) {
+        if (val == s) return true;
+    }
+    return false;
+}
+
+inline bool span_has_prefix(std::span<const std::string_view> list,
+                            std::string_view val) noexcept {
+    for (const std::string_view pfx : list) {
+        if (!pfx.empty() && val.starts_with(pfx)) return true;
+    }
+    return false;
+}
+
+inline bool span_has_substr(std::span<const std::string_view> list,
+                            std::string_view val) noexcept {
+    for (const std::string_view needle : list) {
+        if (!needle.empty() && val.find(needle) != std::string_view::npos) return true;
+    }
+    return false;
+}
+
+inline bool is_embed_tensor_name(std::string_view name,
+                                 const TensorNamingSchema& schema = {}) noexcept {
     const std::string_view stem = strip_tensor_weight_suffix(name);
-    if (stem.empty()) return false;
-    return stem == "token_embd" || stem == "tok_embeddings" || stem == "model.embed_tokens" ||
-           stem == "embed_tokens" || stem == "model.language_model.embed_tokens" ||
-           stem == "language_model.tok_embeddings" || stem == "language_model.embed_tokens";
+    return !stem.empty() && (span_contains_exact(schema.embed_stems, stem) ||
+                             span_contains_exact(k_default_embed_stems, stem));
 }
 
-inline bool is_head_tensor_name(std::string_view name) noexcept {
+inline bool is_head_tensor_name(std::string_view name,
+                                const TensorNamingSchema& schema = {}) noexcept {
     const std::string_view stem = strip_tensor_weight_suffix(name);
-    if (stem.empty()) return false;
-    return stem == "output" || stem == "lm_head" || stem == "model.lm_head" ||
-           stem == "model.language_model.lm_head" || stem == "language_model.output" ||
-           stem == "language_model.lm_head";
+    return !stem.empty() && (span_contains_exact(schema.head_stems, stem) ||
+                             span_contains_exact(k_default_head_stems, stem));
 }
 
-inline bool is_vision_tensor_name(std::string_view name) noexcept {
-    return name.starts_with("model.visual.") || name.starts_with("visual.") ||
-           name.starts_with("model.vision_tower.") || name.starts_with("model.vision_adapter.") ||
-           name.starts_with("model.vision_projection.") || name == "model.vision_projection" ||
-           name.starts_with("vision_tower.") || name.starts_with("vision_encoder.") ||
-           name.starts_with("vision_language_adapter.") || name.starts_with("patch_merger.") ||
-           name.starts_with("pre_mm_projector_norm.") || name.starts_with("v.") ||
-           name.starts_with("mm.");
+inline bool is_vision_tensor_name(std::string_view name,
+                                  const TensorNamingSchema& schema = {}) noexcept {
+    return span_has_prefix(schema.vision_prefixes, name) ||
+           span_has_prefix(k_default_vision_prefixes, name);
 }
 
-template <typename Pred = bool (*)(std::string_view) noexcept>
-inline bool bundle_has_vision_tensors(const std::filesystem::path& path,
-                                      Pred pred = &is_vision_tensor_name) noexcept {
+template <typename Pred>
+inline bool bundle_has_vision_tensors(const std::filesystem::path& path, Pred pred) noexcept {
     if (path.empty()) return false;
     std::error_code ec;
     if (!std::filesystem::exists(path, ec) || ec) return false;
     try {
         const checkpoint::Bundle bundle(path);
-        for (const std::string_view name : bundle.names()) {
-            if (pred(name)) return true;
+        for (const auto& tensor : bundle.tensors()) {
+            if (pred(std::string_view{tensor.name})) return true;
         }
     } catch (...) {
     }
     return false;
 }
 
-template <typename Pred = bool (*)(std::string_view) noexcept>
-inline std::optional<std::filesystem::path> scan_dir_for_mmproj_gguf(
-    const std::filesystem::path& dir, Pred pred = &is_vision_tensor_name) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (dir.empty() || !fs::is_directory(dir, ec) || ec) return std::nullopt;
-    std::vector<fs::path> matches;
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code f_ec;
-        if (!it->is_regular_file(f_ec) || f_ec) continue;
-        const std::string name = parse::ascii_lower(os::path_utf8(it->path().filename()));
-        if (name.find("mmproj") != std::string::npos && name.ends_with(".gguf")) {
-            matches.push_back(it->path());
-        }
-    }
-    auto rank = [](const fs::path& p) {
-        const std::string low = parse::ascii_lower(os::path_utf8(p.filename()));
-        if (low.find("bf16") != std::string::npos) return 0;
-        if (low.find("f16") != std::string::npos) return 1;
-        if (low.find("f32") != std::string::npos) return 2;
-        return 3;
-    };
-    std::sort(matches.begin(), matches.end(), [&](const auto& a, const auto& b) {
-        const int ra = rank(a);
-        const int rb = rank(b);
-        return ra != rb ? (ra < rb) : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
-    });
-    for (const auto& cand : matches) {
-        if (bundle_has_vision_tensors(cand, pred)) return cand;
-    }
-    return std::nullopt;
+inline bool is_drafter_tensor_name(std::string_view name,
+                                   const TensorNamingSchema& schema = {}) noexcept {
+    return span_has_prefix(schema.drafter_prefixes, name) ||
+           span_has_prefix(k_default_drafter_prefixes, name);
 }
 
-template <typename Pred = bool (*)(std::string_view) noexcept>
-inline std::optional<std::filesystem::path> find_mmproj_gguf(
-    const std::filesystem::path& model_path, Pred pred = &is_vision_tensor_name) {
-    namespace fs = std::filesystem;
-    if (model_path.empty()) return std::nullopt;
-    fs::path resolved = model_path;
-    try {
-        resolved = checkpoint::resolve_model_path(model_path);
-    } catch (...) {
-    }
-    std::error_code ec;
-    fs::path dir = fs::is_directory(resolved, ec) ? resolved : resolved.parent_path();
-    if (dir.empty()) dir = fs::path(".");
-    const fs::path canon = fs::weakly_canonical(dir, ec);
-    if (!ec && !canon.empty()) {
-        dir = canon;
-    } else {
-        ec.clear();
-        const fs::path abs = fs::absolute(dir, ec);
-        if (!ec && !abs.empty()) dir = abs.lexically_normal();
-    }
-    if (auto found = scan_dir_for_mmproj_gguf(dir, pred)) return found;
-    if (dir.has_parent_path() && dir.parent_path() != dir) {
-        if (auto found = scan_dir_for_mmproj_gguf(dir.parent_path(), pred)) return found;
-    }
-    return std::nullopt;
+inline bool is_host_table_tensor_name(std::string_view name,
+                                      const TensorNamingSchema& schema = {}) noexcept {
+    return span_has_substr(schema.host_table_markers, name) ||
+           span_has_substr(k_default_host_table_markers, name);
 }
 
-inline bool is_drafter_tensor_name(std::string_view name) noexcept {
-    return name.starts_with("mtp.") || name.starts_with("model.mtp.") ||
-           name.starts_with("language_model.mtp.") || name.starts_with("mtp_");
+inline int parse_layer_index_with_prefix(std::string_view name, std::string_view pfx) noexcept {
+    if (pfx.empty() || !name.starts_with(pfx)) return -1;
+    name.remove_prefix(pfx.size());
+    const auto dot = name.find('.');
+    if (dot == 0 || dot == std::string_view::npos || name.front() == '-') return -1;
+    int index = 0;
+    const auto* end = name.data() + dot;
+    const auto [ptr, error] = std::from_chars(name.data(), end, index);
+    return error == std::errc{} && ptr == end ? index : -1;
 }
 
-inline int parse_layer_index(std::string_view name) noexcept {
-    const std::string_view prefixes[] = {"blk.", "model.layers.", "model.language_model.layers.",
-                                         "layers."};
-    for (std::string_view pfx : prefixes) {
-        if (!name.starts_with(pfx)) continue;
-        std::size_t pos = pfx.size();
-        int val = 0;
-        bool any = false;
-        while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
-            val = val * 10 + (name[pos] - '0');
-            any = true;
-            ++pos;
-        }
-        if (any && pos < name.size() && name[pos] == '.') return val;
+inline int parse_layer_index(std::string_view name,
+                             const TensorNamingSchema& schema = {}) noexcept {
+    for (const std::string_view pfx : schema.layer_prefixes) {
+        if (const int idx = parse_layer_index_with_prefix(name, pfx); idx >= 0) return idx;
+    }
+    for (const std::string_view pfx : k_default_layer_prefixes) {
+        if (const int idx = parse_layer_index_with_prefix(name, pfx); idx >= 0) return idx;
     }
     return -1;
 }
@@ -323,315 +731,331 @@ inline bool is_embedded_mtp_layer_tensor(std::string_view name, int num_layers) 
     return parse_layer_index(name) >= num_layers;
 }
 
-inline bool is_moe_expert_tensor_name(std::string_view name) noexcept {
-    return name.find("_exps.weight") != std::string_view::npos ||
-           name.find(".mlp.experts.") != std::string_view::npos ||
-           name.find(".experts.") != std::string_view::npos;
+inline bool is_moe_expert_tensor_name(std::string_view name,
+                                      const TensorNamingSchema& schema = {}) noexcept {
+    return span_has_substr(schema.expert_markers, name) ||
+           span_has_substr(k_default_expert_markers, name);
 }
 
-constexpr bool supports_cpu_miss_compute_format(weights::ExpertFormat fmt,
-                                                weights::ExpertLayout layout) noexcept {
-    return fmt == weights::ExpertFormat::mxfp4 && layout == weights::ExpertLayout::row_major;
+inline bool is_moe_aux_meta_tensor(std::string_view name) noexcept {
+    return name.ends_with(".bias") || name.ends_with("_bias") || is_scale_tensor_name(name) ||
+           name.ends_with("_scale") || name.ends_with("_scale_inv") ||
+           name.ends_with("_scale_2") || name.ends_with("_amax") ||
+           name.ends_with("_denominator") || name.ends_with(".scales") || name.ends_with(".suh") ||
+           name.ends_with(".svh") || name.ends_with(".mcg") || name.ends_with(".mul1");
 }
 
-inline bool is_lowbit_gguf_storage(weights::Storage st) noexcept {
-    switch (st) {
-        case weights::Storage::q2_0:
-        case weights::Storage::q2_k:
-        case weights::Storage::q3_k:
-        case weights::Storage::q4_0:
-        case weights::Storage::q4_1:
-        case weights::Storage::q4_k:
-        case weights::Storage::q5_0:
-        case weights::Storage::q5_1:
-        case weights::Storage::q5_k:
-        case weights::Storage::q6_k:
-        case weights::Storage::iq1_s:
-        case weights::Storage::iq1_m:
-        case weights::Storage::iq2_xxs:
-        case weights::Storage::iq2_xs:
-        case weights::Storage::iq2_s:
-        case weights::Storage::iq3_xxs:
-        case weights::Storage::iq3_s:
-        case weights::Storage::iq4_xs:
-        case weights::Storage::iq4_nl:
-            return true;
-        default:
-            return false;
-    }
-}
-
-inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
-    return is_embed_tensor_name(name) || is_head_tensor_name(name) ||
-           name.find("ffn_gate_inp") != std::string_view::npos ||
-           name.find(".mlp.gate.") != std::string_view::npos ||
-           name.find("shared_expert_gate") != std::string_view::npos ||
-           name.starts_with("output_hc_") ||
-           name.find("hyper_connection_mixer") != std::string_view::npos;
-}
-
-inline std::size_t probe_external_drafter_bytes(const std::filesystem::path& drafter_path,
-                                                const gpu::Profile& profile,
-                                                int max_ctx_tokens = 0,
-                                                bool host_codebooks = false) noexcept {
-    if (drafter_path.empty()) return 0;
-    std::error_code ec;
-    if (!std::filesystem::exists(drafter_path, ec) || ec) return 0;
-    const weights::DenseFormat draft_fmt =
-        profile.precision.draft.value_or(profile.precision.dense == weights::DenseFormat::bf16
-                                             ? weights::DenseFormat::bf16
-                                             : weights::DenseFormat::int8);
+inline gpu::DrafterLayout probe_external_drafter_footprint(
+    const std::filesystem::path& drafter_path, const gpu::Profile& profile,
+    int target_vocab = 0,
+    dflash2::ShortlistMode mode = dflash2::ShortlistMode::compact_q4, int vocab_override = 0,
+    SidecarDrafter sidecar_drafter = nullptr) {
+    SEPPIA_CHECK(!drafter_path.empty(), "missing external drafter path");
+    const auto format = profile.precision.draft.value_or(
+        profile.precision.dense == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
+                                                              : weights::DenseFormat::int8);
+    gpu::DrafterLayout layout;
     if (dflash2::is_dflash2_checkpoint(drafter_path)) {
-        try {
-            const dflash2::Config cfg = dflash2::load_config(drafter_path);
-            return dflash2::estimate_dflash2_vram_bytes(cfg, draft_fmt, max_ctx_tokens,
-                                                        host_codebooks, 0);
-        } catch (...) {
-        }
+        const auto cfg = dflash2::load_config(drafter_path);
+        const auto sizes = dflash2::estimate_dflash2_runtime_footprint(
+            cfg, format, mode, vocab_override, target_vocab, profile.ctx.tokens);
+        layout.storage = {sizes.bytes, vram::sat_add(sizes.bytes, sizes.headroom_bytes)};
+        layout.neural_slot_bytes = sizes.neural_slot_bytes;
+        layout.max_neural_slots = sizes.max_neural_slots;
+        return layout;
     }
-    try {
-        const checkpoint::Bundle bundle(drafter_path);
-        std::size_t total = 0;
-        for (const std::string_view name : bundle.names()) {
-            if (is_embed_tensor_name(name) || is_head_tensor_name(name)) continue;
-            if (const checkpoint::TensorInfo* ti = bundle.find(name); ti != nullptr) {
-                total += storage_tensor_bytes(*ti, draft_fmt);
-            }
-        }
-        if (!bundle.names().empty()) return total;
-    } catch (...) {
+
+    const checkpoint::Bundle bundle(drafter_path);
+    SEPPIA_CHECK(!bundle.tensors().empty(), "external drafter has no tensors");
+    if (sidecar_drafter) layout.native = sidecar_drafter(bundle);
+    std::size_t total = 0;
+    for (const auto& tensor : bundle.tensors()) {
+        if (is_embed_tensor_name(tensor.name) || is_head_tensor_name(tensor.name)) continue;
+        total = checked::add(total, storage_tensor_bytes(tensor, format));
     }
-    if (std::filesystem::is_regular_file(drafter_path, ec) && !ec) {
-        return static_cast<std::size_t>(std::filesystem::file_size(drafter_path, ec));
-    }
-    if (std::filesystem::is_directory(drafter_path, ec) && !ec) {
-        std::size_t total = 0;
-        for (const auto& entry : std::filesystem::directory_iterator(drafter_path, ec)) {
-            if (ec) break;
-            if (entry.is_regular_file(ec) && !ec) {
-                const std::string ext = entry.path().extension().string();
-                if (ext == ".safetensors" || ext == ".gguf") {
-                    total += static_cast<std::size_t>(entry.file_size(ec));
-                }
-            }
-        }
-        return total;
-    }
-    return 0;
+    layout.storage = gpu::WorkingSet{total};
+    return layout;
 }
 
-inline std::size_t estimate_pruned_unembed_bytes(int vocab_rows, int hidden,
-                                                 weights::Storage head_storage,
-                                                 weights::DenseFormat dense_fmt,
-                                                 bool use_pruned_unembed) noexcept {
-    if (!use_pruned_unembed || vocab_rows <= 0 ||
-        !kernels::head::pruned::is_supported_cols(hidden)) {
-        return 0;
+struct StackedLayout {
+    model::DensePlanes operator()(DenseTensor& tensor, const FootprintProbeInput& in,
+                                  const checkpoint::Bundle&) const {
+        return stacked_layout(tensor, in);
     }
-    if (head_storage == weights::Storage::i16) return 0;
-    weights::DenseFormat eff_fmt = dense_fmt;
-    if (weights::is_float_storage(head_storage)) {
-        if (!kernels::head::pruned::supports_format(eff_fmt)) {
-            eff_fmt = weights::DenseFormat::bf16;
+};
+
+inline std::optional<weights::ExpertFormat> infer_moe_expert_format(
+    const checkpoint::TensorInfo& ti, const checkpoint::Bundle& bundle) {
+    const std::string_view name = ti.name;
+    if (ti.storage == weights::Storage::nvfp4_ggml) return weights::ExpertFormat::nvfp4;
+    if (name.starts_with("blk.")) return model::storage_to_expert(ti.storage);
+    if (ti.storage == weights::Storage::fp8_e4m3) {
+        return bundle.contains(std::string(name) + "_scale_inv")
+                   ? std::optional<weights::ExpertFormat>{weights::ExpertFormat::fp8_block}
+                   : std::nullopt;
+    }
+    if (ti.storage == weights::Storage::u8) {
+        const auto stem = strip_tensor_weight_suffix(name);
+        if (!stem.empty() && (bundle.contains(std::string(stem) + ".weight_scale_2") ||
+                              bundle.contains(std::string(stem) + ".weight_global_scale"))) {
+            return weights::ExpertFormat::nvfp4;
         }
-    } else {
-        const auto mapped = model::storage_to_dense(head_storage);
-        if (!mapped.has_value()) return 0;
-        eff_fmt = *mapped;
+        return std::nullopt;
     }
-    if (!kernels::head::pruned::supports_format(eff_fmt)) return 0;
-    return kernels::head::pruned::reserve_bytes(vocab_rows, hidden);
+    if (name.ends_with(".trellis") && ti.storage == weights::Storage::i16) {
+        const auto stem = strip_tensor_weight_suffix(name);
+        if (!stem.empty() && bundle.contains(std::string(stem) + ".mcg")) {
+            return weights::ExpertFormat::exl3;
+        }
+        return std::nullopt;
+    }
+    return model::storage_to_expert(ti.storage);
 }
 
+struct WordTablePolicy {
+    bool reload_tied_head = false;
+    bool native_host_only = false;
+    void (*host_table)(const checkpoint::Bundle&, const ModelConfig&, gpu::ModelFootprint&) = nullptr;
+};
+
+template <class SelectLayout = StackedLayout, class OpenAdapters = std::nullptr_t>
 inline gpu::ModelFootprint probe_standard_footprint(
-    const std::filesystem::path& model_path, const ModelConfig& cfg,
-    const gpu::Profile& profile,
-    std::span<const std::pair<std::filesystem::path, float>> loras,
-    const std::optional<std::filesystem::path>& vision_path = std::nullopt,
-    const std::optional<std::filesystem::path>& ple_path = std::nullopt,
-    const std::optional<std::filesystem::path>& drafter_path = std::nullopt,
-    bool has_drafter = false, bool use_pruned_unembed = true) {
+    const FootprintProbeInput& in, const TensorNamingSchema& schema = {},
+    checkpoint::Bundle* bundle_out = nullptr, SelectLayout select = {},
+    WordTablePolicy tables = {}, OpenAdapters open_adapters = {}) {
+    const ModelConfig& cfg = in.config;
+    const gpu::Profile& profile = in.profile;
     gpu::ModelFootprint fp{};
+    fp.num_layers = cfg.num_layers;
     if (cfg.is_mla()) {
         fill_mla_kv_footprints(cfg, fp, kv::Format::fp8, true);
     } else {
         fill_gqa_kv_footprints(cfg, fp, kv::Format::fp8, true);
     }
-    fp.lora_bytes = sum_lora_bytes(loras);
+
 
     const std::size_t hidden = static_cast<std::size_t>(std::max(1, cfg.hidden));
     const std::size_t vocab = static_cast<std::size_t>(std::max(1, cfg.vocab_size));
     const std::size_t prefill_chunk =
         static_cast<std::size_t>(std::max(1, profile.prefill_chunk_tokens));
     fp.decode_scratch_bytes = std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
-    fp.prefill_peak_bytes =
-        std::max<std::size_t>(std::size_t{128} << 20, prefill_chunk * hidden * 32u);
-    fp.graph_overhead_bytes = std::size_t{32} << 20;
-    fp.vmm_plane_overhead_per_layer_bytes = std::size_t{4} << 20;
+    fp.prefill = gpu::WorkingSet{
+        std::max<std::size_t>(std::size_t{128} << 20, prefill_chunk * hidden * 32u)};
     fp.bytes_per_slot_state = std::size_t{16} << 20;
 
     std::vector<std::filesystem::path> extras;
-    const bool has_ple_override = ple_path.has_value() && !ple_path->empty();
-    if (has_ple_override) extras.push_back(*ple_path);
+    extras.reserve(in.extra_weights.size() + 1u);
+    for (const std::filesystem::path& extra : in.extra_weights) {
+        if (!extra.empty()) extras.push_back(extra);
+    }
+    const bool has_ple_override = in.ple_path.has_value() && !in.ple_path->empty();
+    if (has_ple_override &&
+        std::find(extras.begin(), extras.end(), *in.ple_path) == extras.end()) {
+        extras.push_back(*in.ple_path);
+    }
 
-    if (model_path.empty()) {
+    if (in.model_path.empty()) {
+        SEPPIA_CHECK(in.loras.empty(), "LoRA requires a target checkpoint");
         fp.embed_bytes = vocab * hidden * sizeof(uint16_t);
         fp.lm_head_bytes = vocab * hidden * sizeof(uint16_t);
-        fp.pruned_unembed_bytes = estimate_pruned_unembed_bytes(
-            cfg.vocab_size, cfg.hidden, weights::Storage::bf16, profile.precision.dense,
-            use_pruned_unembed);
-        if (has_drafter && drafter_path.has_value() && !drafter_path->empty()) {
-            fp.drafter_bytes = probe_external_drafter_bytes(*drafter_path, profile);
+        if (in.use_pruned_unembed) {
+            const weights::Dense head{.rows = cfg.vocab_size, .cols = cfg.hidden};
+            fp.pruned_unembed_bytes = kernels::head::pruned::reserve_bytes(head, cfg.vocab_size);
         }
+        if (in.has_drafter && in.drafter_path.has_value() && !in.drafter_path->empty()) {
+            fp.drafter = probe_external_drafter_footprint(
+                *in.drafter_path, profile, cfg.vocab_size, dflash2::ShortlistMode::compact_q4,
+                in.drafter_vocab_override, schema.sidecar_drafter);
+        }
+        fp.drafter.unembed.rows = cfg.vocab_size;
+        fp.drafter.unembed.cols = cfg.hidden;
         return fp;
     }
 
-    checkpoint::Bundle bundle(model_path, extras,
+    checkpoint::Bundle bundle(in.model_path, extras,
                               checkpoint::BundleOptions{.allow_override = has_ple_override});
-    bool has_separate_head = false;
-    bool has_embed = false;
-    std::optional<weights::Storage> head_storage;
-    std::optional<weights::Storage> embed_storage;
-    std::size_t embed_raw = 0;
-    std::size_t embedded_drafter_bytes = 0;
-    std::vector<std::size_t> layer_expert_total(
-        static_cast<std::size_t>(std::max(0, cfg.num_layers)), 0);
+    std::optional<lora::Stack> adapters;
+    if (!in.loras.empty()) {
+        if constexpr (std::is_same_v<OpenAdapters, std::nullptr_t>) {
+            throw std::invalid_argument("target has no LoRA resolver");
+        } else {
+            adapters.emplace(open_adapters(bundle));
+        }
+    }
+    const auto* stack = adapters ? &*adapters : nullptr;
+    const auto measure = [&](DenseTensor& tensor) {
+        const auto planes = select(tensor, in, bundle);
+        fp.lora_stage_bytes = std::max(fp.lora_stage_bytes, tensor.fold_bytes);
+        return planes;
+    };
+    const checkpoint::TensorInfo* embed_source = nullptr;
+    weights::Dense selected_head{}, selected_embed{};
+    auto embed = Bump::measure();
+    auto head = Bump::measure();
+    auto dense = Bump::measure();
+    auto drafter = Bump::measure();
+    struct ExpertTensors {
+        std::size_t bytes = 0;
+        std::array<std::size_t, 6> planes{};
+    };
+    std::map<int, ExpertTensors> experts;
     bool has_moe_weight_tensor = false;
-    bool all_moe_mxfp4_row_major = true;
+    bool all_moe_cpu_miss_supported = true;
 
-    for (const std::string_view name : bundle.names()) {
-        const checkpoint::TensorInfo* ti = bundle.find(name);
-        if (ti == nullptr) continue;
-        if (name.find("per_layer_token_embd") != std::string_view::npos ||
-            name.find(".ple_embedding.") != std::string_view::npos) {
-            fp.aux_mmap_bytes += ti->bytes;
+    for (const auto& ti : bundle.tensors()) {
+        const std::string_view name = ti.name;
+        if (is_input_scale_tensor_name(name)) continue;
+        if (is_host_table_tensor_name(name, schema)) {
+            if (!tables.host_table) fp.aux_mmap_bytes = checked::add(fp.aux_mmap_bytes, ti.bytes);
             continue;
         }
-        if (is_vision_tensor_name(name)) {
-            fp.vision_bytes += math::align_up(ti->bytes, std::size_t{256});
+        if (is_vision_tensor_name(name, schema)) continue;
+        if (is_drafter_tensor_name(name, schema) ||
+            is_embedded_mtp_layer_tensor(name, cfg.num_layers)) {
+            drafter.alloc(ti.bytes);
             continue;
         }
-        if (is_drafter_tensor_name(name) || is_embedded_mtp_layer_tensor(name, cfg.num_layers)) {
-            embedded_drafter_bytes += math::align_up(ti->bytes, std::size_t{256});
+        const bool is_embed = is_embed_tensor_name(name, schema);
+        if (is_embed || is_head_tensor_name(name, schema)) {
+            if (is_host_scalar_scale_tensor(name, ti)) continue;
+            DenseTensor tensor(ti, is_embed ? DenseRole::embed : DenseRole::head, stack);
+            const auto planes = measure(tensor);
+            auto& selected = is_embed ? selected_embed : selected_head;
+            if (selected.rows == 0 && is_weight_payload_tensor_name(name)) {
+                if (is_embed) embed_source = &ti;
+                selected = tensor.weight;
+                const auto stem = strip_tensor_weight_suffix(name);
+                if (name.ends_with(".trellis") && !tensor.folded_linear()) {
+                    selected = model::exl3_dense_layout(bundle, stem, cfg.vocab_size, cfg.hidden);
+                } else if (selected.format != weights::DenseFormat::nvfp4 &&
+                           ti.storage == weights::Storage::u8 && !tensor.folded_linear() &&
+                           model::detect_nvfp4_dense(bundle, stem)) {
+                    selected.format = weights::DenseFormat::nvfp4;
+                    selected.cols = model::add_matrix_rows(selected.cols, selected.cols);
+                }
+            }
+            planes.bind(is_embed ? embed : head);
             continue;
         }
-        if (is_embed_tensor_name(name)) {
-            has_embed = true;
-            if (!embed_storage.has_value()) embed_storage = ti->storage;
-            embed_raw += math::align_up(ti->bytes, std::size_t{256});
-            continue;
-        }
-        if (is_head_tensor_name(name)) {
-            has_separate_head = true;
-            if (!head_storage.has_value()) head_storage = ti->storage;
-            fp.lm_head_bytes +=
-                math::align_up(std::max(ti->bytes, s8tc_repacked_bytes(*ti)), std::size_t{256});
-            continue;
-        }
-        if (cfg.experts > 0 && is_moe_expert_tensor_name(name)) {
-            const int l = parse_layer_index(name);
-            if (l >= 0 && static_cast<std::size_t>(l) < layer_expert_total.size()) {
-                layer_expert_total[static_cast<std::size_t>(l)] +=
-                    math::align_up(ti->bytes, std::size_t{256});
-                if (!name.ends_with(".bias") && !name.ends_with("_bias")) {
+        if (cfg.experts > 0 && is_moe_expert_tensor_name(name, schema)) {
+            int l = parse_layer_index(name, schema);
+            if (l >= 0 && !schema.safetensors_sublayer_to_layer.empty() &&
+                !name.starts_with("blk.") &&
+                static_cast<std::size_t>(l) < schema.safetensors_sublayer_to_layer.size()) {
+                l = schema.safetensors_sublayer_to_layer[static_cast<std::size_t>(l)];
+            }
+            if (l >= 0) {
+                auto& tensors = experts[l];
+                tensors.bytes = checked::add(tensors.bytes, ti.bytes);
+                if (name.starts_with("blk.") && !is_moe_aux_meta_tensor(name)) {
+                    const auto first = name.ends_with("ffn_down_exps.weight") ? 3 : 0;
+                    if (ti.storage == weights::Storage::nvfp4_ggml) {
+                        auto& codes = tensors.planes[first];
+                        auto& scales = tensors.planes[first + 1];
+                        const auto units = ti.numel();
+                        if (units % checked::mul(cfg.experts, 16)) {
+                            throw std::invalid_argument("incomplete NVFP4 expert plane");
+                        }
+                        codes = checked::add(codes, units / 2);
+                        scales = checked::add(scales, units / 16);
+                        tensors.planes[first + 2] = checked::mul(cfg.experts, sizeof(float));
+                    } else {
+                        auto& plane = tensors.planes[first];
+                        plane = checked::add(plane, ti.bytes);
+                    }
+                }
+                if (!is_moe_aux_meta_tensor(name)) {
                     has_moe_weight_tensor = true;
-                    const auto fmt = model::storage_to_expert(ti->storage);
+                    const auto fmt = infer_moe_expert_format(ti, bundle);
                     if (!fmt.has_value() ||
                         !supports_cpu_miss_compute_format(*fmt, weights::ExpertLayout::row_major)) {
-                        all_moe_mxfp4_row_major = false;
+                        all_moe_cpu_miss_supported = false;
                     }
                 }
-            }
-            continue;
-        }
-        fp.static_dense_bytes += storage_tensor_bytes(*ti, profile.precision.dense);
-        if (bundle.gguf() != nullptr && ti->shape.size() == 2 &&
-            !is_excluded_fp8_repack_tensor(name)) {
-            const bool is_float = ti->storage == weights::Storage::bf16 ||
-                                  ti->storage == weights::Storage::f16 ||
-                                  ti->storage == weights::Storage::f32;
-            const std::size_t cols =
-                ti->shape[0] > 0 ? static_cast<std::size_t>(ti->shape[0]) : 0u;
-            const std::size_t rows =
-                ti->shape[1] > 0 ? static_cast<std::size_t>(ti->shape[1]) : 0u;
-            if (!is_float && weights::can_repack_dense_to_fp8(ti->storage) && rows >= 32 &&
-                cols >= 16 && (cols % 16) == 0) {
-                fp.has_gguf_quant_dense = true;
-                if (is_lowbit_gguf_storage(ti->storage)) {
-                    fp.has_lowbit_gguf_dense = true;
-                    const std::size_t fp8_bytes =
-                        math::align_up(rows * cols, std::size_t{256}) +
-                        math::align_up(rows * sizeof(float), std::size_t{256});
-                    const std::size_t orig_bytes =
-                        storage_tensor_bytes(*ti, profile.precision.dense);
-                    if (fp8_bytes > orig_bytes) {
-                        fp.dense_fp8_repack_delta_bytes += (fp8_bytes - orig_bytes);
-                    }
-                }
+                continue;
             }
         }
+        if (is_host_scalar_scale_tensor(name, ti)) continue;
+        DenseTensor tensor(ti, DenseRole::dense, stack);
+        measure(tensor).bind(dense);
+        fp.has_gguf_quant_dense |= tensor.can_repack;
     }
 
-    if (has_separate_head) {
-        fp.embed_bytes = embed_raw;
-    } else if (has_embed) {
-        fp.embed_bytes = 0;
-        fp.lm_head_bytes = embed_raw;
+    fp.embed_bytes = embed.used_bytes();
+    fp.lm_head_bytes = head.used_bytes();
+    const auto factors = stack ? lora::factor_layout(*stack) : lora::FactorLayout{};
+    fp.static_dense_bytes = checked::add(dense.used_bytes(), factors.resident_bytes);
+    fp.lora_stage_bytes = std::max(fp.lora_stage_bytes, factors.stage_bytes);
+    if (tables.host_table) tables.host_table(bundle, cfg, fp);
+    if (embed_source && tables.native_host_only) {
+        const auto layout = model::host_embedding_layout(*embed_source, selected_embed.rows,
+                                                           selected_embed.cols);
+        fp.supports_embed_host = layout.has_value();
+        if (layout) fp.embed_host_payload_bytes = layout->bytes;
     }
-    const std::optional<weights::Storage> eff_head_storage =
-        has_separate_head ? head_storage : embed_storage;
-    if (eff_head_storage.has_value()) {
-        fp.pruned_unembed_bytes = estimate_pruned_unembed_bytes(
-            cfg.vocab_size, cfg.hidden, *eff_head_storage, profile.precision.dense,
-            use_pruned_unembed);
+    if (embed_source && !selected_head.rows) {
+        if (tables.reload_tied_head && selected_embed.format != weights::DenseFormat::exl3) {
+            DenseTensor tied(*embed_source, DenseRole::head, stack);
+            fp.lm_head_bytes = measure(tied).reserved_bytes();
+            selected_head = tied.weight;
+        } else {
+            fp.lm_head_bytes = fp.embed_bytes;
+            if (!tables.reload_tied_head) fp.embed_bytes = 0;
+            selected_head = selected_embed;
+        }
+    }
+    if (in.use_pruned_unembed) {
+        fp.pruned_unembed_bytes =
+            kernels::head::pruned::reserve_bytes(selected_head, cfg.vocab_size);
     }
 
-    if (fp.vision_bytes == 0) {
-        std::optional<std::filesystem::path> eff_vision = vision_path;
-        if ((!eff_vision.has_value() || eff_vision->empty()) && !model_path.empty()) {
-            eff_vision = find_mmproj_gguf(model_path);
-        }
-        if (eff_vision.has_value() && !eff_vision->empty()) {
-            std::error_code ec;
-            if (std::filesystem::is_regular_file(*eff_vision, ec) && !ec) {
-                fp.vision_bytes =
-                    static_cast<std::size_t>(std::filesystem::file_size(*eff_vision, ec));
-            }
-        }
-    }
-    if (fp.vision_bytes > 0) {
-        fp.vision_dynamic_peak_bytes = fp.vision_bytes + (std::size_t{128} << 20);
-    }
-    if (has_drafter) {
-        const std::size_t ext_drafter =
-            (drafter_path.has_value() && !drafter_path->empty())
-                ? probe_external_drafter_bytes(*drafter_path, profile)
-                : std::size_t{0};
-        if (ext_drafter > 0) {
-            fp.drafter_bytes = ext_drafter;
-        } else if (profile.drafter != draft::Kind::none &&
-                   profile.drafter != draft::Kind::suffix &&
+    if (in.has_drafter) {
+        const auto mode = selected_head.format == weights::DenseFormat::exl3
+                              ? dflash2::ShortlistMode::strips
+                              : dflash2::ShortlistMode::compact_q4;
+        if (in.drafter_path && !in.drafter_path->empty()) {
+            fp.drafter = probe_external_drafter_footprint(
+                *in.drafter_path, profile, cfg.vocab_size, mode, in.drafter_vocab_override,
+                schema.sidecar_drafter);
+        } else if (profile.drafter != draft::Kind::none && profile.drafter != draft::Kind::suffix &&
                    profile.drafter != draft::Kind::dflash2) {
-            fp.drafter_bytes = embedded_drafter_bytes;
+            fp.drafter.storage = gpu::WorkingSet{drafter.used_bytes()};
+            if (schema.native_drafter) fp.drafter.native = schema.native_drafter(bundle, cfg);
         }
+        auto& unembed = fp.drafter.unembed;
+        unembed = selected_head;
+        if (unembed.rows <= 0) unembed.rows = cfg.vocab_size;
+        if (unembed.cols <= 0) unembed.cols = cfg.hidden;
     }
 
     if (cfg.experts > 0) {
-        for (int l = 0; l < cfg.num_layers; ++l) {
-            const std::size_t layer_bytes = layer_expert_total[static_cast<std::size_t>(l)];
-            if (layer_bytes == 0) continue;
-            const std::size_t slab =
-                math::ceil_div(layer_bytes, static_cast<std::size_t>(cfg.experts));
+        for (const auto& [layer, tensors] : experts) {
+            if (tensors.bytes == 0) continue;
+            auto strides = tensors.planes;
+            const auto payload = checked::align_up(tensors.bytes, model::k_align_bytes);
+            const auto slab = checked::ceil_div(payload, cfg.experts);
+            for (auto& plane : strides) {
+                if (plane % cfg.experts) throw std::invalid_argument("incomplete expert plane");
+                plane /= cfg.experts;
+            }
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{
-                .layer = l,
+                .layer = layer,
                 .experts = cfg.experts,
                 .top_k = cfg.top_k,
                 .expert_slab_bytes = slab,
                 .size_class_id = 0,
+                .plane_strides = strides,
             });
         }
         fp.supports_cpu_miss_compute =
-            has_moe_weight_tensor && all_moe_mxfp4_row_major && !fp.moe_layers.empty();
+            has_moe_weight_tensor && all_moe_cpu_miss_supported && !fp.moe_layers.empty();
+        if (fp.supports_cpu_miss_compute) {
+            fp.measure_hybrid_stage_bytes = measure_spill_hybrid_stage_bytes;
+        }
+    }
+
+    if (bundle_out != nullptr) {
+        *bundle_out = std::move(bundle);
     }
     return fp;
 }

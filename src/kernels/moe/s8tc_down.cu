@@ -133,8 +133,8 @@ __global__ void __launch_bounds__(
 moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
                                 const uint32_t* __restrict__ inter_qs,
                                 const float2* __restrict__ inter_ds, const float* __restrict__ wts,
-                                const uint8_t* __restrict__ w, int hidden, int inter,
-                                float* __restrict__ part_f32) {
+                                const uint8_t* __restrict__ w, const float* __restrict__ wfactor,
+                                int hidden, int inter, float* __restrict__ part_f32) {
     static_assert(MaxBT == 1 || MaxBT == 2);
     static_assert(Warps == 4 || Warps == 8);
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
@@ -142,6 +142,7 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
 
     __shared__ int s_slot[MaxBT * 8];
     __shared__ float s_tw[MaxBT * 8];
+    __shared__ float s_wf;
 
     const int tile_cta = static_cast<int>(blockIdx.x);
     const int u = static_cast<int>(blockIdx.y);
@@ -160,6 +161,8 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
     const int start = pdl_load_gpu_relaxed_i32(&wl->exp_start[u]);
 
     const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) s_wf = expert_factor(wfactor, e);
+    __syncthreads();
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const int gid = lane >> 2;
@@ -181,7 +184,7 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
         if (tid < m_chunk) {
             const int sl = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[start + chunk + tid]);
             s_slot[tid] = sl;
-            s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl);
+            s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl) * s_wf;
         }
         __syncthreads();
 
@@ -284,11 +287,11 @@ s8tc_down_reduce_kernel(const float* __restrict__ part_f32, const int32_t* __res
 template <ExpertFormat k_fmt, bool SplitU, bool SplitK, l2::Evict E>
 __global__ void __launch_bounds__(SplitK ? 512 : 256, SplitK ? 1 : 2)
 moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __restrict__ idx,
-                        const float* __restrict__ wts, const uint8_t* __restrict__ w, int hidden,
-                        int inter, int top_k, const float* __restrict__ conv_w,
-                        float* __restrict__ conv_state, float* __restrict__ out,
-                        float* __restrict__ conv_hist, float* __restrict__ split_partial,
-                        uint32_t* __restrict__ split_counters) {
+                        const float* __restrict__ wts, const uint8_t* __restrict__ w,
+                        const float* __restrict__ wfactor, int hidden, int inter, int top_k,
+                        const float* __restrict__ conv_w, float* __restrict__ conv_state,
+                        float* __restrict__ out, float* __restrict__ conv_hist,
+                        float* __restrict__ split_partial, uint32_t* __restrict__ split_counters) {
     static_assert(!(SplitK && SplitU));
     constexpr int k_warps = SplitK ? 16 : 8;
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
@@ -308,7 +311,8 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
     const int tile = static_cast<int>(blockIdx.x);
     const int sp = SplitU ? static_cast<int>(blockIdx.y) : 0;
     const int n_sb = inter >> 8;
-    const int n_blks = inter >> 5;
+    constexpr int k_tile_sb = k_moe_s8tc_k_tile_cols >> 8;
+    const int tile_sb_cap = (n_sb < k_tile_sb) ? n_sb : k_tile_sb;
 
     pdl_wait();
     if (warp == 0) {
@@ -333,9 +337,8 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
         const int sb_mid = (n_sb + 1) >> 1;
         const int sb_begin = (kw == 0) ? 0 : sb_mid;
         const int sb_end = (kw == 0) ? sb_mid : n_sb;
-        const int blk_begin = sb_begin * 8;
-        const int blk_cnt = (sb_end - sb_begin) * 8;
-        const std::size_t warp_blks = static_cast<std::size_t>(sb_mid) * 8u;
+        const int split_tile_sb = (sb_mid < k_tile_sb) ? sb_mid : k_tile_sb;
+        const std::size_t warp_blks = static_cast<std::size_t>(split_tile_sb) * 8u;
         const std::size_t warp_q_bytes = warp_blks * 40u;
         uint8_t* w_smem = dyn_smem + static_cast<std::size_t>(warp) * warp_q_bytes;
         auto* w_qs = reinterpret_cast<uint32_t*>(w_smem);
@@ -346,28 +349,35 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
             const int exp_id = uexp[eu];
             if (exp_id >= 0) {
                 const uint16_t* a_row = act_bf16 + static_cast<std::size_t>(eu) * inter;
-                for (int lb = gid; lb < blk_cnt; lb += 8) {
-                    quantize_block32_q8(a_row + (blk_begin + lb) * 32, gth, gmask,
-                                        w_qs + static_cast<std::size_t>(lb) * 8u, w_ds + lb);
-                }
-                __syncwarp();
-
-                auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
-                    if (gid == 0) {
-                        const std::size_t off = static_cast<std::size_t>(blk - blk_begin) * 8u;
-                        b0 = w_qs[off + gth];
-                        b1 = w_qs[off + 4 + gth];
-                    }
-                };
-                auto load_ds = [&](int blk, float2& xd0, float2&) { xd0 = w_ds[blk - blk_begin]; };
-
                 const uint8_t* w_e =
                     w + (static_cast<std::size_t>(exp_id) * exp_strips + tile) * strip_bytes;
 #pragma unroll 1
-                for (int sb = sb_begin; sb < sb_end; ++sb) {
-                    s8tc_mma_tile_sb<k_fmt, true, E>(
-                        w_e + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
-                        load_ds, acc);
+                for (int sb0 = sb_begin; sb0 < sb_end; sb0 += split_tile_sb) {
+                    const int cur_end = (sb0 + split_tile_sb < sb_end) ? (sb0 + split_tile_sb) : sb_end;
+                    const int blk0 = sb0 * 8;
+                    const int blk_cnt = (cur_end - sb0) * 8;
+                    for (int lb = gid; lb < blk_cnt; lb += 8) {
+                        quantize_block32_q8(a_row + (blk0 + lb) * 32, gth, gmask,
+                                            w_qs + static_cast<std::size_t>(lb) * 8u, w_ds + lb);
+                    }
+                    __syncwarp();
+
+                    auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
+                        if (gid == 0) {
+                            const std::size_t off = static_cast<std::size_t>(blk - blk0) * 8u;
+                            b0 = w_qs[off + gth];
+                            b1 = w_qs[off + 4 + gth];
+                        }
+                    };
+                    auto load_ds = [&](int blk, float2& xd0, float2&) { xd0 = w_ds[blk - blk0]; };
+
+#pragma unroll 1
+                    for (int sb = sb0; sb < cur_end; ++sb) {
+                        s8tc_mma_tile_sb<k_fmt, true, E>(
+                            w_e + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid,
+                            load_b, load_ds, acc);
+                    }
+                    __syncwarp();
                 }
             }
         }
@@ -381,8 +391,9 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
 #pragma unroll
             for (int e_idx = 0; e_idx < 8; ++e_idx) {
                 if (e_idx < top_k && uexp[e_idx] >= 0) {
+                    const float wf = expert_factor(wfactor, uexp[e_idx]);
                     const float dot =
-                        __fadd_rn(wred[2 * e_idx][0][tid], wred[2 * e_idx + 1][0][tid]);
+                        __fadd_rn(wred[2 * e_idx][0][tid], wred[2 * e_idx + 1][0][tid]) * wf;
                     s = __fadd_rn(s, __fmul_rn(swts[e_idx], round_bf16(dot)));
                 }
             }
@@ -396,10 +407,11 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
 
     const int u_start = warp + sp * k_warps;
     const int u_step = SplitU ? (2 * k_warps) : k_warps;
-    const std::size_t warp_q_bytes = static_cast<std::size_t>(n_blks) * 40u;
+    const std::size_t warp_blks = static_cast<std::size_t>(tile_sb_cap) * 8u;
+    const std::size_t warp_q_bytes = warp_blks * 40u;
     uint8_t* w_smem = dyn_smem + static_cast<std::size_t>(warp) * warp_q_bytes;
     auto* w_qs = reinterpret_cast<uint32_t*>(w_smem);
-    auto* w_ds = reinterpret_cast<float2*>(w_smem + static_cast<std::size_t>(n_blks) * 32u);
+    auto* w_ds = reinterpret_cast<float2*>(w_smem + warp_blks * 32u);
 
     float out_r0 = 0.0f;
     float out_r1 = 0.0f;
@@ -408,29 +420,41 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
         const int exp_id = uexp[u];
         if (exp_id < 0) continue;
         const uint16_t* a_row = act_bf16 + static_cast<std::size_t>(u) * inter;
-        for (int b = gid; b < n_blks; b += 8) {
-            quantize_block32_q8(a_row + b * 32, gth, gmask,
-                                w_qs + static_cast<std::size_t>(b) * 8u, w_ds + b);
-        }
-        __syncwarp();
-
-        auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
-            if (gid == 0) {
-                const std::size_t off = static_cast<std::size_t>(blk) * 8u;
-                b0 = w_qs[off + gth];
-                b1 = w_qs[off + 4 + gth];
-            }
-        };
-        auto load_ds = [&](int blk, float2& xd0, float2&) { xd0 = w_ds[blk]; };
-
         const uint8_t* w_e =
             w + (static_cast<std::size_t>(exp_id) * exp_strips + tile) * strip_bytes;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        s8tc_mma_strip<k_fmt, true, E>(w_e, 0, 1, n_sb, lane, gid, load_b, load_ds, acc);
+#pragma unroll 1
+        for (int sb0 = 0; sb0 < n_sb; sb0 += tile_sb_cap) {
+            const int cur_end = (sb0 + tile_sb_cap < n_sb) ? (sb0 + tile_sb_cap) : n_sb;
+            const int blk0 = sb0 * 8;
+            const int blk_cnt = (cur_end - sb0) * 8;
+            for (int lb = gid; lb < blk_cnt; lb += 8) {
+                quantize_block32_q8(a_row + (blk0 + lb) * 32, gth, gmask,
+                                    w_qs + static_cast<std::size_t>(lb) * 8u, w_ds + lb);
+            }
+            __syncwarp();
+
+            auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
+                if (gid == 0) {
+                    const std::size_t off = static_cast<std::size_t>(blk - blk0) * 8u;
+                    b0 = w_qs[off + gth];
+                    b1 = w_qs[off + 4 + gth];
+                }
+            };
+            auto load_ds = [&](int blk, float2& xd0, float2&) { xd0 = w_ds[blk - blk0]; };
+
+#pragma unroll 1
+            for (int sb = sb0; sb < cur_end; ++sb) {
+                s8tc_mma_tile_sb<k_fmt, true, E>(w_e + static_cast<std::size_t>(sb) * k_tile_bytes,
+                                                 sb, lane, gid, load_b, load_ds, acc);
+            }
+            __syncwarp();
+        }
         if (gth == 0) {
             const float wt = swts[u];
-            out_r0 = __fadd_rn(out_r0, __fmul_rn(wt, round_bf16(acc[0])));
-            out_r1 = __fadd_rn(out_r1, __fmul_rn(wt, round_bf16(acc[2])));
+            const float wf = expert_factor(wfactor, exp_id);
+            out_r0 = __fadd_rn(out_r0, __fmul_rn(wt, round_bf16(acc[0] * wf)));
+            out_r1 = __fadd_rn(out_r1, __fmul_rn(wt, round_bf16(acc[2] * wf)));
         }
         __syncwarp();
     }
@@ -452,8 +476,9 @@ __global__ void __launch_bounds__(128, 8)
 moe_down_shared_s8tc_kernel(const S8tcWorklist* __restrict__ wl,
                             const uint32_t* __restrict__ inter_qs,
                             const float2* __restrict__ inter_ds, const float* __restrict__ wts,
-                            const uint8_t* __restrict__ w, int m, int hidden, int inter,
-                            float* __restrict__ part_f32, const uint32_t* __restrict__ sh_inter_qs,
+                            const uint8_t* __restrict__ w, const float* __restrict__ wfactor, int m,
+                            int hidden, int inter, float* __restrict__ part_f32,
+                            const uint32_t* __restrict__ sh_inter_qs,
                             const float2* __restrict__ sh_inter_ds,
                             const uint8_t* __restrict__ sh_down_qs,
                             const uint16_t* __restrict__ sh_down_ds, int shared_inter,
@@ -565,7 +590,7 @@ moe_down_shared_s8tc_kernel(const S8tcWorklist* __restrict__ wl,
         if (tid < m_chunk) {
             const int sl = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[start + chunk + tid]);
             s_slot[tid] = sl;
-            s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl);
+            s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl) * expert_factor(wfactor, e);
         }
         __syncthreads();
 
@@ -597,8 +622,9 @@ moe_down_shared_s8tc_kernel(const S8tcWorklist* __restrict__ wl,
 
 template <ExpertFormat k_fmt>
 void launch_down_s8tc_shared_fmt(const S8tcScratch& s, int m, const float* wts, const uint8_t* w,
-                                 const SharedExpert& shared, const LaunchPolicy& policy,
-                                 const Shape& shape, cudaStream_t stream) {
+                                 const float* wfactor, const SharedExpert& shared,
+                                 const LaunchPolicy& policy, const Shape& shape,
+                                 cudaStream_t stream) {
     const int max_active = std::min(m * shape.top_k, shape.experts);
     constexpr int k_warps = 4;
     constexpr int k_rows_per_cta = k_warps * 16;
@@ -610,7 +636,7 @@ void launch_down_s8tc_shared_fmt(const S8tcScratch& s, int m, const float* wts, 
     dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
         constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
         CUDA_CHECK(pdl_launch(moe_down_shared_s8tc_kernel<k_fmt, k_ev>, grid, dim3(k_warps * 32), 0,
-                              stream, policy.pdl, s.wl, s.inter_qs, s.inter_ds, wts, w, m,
+                              stream, policy.pdl, s.wl, s.inter_qs, s.inter_ds, wts, w, wfactor, m,
                               shape.hidden, shape.inter, s.part_f32, s.sh_inter_qs, s.sh_inter_ds,
                               sh_down_qs, sh_down_ds, shared.inter(), sh_out_bf16));
     });
@@ -618,8 +644,8 @@ void launch_down_s8tc_shared_fmt(const S8tcScratch& s, int m, const float* wts, 
 
 template <ExpertFormat k_fmt>
 void launch_down_s8tc_slots_fmt(const S8tcScratch& s, int m, const float* wts, const uint8_t* w,
-                                const LaunchPolicy& policy, const Shape& shape,
-                                cudaStream_t stream) {
+                                const float* wfactor, const LaunchPolicy& policy,
+                                const Shape& shape, cudaStream_t stream) {
     const int max_active = std::min(m * shape.top_k, shape.experts);
     constexpr int k_warps = 4;
     constexpr int k_rows_per_cta = k_warps * 16;
@@ -630,11 +656,13 @@ void launch_down_s8tc_slots_fmt(const S8tcScratch& s, int m, const float* wts, c
         if (m > 8) {
             CUDA_CHECK(pdl_launch(moe_down_s8tc_persistent_kernel<k_fmt, 2, k_warps, k_ev>, grid,
                                   dim3(k_warps * 32), 0, stream, policy.pdl, s.wl, s.inter_qs,
-                                  s.inter_ds, wts, w, shape.hidden, shape.inter, s.part_f32));
+                                  s.inter_ds, wts, w, wfactor, shape.hidden, shape.inter,
+                                  s.part_f32));
         } else {
             CUDA_CHECK(pdl_launch(moe_down_s8tc_persistent_kernel<k_fmt, 1, k_warps, k_ev>, grid,
                                   dim3(k_warps * 32), 0, stream, policy.pdl, s.wl, s.inter_qs,
-                                  s.inter_ds, wts, w, shape.hidden, shape.inter, s.part_f32));
+                                  s.inter_ds, wts, w, wfactor, shape.hidden, shape.inter,
+                                  s.part_f32));
         }
     });
 }
@@ -656,10 +684,11 @@ void launch_down_reduce(const float* part_f32, const int32_t* idx, int m, const 
 
 template <ExpertFormat k_fmt>
 void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
-                          const uint8_t* w, const float* conv_w, float* conv_state, float* out_f32,
-                          float* conv_hist_f32, const uint64_t* active_tree_mask,
-                          const Workspace& ws, const LaunchPolicy& policy, bool use_tree,
-                          const Shape& shape, cudaStream_t stream) {
+                          const uint8_t* w, const float* wfactor, const float* conv_w,
+                          float* conv_state, float* out_f32, float* conv_hist_f32,
+                          const uint64_t* active_tree_mask, const Workspace& ws,
+                          const LaunchPolicy& policy, bool use_tree, const Shape& shape,
+                          cudaStream_t stream) {
     if (m == 1) {
         const int n_tiles = down_tiles(shape.hidden);
         const std::size_t split_u_bytes = decode_split_u_bytes(shape.hidden);
@@ -668,7 +697,8 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
         const int eff_sms = policy.sms > 0 ? policy.sms : 128;
         const bool split_u = (shape.top_k > 8) && (n_tiles < eff_sms * 2) && has_cnt &&
                              (ws.scratch != nullptr) && (ws.scratch_bytes >= split_u_bytes);
-        const std::size_t dyn_smem = 8u * static_cast<std::size_t>(shape.inter >> 5) * 40u;
+        const int tile_blks = std::min(shape.inter, k_moe_s8tc_k_tile_cols) >> 5;
+        const std::size_t dyn_smem = 8u * static_cast<std::size_t>(tile_blks) * 40u;
         float* split_p = split_u ? static_cast<float*>(ws.scratch) : nullptr;
         dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
             constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
@@ -676,14 +706,14 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
                 constexpr auto k_fn = moe_down_s8tc_m1_kernel<k_fmt, true, false, k_ev>;
                 if (dyn_smem > 0) set_dynamic_smem_once(k_fn, dyn_smem, true);
                 CUDA_CHECK(pdl_launch(k_fn, dim3(static_cast<unsigned>(n_tiles), 2u), dim3(256),
-                                      dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w,
+                                      dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w, wfactor,
                                       shape.hidden, shape.inter, shape.top_k, conv_w, conv_state,
                                       out_f32, conv_hist_f32, split_p, ws.counters));
             } else {
                 constexpr auto k_fn = moe_down_s8tc_m1_kernel<k_fmt, false, false, k_ev>;
                 if (dyn_smem > 0) set_dynamic_smem_once(k_fn, dyn_smem, true);
                 CUDA_CHECK(pdl_launch(k_fn, dim3(static_cast<unsigned>(n_tiles), 1u), dim3(256),
-                                      dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w,
+                                      dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w, wfactor,
                                       shape.hidden, shape.inter, shape.top_k, conv_w, conv_state,
                                       out_f32, conv_hist_f32, split_p, ws.counters));
             }
@@ -697,7 +727,7 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
     CUDA_CHECK(pdl_launch(s8tc_prep_down_kernel, dim3(qgrid), dim3(256), 0, stream, policy.pdl,
                           act_bf16, idx, m, shape.inter, shape.top_k, s.inter_qs, s.inter_ds,
                           s.wl));
-    launch_down_s8tc_slots_fmt<k_fmt>(s, m, wts, w, policy, shape, stream);
+    launch_down_s8tc_slots_fmt<k_fmt>(s, m, wts, w, wfactor, policy, shape, stream);
     launch_down_reduce(s.part_f32, idx, m, conv_w, conv_state, out_f32, conv_hist_f32,
                        active_tree_mask, policy, use_tree, shape, stream);
 }
@@ -775,9 +805,10 @@ const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* id
     dispatch_moe_s8tc_fmt(expert.w2_format, [&](auto fmt_tag) {
         constexpr auto fmt = std::decay_t<decltype(fmt_tag)>::value;
         if (shared != nullptr) {
-            launch_down_s8tc_shared_fmt<fmt>(s, m, wts, w2, *shared, policy, shape, stream);
+            launch_down_s8tc_shared_fmt<fmt>(s, m, wts, w2, expert.w2_factor, *shared, policy,
+                                             shape, stream);
         } else {
-            launch_down_s8tc_slots_fmt<fmt>(s, m, wts, w2, policy, shape, stream);
+            launch_down_s8tc_slots_fmt<fmt>(s, m, wts, w2, expert.w2_factor, policy, shape, stream);
         }
     });
     return s.part_f32;
@@ -819,15 +850,24 @@ void down_s8tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
     SEPPIA_CHECK(supports_moe_s8tc(expert.w2_format, shape.hidden, shape.inter),
                  "moe::down(s8tc): unsupported format or shape");
-    SEPPIA_CHECK(m * shape.top_k <= k_s8tc_m1_max_slots, "moe::down(s8tc): m * top_k exceeds 64");
+    SEPPIA_CHECK(shape.top_k <= k_s8tc_m1_max_slots, "moe::down(s8tc): top_k exceeds 64");
+    SEPPIA_CHECK(conv_w == nullptr || m * shape.top_k <= k_s8tc_m1_max_slots,
+                 "moe::down(s8tc): conv_w requires m * top_k <= 64");
     const auto* w = static_cast<const uint8_t*>(expert.w2);
-    const bool use_tree = tree_mask != nullptr && m > 1;
-    const uint64_t* active_tree = use_tree ? tree_mask : nullptr;
-    dispatch_moe_s8tc_fmt(expert.w2_format, [&](auto fmt_tag) {
-        launch_down_s8tc_fmt<std::decay_t<decltype(fmt_tag)>::value>(
-            act_bf16, m, idx, wts, w, conv_w, conv_state, out_f32, conv_hist_f32, active_tree, ws,
-            policy, use_tree, shape, stream);
-    });
+    const int max_m_chunk = std::max(1, k_s8tc_m1_max_slots / shape.top_k);
+    for (int m0 = 0; m0 < m; m0 += max_m_chunk) {
+        const int mc = std::min(max_m_chunk, m - m0);
+        const std::size_t slot_off = static_cast<std::size_t>(m0) * shape.top_k;
+        const bool use_tree = tree_mask != nullptr && mc > 1;
+        const uint64_t* active_tree = use_tree ? tree_mask : nullptr;
+        dispatch_moe_s8tc_fmt(expert.w2_format, [&](auto fmt_tag) {
+            launch_down_s8tc_fmt<std::decay_t<decltype(fmt_tag)>::value>(
+                act_bf16 + slot_off * shape.inter, mc, idx + slot_off, wts + slot_off, w,
+                expert.w2_factor, conv_w, conv_state,
+                out_f32 + static_cast<std::size_t>(m0) * shape.hidden, conv_hist_f32, active_tree,
+                ws, policy, use_tree, shape, stream);
+        });
+    }
 }
 
 }  // namespace detail

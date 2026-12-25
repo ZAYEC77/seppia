@@ -2,6 +2,7 @@
 
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -338,87 +339,98 @@ void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spe
     }
 }
 
-std::size_t Inkling2Runtime::measure_wide_scratch(int max_t) {
+std::size_t Inkling2Runtime::measure_wide_scratch(int max_t, const WideVerifyRuntime& probe) {
     nn::Ctx m = nn::Ctx::measure();
     const std::vector<ChunkImageSpan> empty_imgs;
     uint16_t* taps_ptr = nullptr;
     uint16_t* xf_ptr = nullptr;
-    run_chunk_pass(m, max_t, max_t, 1, cfg_.enable_spec, empty_imgs, {}, nullptr, &wide_, taps_ptr,
+    run_chunk_pass(m, max_t, max_t, 1, cfg_.enable_spec, empty_imgs, {}, nullptr, &probe, taps_ptr,
                    xf_ptr);
     return math::align_up(m.total_bytes(), k_wide_align_bytes);
 }
 
-bool Inkling2Runtime::ensure_wide_verify(Stream s) {
-    if (wide_.initialized) return wide_.max_tokens > 0;
-    wide_.initialized = true;
-    wide_.is_sealed = kv::is_sealed(state_->kv_format);
+bool init_wide_verify_runtime(
+    WideVerifyRuntime& wide, int chunk_cap, bool is_sealed, std::size_t vram_floor_bytes, Stream s,
+    const std::function<std::size_t(int, const WideVerifyRuntime&)>& measure_scratch,
+    const std::function<void(WideVerifyRuntime&, Stream)>& bind_block_tables) {
+    if (wide.initialized) return wide.max_tokens > 0;
+    const std::size_t avail_bytes = cuda::available_vram_above_floor(-1, vram_floor_bytes);
 
-    const int chunk_cap =
-        std::min(draft::k_suffix_wide_max_tokens + 1, scratch_->max_prefill_chunk);
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-
-    int chosen_t = 0;
-    std::size_t chosen_scratch = 0;
-    std::size_t chosen_total = 0;
     for (int cand : {128, 64, 32, 16}) {
         if (cand > chunk_cap) continue;
-        const std::size_t sc_bytes = measure_wide_scratch(cand);
+        WideVerifyRuntime next{};
+        next.is_sealed = is_sealed;
+        const std::size_t sc_bytes = measure_scratch(cand, next);
         Bump b = Bump::measure();
-        WideVerifyRuntime probe{};
-        layout_wide_buffers(b, cand, sc_bytes, wide_.is_sealed, probe);
+        layout_wide_buffers(b, cand, sc_bytes, is_sealed, next);
         const std::size_t need = b.used_bytes(k_wide_align_bytes);
-        if (free_bytes >= need + k_wide_headroom_bytes) {
-            chosen_t = cand;
-            chosen_scratch = sc_bytes;
-            chosen_total = need;
-            break;
+        if (avail_bytes < vram::sat_add(need, k_wide_headroom_bytes)) continue;
+
+        try {
+            next.max_tokens = cand;
+            next.dev_buf = cuda::DeviceBuffer(need);
+        } catch (const admission::Exhausted&) {
+            continue;
         }
+        CUDA_CHECK(cudaMemsetAsync(next.dev_buf.data(), 0, need, s));
+
+        Bump bd = Bump::over(next.dev_buf.data(), need);
+        layout_wide_buffers(bd, cand, sc_bytes, is_sealed, next);
+        SEPPIA_CHECK(
+            static_cast<std::size_t>(reinterpret_cast<const std::byte*>(next.ring_k_base) -
+                                     static_cast<const std::byte*>(next.dev_buf.data())) >=
+                static_cast<std::size_t>(k_window) * k_kv_dim * sizeof(uint16_t),
+            "inkling2::ensure_wide_verify: ring_k prefix too small for ring_update");
+
+        bind_block_tables(next, s);
+
+        const std::size_t host_bytes =
+            math::align_up(static_cast<std::size_t>(cand) * sizeof(int32_t), k_wide_align_bytes);
+        auto pin = cuda::try_pin(host_bytes);
+        if (!pin) {
+            perf::state().note("unpinned_host",
+                               "inkling2: wide verify host results fell back to pageable");
+        }
+        next.host_buf = pin ? std::move(*pin) : cuda::PinnedHost::unpinned(host_bytes);
+        next.results_host = reinterpret_cast<int32_t*>(next.host_buf.data());
+        next.initialized = true;
+        wide = std::move(next);
+        return true;
     }
 
-    if (chosen_t == 0) {
-        perf::state().note("wide_verify_oom",
-                           "inkling2: insufficient free VRAM for wide suffix verify buffers");
-        wide_.max_tokens = 0;
-        return false;
-    }
+    perf::state().note("wide_verify_oom",
+                       "inkling2: insufficient free VRAM for wide suffix verify buffers");
+    wide = {};
+    wide.initialized = true;
+    wide.is_sealed = is_sealed;
+    return false;
+}
 
-    wide_.max_tokens = chosen_t;
-    wide_.dev_buf = cuda::DeviceBuffer(chosen_total);
-    CUDA_CHECK(cudaMemsetAsync(wide_.dev_buf.data(), 0, chosen_total, s));
-
-    Bump bd = Bump::over(wide_.dev_buf.data(), chosen_total);
-    layout_wide_buffers(bd, chosen_t, chosen_scratch, wide_.is_sealed, wide_);
-    SEPPIA_CHECK(
-        static_cast<std::size_t>(reinterpret_cast<const std::byte*>(wide_.ring_k_base) -
-                                 static_cast<const std::byte*>(wide_.dev_buf.data())) >=
-            static_cast<std::size_t>(k_window) * k_kv_dim * sizeof(uint16_t),
-        "inkling2::ensure_wide_verify: ring_k prefix too small for ring_update");
-
-    const std::size_t max_ptrs = count_block_ptrs_per_set();
-    std::vector<const float*> host_ptrs;
-    host_ptrs.reserve(max_ptrs);
-    {
-        nn::Ctx c = nn::Ctx::over(wide_.scratch_base, wide_.scratch_bytes, nullptr);
-        const ResidualBlocks rb = alloc_residual_blocks(c, chosen_t);
-        fill_block_tables(host_ptrs, wide_.block_ptr_pool_dev, rb, wide_.tables);
-    }
-    SEPPIA_CHECK(host_ptrs.size() <= max_ptrs,
-                 "inkling2::ensure_wide_verify: block pointer pool overflow");
-    CUDA_CHECK(cudaMemcpyAsync(wide_.block_ptr_pool_dev, host_ptrs.data(),
-                               host_ptrs.size() * sizeof(const float*), cudaMemcpyHostToDevice, s));
-    cuda::sync_setup(s);
-
-    const std::size_t host_bytes =
-        math::align_up(static_cast<std::size_t>(chosen_t) * sizeof(int32_t), k_wide_align_bytes);
-    auto pin = cuda::try_pin(host_bytes);
-    if (!pin) {
-        perf::state().note("unpinned_host", "inkling2: wide verify host results fell back to pageable");
-    }
-    wide_.host_buf = pin ? std::move(*pin) : cuda::PinnedHost::unpinned(host_bytes);
-    wide_.results_host = reinterpret_cast<int32_t*>(wide_.host_buf.data());
-    return true;
+bool Inkling2Runtime::ensure_wide_verify(Stream s) {
+    const int chunk_cap =
+        std::min(draft::k_suffix_wide_max_tokens + 1, scratch_->max_prefill_chunk);
+    const bool is_sealed = kv::is_sealed(state_->kv_format);
+    return init_wide_verify_runtime(
+        wide_, chunk_cap, is_sealed, cfg_.vram_floor_bytes, s,
+        [this](int cand, const WideVerifyRuntime& probe) {
+            return measure_wide_scratch(cand, probe);
+        },
+        [this](WideVerifyRuntime& next, Stream st) {
+            const std::size_t max_ptrs = count_block_ptrs_per_set();
+            std::vector<const float*> host_ptrs;
+            host_ptrs.reserve(max_ptrs);
+            {
+                nn::Ctx c = nn::Ctx::over(next.scratch_base, next.scratch_bytes, nullptr);
+                const ResidualBlocks rb = alloc_residual_blocks(c, next.max_tokens);
+                fill_block_tables(host_ptrs, next.block_ptr_pool_dev, rb, next.tables);
+            }
+            SEPPIA_CHECK(host_ptrs.size() <= max_ptrs,
+                         "inkling2::ensure_wide_verify: block pointer pool overflow");
+            CUDA_CHECK(cudaMemcpyAsync(next.block_ptr_pool_dev, host_ptrs.data(),
+                                       host_ptrs.size() * sizeof(const float*),
+                                       cudaMemcpyHostToDevice, st));
+            cuda::sync_setup(st);
+        });
 }
 
 void Inkling2Runtime::verify_wide_round(std::span<const int32_t> batch_tokens, int pos0,
@@ -816,7 +828,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
     std::span<const int32_t> prompt_ids, const SpecRoundHook* hook) {
     SEPPIA_CHECK(first_logits_dev != nullptr, "inkling2::run_spec_decode: null logits");
-    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     SEPPIA_CHECK(cfg_.enable_spec && !verify_widths_.empty(),
                  "inkling2::run_spec_decode: speculation not enabled");
 
@@ -869,7 +881,10 @@ SpecStats Inkling2Runtime::run_spec_decode(
                                                          scratch_->out(1).logits, k_vocab_unpadded,
                                                          k_logits_stride, constraint, s);
         anchor = sample_host_token(masked_first, sp, rng, host_blk, dev_blk, chain_done_[0], s);
-        if (constraint != nullptr) constraint->accept(anchor);
+    }
+    if (constraint != nullptr) {
+        constraint->accept(anchor);
+        constraint->commit();
     }
     modifier.commit(std::span<const int32_t>(&anchor, 1), s);
 
@@ -877,7 +892,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const bool go_initial = !on_tokens || on_tokens(std::span<const int32_t>(&anchor, 1));
     const bool hit_stop0 = is_stop_token(anchor, stop_ids);
     const bool hit_len0 = stats.generated_tokens >= max_new_tokens;
-    const bool hit_ctx0 = start_pos >= cfg_.max_ctx_tokens;
+    const bool hit_ctx0 = start_pos >= state_->max_ctx_tokens;
     const bool hit_cancel0 = !go_initial || cancel.is_requested();
     if (hit_stop0 || hit_len0 || hit_ctx0 || hit_cancel0) {
         stats.finish = finish_reason_of(hit_cancel0, hit_stop0, hit_len0, hit_ctx0);
@@ -898,22 +913,27 @@ SpecStats Inkling2Runtime::run_spec_decode(
                                  (scratch_->max_prefill_chunk >= 16);
     const WideVerifyPolicy wide_policy{8, 15, draft::k_suffix_wide_max_tokens, true};
 
-    const bool supports_dflash_tree =
-        drafter.supports_tree_mode() && has_width(k_inkling2_max_tree_nodes) && !forced &&
-        !has_modifiers && (greedy || supports_pruned_topk);
+    const TreeHwConfig tree_hw_cfg{
+        .base_hw_ready = drafter.supports_tree_mode() && has_width(k_inkling2_max_tree_nodes) &&
+                         (greedy || supports_pruned_topk),
+        .has_modifiers = has_modifiers,
+        .has_forced = forced,
+        .min_tree_nodes = k_inkling2_max_tree_nodes,
+    };
     const float tree_temp = greedy ? 1.25f : 1.60f;
     const TreeModeGuard tree_guard{drafter};
     bool dflash_tree_enabled = false;
     auto sync_tree_mode = [&](int cur_pos, int cur_gen) noexcept {
-        const bool constrain_now = (constraint != nullptr && constraint->is_active());
-        const int rem_ctx_now = cfg_.max_ctx_tokens - cur_pos;
+        const int rem_ctx_now = state_->max_ctx_tokens - cur_pos;
         const int rem_gen_now = max_new_tokens - cur_gen;
+        const SoloConstraintGate gate_now = eval_solo_constraint_gate(
+            constraint, rem_gen_now, k_inkling2_max_tree_nodes, 15, max_verify_w);
         const bool hybrid_wide_ok =
             (drafter.kind() != draft::Kind::hybrid) ||
             (can_wide_verify && (!wide_.initialized || wide_.max_tokens >= 16) &&
-             rem_ctx_now >= 16 && rem_gen_now >= 16);
-        const bool want = supports_dflash_tree && !constrain_now &&
-                          (rem_ctx_now >= k_inkling2_max_tree_nodes) && hybrid_wide_ok;
+             rem_ctx_now >= 16 && gate_now.rem_spec >= 16);
+        const bool want =
+            eval_tree_hw_ready(tree_hw_cfg, gate_now, rem_ctx_now) && hybrid_wide_ok;
         if (want == dflash_tree_enabled) return;
         drafter.set_tree_config(draft::TreeConfig{
             .enabled = want,
@@ -964,11 +984,6 @@ SpecStats Inkling2Runtime::run_spec_decode(
             stats.finish = FinishReason::cancelled;
             break;
         }
-        const int rem_ctx = cfg_.max_ctx_tokens - pos;
-        if (rem_ctx <= 0) {
-            stats.finish = FinishReason::ctx_limit;
-            break;
-        }
         if (hook != nullptr && hook->before_round) {
             if (!hook->before_round(pos, draft::k_suffix_wide_max_tokens + 1)) {
                 stats.finish = FinishReason::cancelled;
@@ -980,10 +995,11 @@ SpecStats Inkling2Runtime::run_spec_decode(
             if (want_toks > state_->max_ctx_tokens) {
                 (void)grow_kv_pages(math::ceil_div(want_toks, k_page_tokens));
             }
-            if (pos >= state_->max_ctx_tokens) {
-                stats.finish = FinishReason::ctx_limit;
-                break;
-            }
+        }
+        const int rem_ctx = state_->max_ctx_tokens - pos;
+        if (rem_ctx <= 0) {
+            stats.finish = FinishReason::ctx_limit;
+            break;
         }
         const int rem_gen = max_new_tokens - stats.generated_tokens;
         if (tree_commit_pending) {
@@ -991,10 +1007,56 @@ SpecStats Inkling2Runtime::run_spec_decode(
             tree_commit_pending = false;
         }
 
-        const bool constrain_round = (constraint != nullptr && constraint->is_active());
+        const SoloConstraintGate gate = eval_solo_constraint_gate(
+            constraint, rem_gen, k_inkling2_max_tree_nodes, 15, max_verify_w);
+        const bool constrain_round = gate.constrain_round;
+
+        if (!forced && gate.has_pending_forced) {
+            const PendingForcedStep pf =
+                take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
+            if (!pf.emitted.empty()) {
+                const int n_f = static_cast<int>(pf.emitted.size());
+                std::vector<int32_t> pages_copy;
+                if (state_->batch_pool_initialized && !state_->host_slot_pages.empty()) {
+                    pages_copy = state_->host_slot_pages[0];
+                }
+                (void)prefill(PrefillRequest{.tokens = pf.feed,
+                                             .start_pos = pos,
+                                             .record_taps = drafter.has_taps(),
+                                             .cancel = cancel,
+                                             .slot_id = 0,
+                                             .page_ids = pages_copy,
+                                             .total_seq_tokens = pos + n_f,
+                                             .wants_logits = false},
+                              &drafter);
+                modifier.commit(pf.emitted, s);
+                pos += n_f;
+                state_->length = pos;
+                anchor = pf.emitted.back();
+                stats.generated_tokens += n_f;
+                ++stats.rounds;
+                const bool hit_len_f = stats.generated_tokens >= max_new_tokens;
+                const bool hit_ctx_f = pos >= state_->max_ctx_tokens;
+                const bool hit_cancel_f =
+                    cancel.is_requested() || (on_tokens && !on_tokens(pf.emitted));
+                if (pf.hit_stop || hit_len_f || hit_ctx_f || hit_cancel_f) {
+                    stats.drafter_synced = !hit_cancel_f;
+                    stats.finish = finish_reason_of(hit_cancel_f, pf.hit_stop, hit_len_f, hit_ctx_f);
+                    break;
+                }
+                if (hook != nullptr && hook->after_round && !hook->after_round(pos, pf.emitted)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
+                sync_tree_mode(pos, stats.generated_tokens);
+                prop = drafter.propose(anchor, pos, sp.temperature, next_draft_seed(), s);
+                continue;
+            }
+        }
 
         int wide_k = 0;
-        if (can_wide_verify) {
+        if (can_wide_verify && gate.allow_wide) {
             const int cap_t =
                 wide_.initialized
                     ? std::min(wide_.max_tokens, scratch_->max_prefill_chunk)
@@ -1004,7 +1066,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
                     drafter,
                     std::span<int32_t>(wide_batch.data() + 1,
                                        static_cast<std::size_t>(draft::k_suffix_wide_max_tokens)),
-                    cap_t, rem_ctx, rem_gen, sp.temperature, constrain_round ? constraint : nullptr);
+                    cap_t, rem_ctx, gate.rem_spec, sp.temperature,
+                    constrain_round ? constraint : nullptr);
                 if (wide_k > 0) {
                     if (ensure_wide_verify(s)) {
                         const int max_d =
@@ -1018,9 +1081,9 @@ SpecStats Inkling2Runtime::run_spec_decode(
         }
 
         const bool is_wide = wide_k > 0;
-        const bool is_dflash_tree = !is_wide && !constrain_round && supports_dflash_tree &&
-                                    (prop.tree_spec_dev != nullptr) &&
-                                    (rem_ctx >= k_inkling2_max_tree_nodes);
+        const bool is_dflash_tree = !is_wide &&
+                                    eval_tree_hw_ready(tree_hw_cfg, gate, rem_ctx) &&
+                                    (prop.tree_spec_dev != nullptr);
 
         int m = 1;
         int acc = 0;
@@ -1063,7 +1126,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
                 }
             }
 
-            const bool can_switch = !constrain_round && has_verify_switch_ &&
+            const bool can_switch = !constrain_round && !gate.may_activate_cascade &&
+                                    gate.rem_spec >= max_verify_w && has_verify_switch_ &&
                                     (drafter_ == &drafter) && (rem_ctx >= max_verify_w) &&
                                     (prop.host_count < 0);
             const bool crossing_tree_edge =
@@ -1079,9 +1143,10 @@ SpecStats Inkling2Runtime::run_spec_decode(
                 supports_pruned_topk &&
                 (prop.mode != draft::Mode::distribution || prop.sparse_ids_dev != nullptr);
 
-            if (constrain_round) {
-                verify_constrained_round(anchor, pos, rem_ctx, prop, sp, rng, modifier, constraint,
-                                         host_blk, dev_blk, s, m, acc, round_tokens);
+            const int step_rem_cap = std::min(rem_ctx, gate.rem_spec);
+            if (constrain_round || (constraint != nullptr && gate.may_activate_cascade)) {
+                verify_constrained_round(anchor, pos, step_rem_cap, prop, sp, rng, modifier,
+                                         constraint, host_blk, dev_blk, s, m, acc, round_tokens);
             } else if (can_switch && round_tree_active) {
                 tree_spec_.verify_graph.launch(s);
                 tree_spec_.accept_graph.launch(s);
@@ -1113,7 +1178,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
                 m = rec.m;
                 acc = rec.accepted;
             } else {
-                verify_linear_round(rem_ctx, can_switch, greedy, forced, has_modifiers,
+                verify_linear_round(step_rem_cap, can_switch, greedy, forced, has_modifiers,
                                     use_linear_pruned_topk, stats.generated_tokens, sampling,
                                     widths, prop, sp, sp_topk, rng, modifier, host_blk, dev_blk, s,
                                     m, acc, round_tokens);
@@ -1121,45 +1186,27 @@ SpecStats Inkling2Runtime::run_spec_decode(
         }
 
         const int raw_round_len = acc + 1;
-        int round_len = raw_round_len;
-        if (constraint != nullptr && !constrain_round) {
-            for (int i = 0; i < raw_round_len; ++i) {
-                constraint->accept(round_tokens[static_cast<std::size_t>(i)]);
-                if (constraint->is_active() && i + 1 < raw_round_len) {
-                    round_len = i + 1;
-                    break;
-                }
-            }
-        }
+        const SpecRoundCommit rc = commit_spec_round_tokens(
+            std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(raw_round_len)),
+            rem_gen, stop_ids, constraint, constrain_round);
+        const int round_len = rc.round_tokens;
+        const int emit_n = rc.emit_tokens;
+        const bool hit_stop = rc.hit_stop;
         if (round_len < raw_round_len && !greedy && (is_wide || round_is_dflash_tree)) {
             rng.counter -= static_cast<uint64_t>(raw_round_len - round_len);
         }
 
-        const int keep_round_acc = round_len - 1;
+        const int keep_round_acc = std::max(0, round_len - 1);
         ++stats.rounds;
+        stats.draft_tokens += std::max(0, m - 1);
         stats.accepted_tokens += keep_round_acc;
-
-        int emit_n = 0;
-        bool hit_stop = false;
-        bool hit_len = false;
-        while (emit_n < round_len) {
-            const int32_t tok = round_tokens[static_cast<std::size_t>(emit_n)];
-            ++emit_n;
-            ++stats.generated_tokens;
-            if (is_stop_token(tok, stop_ids)) {
-                hit_stop = true;
-                break;
-            }
-            if (stats.generated_tokens >= max_new_tokens) {
-                hit_len = true;
-                break;
-            }
-        }
+        stats.generated_tokens += emit_n;
+        const bool hit_len = stats.generated_tokens >= max_new_tokens;
 
         const std::span<const int32_t> emit_span(round_tokens.data(),
                                                  static_cast<std::size_t>(emit_n));
         const bool pre_cancel = cancel.is_requested();
-        const bool hit_ctx = (pos + emit_n >= cfg_.max_ctx_tokens);
+        const bool hit_ctx = (pos + emit_n >= state_->max_ctx_tokens);
         const bool pre_terminal = hit_stop || hit_len || pre_cancel || hit_ctx;
 
         uint16_t* taps_m = drafter.has_taps()
@@ -1193,11 +1240,6 @@ SpecStats Inkling2Runtime::run_spec_decode(
             break;
         }
 
-        if (constraint != nullptr && constrain_round) {
-            for (int i = 0; i < round_len; ++i) {
-                constraint->accept(round_tokens[static_cast<std::size_t>(i)]);
-            }
-        }
         modifier.commit(
             std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(round_len)), s);
         commit_round_state(pos, m, acc, round_len, is_wide, round_is_tree, round_is_dflash_tree,

@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/stream.h"
+#include "edit/edit.h"
 #include "engine/live.h"
 #include "engine/options.h"
 #include "models/common/model.h"
@@ -10,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <stdexcept>
 #include <utility>
@@ -26,18 +28,18 @@ constexpr int k_validate_batch_verify_rows = 20;
 LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
     CUDA_CHECK(cudaSetDevice(options.device_index));
 
-    ResolvedOptions resolved{};
-    gpu::Facts facts{};
-    models::DetectedModel detected{};
     Options plan_opts = options;
+    plan_opts.use_pruned_unembed = false;
     if (enable_multi_shape && plan_opts.max_batch_slots < k_validate_batch_slots) {
         plan_opts.max_batch_slots = k_validate_batch_slots;
     }
-    gpu::MemoryPlan plan = plan_engine_memory(plan_opts, false, &resolved, &facts, &detected);
-    if (!plan.is_feasible && enable_multi_shape &&
+    MemoryPlanResult selection = plan_engine_memory(plan_opts, false);
+    if (!selection.plan.is_feasible && enable_multi_shape &&
         plan_opts.max_batch_slots != options.max_batch_slots) {
-        plan = plan_engine_memory(options, false, &resolved, &facts, &detected);
+        plan_opts.max_batch_slots = options.max_batch_slots;
+        selection = plan_engine_memory(plan_opts, false);
     }
+    const gpu::MemoryPlan& plan = selection.plan;
     if (!plan.is_feasible) {
         throw std::runtime_error("validate::LogitsSession: " + plan.reject_reason);
     }
@@ -46,10 +48,8 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
     (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
 #endif
 
-    models::RuntimeConfig cfg =
-        make_runtime_config(resolved, facts, plan, false, enable_multi_shape);
-    cfg.model = detected.config;
-    edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
+    models::RuntimeConfig cfg = make_runtime_config(selection, false, enable_multi_shape);
+    edit::Plan edit_plan = edit::upload(selection.edit, nullptr, cfg.model);
     runtime_ = models::open_model(cfg, std::move(edit_plan));
 
     const models::BatchSpec spec = runtime_->batch_spec();
@@ -59,7 +59,9 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
         (cfg.kv_grow && plan.kv_initial_mapped_pages > 0)
             ? std::clamp(plan.kv_initial_mapped_pages, 1, pages)
             : pages;
-    if (enable_multi_shape && spec.max_slots >= k_validate_batch_slots &&
+    const int planned_slots = plan.pool.max_slots > 0 ? plan.pool.max_slots : 1;
+    if (enable_multi_shape && planned_slots >= k_validate_batch_slots &&
+        spec.max_slots >= k_validate_batch_slots &&
         spec.max_spec_verify_rows >= k_validate_batch_verify_rows) {
         models::PoolConfig pool_cfg{};
         pool_cfg.max_slots = k_validate_batch_slots;
@@ -74,10 +76,16 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
         page_tokens_ = pt;
         reserved_kv_pages_ = pages;
     } else {
-        runtime_->finalize_ctx_and_graphs(plan.fitted_ctx_tokens, init_pages * pt);
+        models::PoolConfig pool_cfg{};
+        pool_cfg.max_slots = 1;
+        pool_cfg.reserved_kv_pages = pages;
+        pool_cfg.initial_kv_pages = init_pages;
+        runtime_->init_batch_pool(pool_cfg);
         page_tokens_ = pt;
         reserved_kv_pages_ = pages;
     }
+    kv_resident_active_ = plan.uses_kv_resident();
+    selection.sources.revalidate();
 }
 
 LogitsSession::~LogitsSession() noexcept {
@@ -88,7 +96,7 @@ int LogitsSession::max_ctx_tokens() const noexcept { return runtime_->max_ctx_to
 int LogitsSession::vocab_size() const noexcept { return runtime_->vocab_size(); }
 
 bool LogitsSession::supports_verify_width(int width) const noexcept {
-    return runtime_ && runtime_->has_width(width);
+    return !kv_resident_active_ && runtime_ && runtime_->has_width(width);
 }
 
 bool LogitsSession::supports_batch_verify(int min_slots, int min_verify_rows) const noexcept {
@@ -105,13 +113,25 @@ std::vector<float> LogitsSession::prefill_logits(std::span<const int32_t> ids) {
             "validate::LogitsSession::prefill_logits: prompt exceeds max_ctx_tokens");
     }
     runtime_->reset_state();
-    const models::PrefillRequest req{
+    models::PrefillRequest req{
         .tokens = ids,
         .images = {},
         .start_pos = 0,
         .record_taps = false,
         .cancel = {},
     };
+    if (kv_resident_active_) {
+        const int num_pages =
+            std::max(1, (static_cast<int>(ids.size()) + page_tokens_ - 1) / page_tokens_);
+        (void)runtime_->grow_kv_pages(num_pages);
+        slot0_pages_.resize(static_cast<std::size_t>(num_pages));
+        for (int p = 0; p < num_pages; ++p) slot0_pages_[static_cast<std::size_t>(p)] = p;
+        runtime_->set_slot_pages(0, slot0_pages_);
+        req.slot_id = 0;
+        req.page_ids = slot0_pages_;
+        req.total_seq_tokens = static_cast<int>(ids.size());
+        req.wants_logits = true;
+    }
     const models::PrefillResult res = runtime_->prefill(req, nullptr);
     std::vector<float> out(static_cast<std::size_t>(runtime_->vocab_size()));
     runtime_->copy_logits_to_host(res.last_logits_dev, out);
@@ -121,6 +141,42 @@ std::vector<float> LogitsSession::prefill_logits(std::span<const int32_t> ids) {
 std::vector<float> LogitsSession::decode_logits(int32_t token, int pos) {
     if (pos < 0 || pos >= runtime_->max_ctx_tokens()) {
         throw std::invalid_argument("validate::LogitsSession::decode_logits: pos out of range");
+    }
+    if (kv_resident_active_) {
+        const int need_pages = std::max(1, (pos + 1 + page_tokens_ - 1) / page_tokens_);
+        if (need_pages > static_cast<int>(slot0_pages_.size())) {
+            (void)runtime_->grow_kv_pages(need_pages);
+            slot0_pages_.resize(static_cast<std::size_t>(need_pages));
+            for (int p = 0; p < need_pages; ++p) slot0_pages_[static_cast<std::size_t>(p)] = p;
+            runtime_->set_slot_pages(0, slot0_pages_);
+        }
+        models::SlotInput slot_in{};
+        slot_in.slot_id = 0;
+        slot_in.seq_tokens = pos;
+        slot_in.token_id = token;
+        slot_in.offset_rows = 0;
+        slot_in.draft_tokens = 0;
+        slot_in.new_page_id = -1;
+        slot_in.new_logical_page = -1;
+        models::SlotSampling slot_sampling{};
+        slot_sampling.params.temperature = 0.0f;
+        slot_sampling.logprobs_top_k = 1;
+        const std::array<models::SlotInput, 1> slots_in{slot_in};
+        const std::array<models::SlotSampling, 1> sampling_in{slot_sampling};
+        models::BatchRequest req{};
+        req.bucket_slots = 1;
+        req.active_slots = 1;
+        req.total_rows = 1;
+        req.slots = slots_in;
+        req.sampling = sampling_in;
+        req.allow_graph = true;
+        const models::BatchResult res = runtime_->step_batch(req);
+        if (res.logits_dev == nullptr) {
+            throw std::runtime_error("validate::LogitsSession::decode_logits: missing batch logits");
+        }
+        std::vector<float> out(static_cast<std::size_t>(runtime_->vocab_size()));
+        runtime_->copy_logits_to_host(res.logits_dev, out);
+        return out;
     }
     const float* logits_dev = runtime_->decode_logits(token, pos);
     std::vector<float> out(static_cast<std::size_t>(runtime_->vocab_size()));

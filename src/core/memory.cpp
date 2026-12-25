@@ -1,81 +1,160 @@
 #include "core/memory.h"
 
+#include "core/capacity.h"
+#include "core/capacity_host.h"
+#include "core/check.h"
+#include "core/checked.h"
 #include "core/cuda_check.h"
-#include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <atomic>
+#include <array>
 #include <cstring>
+#include <limits>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace seppia::cuda {
 namespace {
 
-std::atomic<std::size_t> g_pinned_bytes{0};
+using admission::Amount;
+using admission::Exhausted;
+using admission::Ledger;
+using admission::Resource;
+using admission::ResourceKind;
+using detail::format_mib;
+
+constexpr Resource k_ram{ResourceKind::ram};
+constexpr Resource k_commit{ResourceKind::commit};
+constexpr Resource k_cgroup{ResourceKind::cgroup};
+constexpr Resource k_pin{ResourceKind::pin};
+
+struct PinUnavailable : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 std::size_t align_page_checked(std::size_t bytes) {
-    if (bytes == 0) throw std::invalid_argument("cuda::PinnedHost: bytes must be nonzero");
-    const auto aligned = detail::align_pin_bytes(bytes, os::page_size_bytes());
-    if (!aligned) throw std::bad_alloc();
-    return *aligned;
+    if (!bytes) throw std::invalid_argument("host buffer size must be nonzero");
+    return checked::align_up(bytes, os::page_size_bytes());
 }
 
-std::size_t effective_pin_headroom_bytes(std::size_t headroom_bytes) noexcept {
-    return headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes();
+void check_host_headroom_overflow(const Ledger& ledger, std::span<const Amount> demand) {
+    constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+    for (const auto& req : demand) {
+        if (req.floor_bytes == 0) continue;
+        if (req.bytes > k_max - req.floor_bytes) {
+            throw Exhausted(req.resource, "host headroom", k_max, req.bytes);
+        }
+        const auto inspected = ledger.inspect(req.resource);
+        if (!inspected || !inspected->is_resolved) continue;
+        const auto& acc = inspected->account;
+        const std::size_t eff_floor = std::max(acc.floor_bytes, req.floor_bytes);
+        const bool overflows_required =
+            eff_floor > k_max - acc.charged_bytes || req.bytes > k_max - acc.pending_bytes ||
+            (eff_floor + acc.charged_bytes) > k_max - (acc.pending_bytes + req.bytes);
+        if (overflows_required) {
+            throw Exhausted(req.resource, "host headroom", k_max, req.bytes);
+        }
+    }
 }
 
-detail::PinCheckResult check_pin_headroom(std::size_t span_bytes, std::size_t eff_headroom_bytes,
-                                          os::HostMemInfo* mem_out, std::string* error_out) {
-    const std::size_t pg = os::page_size_bytes();
-    const std::size_t limit = os::host_pin_limit_bytes();
-    const std::size_t cur = g_pinned_bytes.load(std::memory_order_relaxed);
-    os::HostMemInfo mem{};
-    auto measure = [&]() noexcept -> std::optional<std::size_t> {
-        mem = os::host_mem_info();
-        if (mem.total_bytes == 0) return std::nullopt;
-        return mem.effective_available_bytes();
+Ledger::Grant reserve_host(std::size_t bytes, std::optional<std::size_t> pin_bytes = {},
+                           std::size_t floor_bytes = 0) {
+    auto& ledger = memory_ledger();
+    std::array<Amount, 4> requests{{{k_ram, bytes, floor_bytes}, {k_commit, bytes, floor_bytes}}};
+    std::size_t count = 2;
+    if (ledger.inspect(k_cgroup)) requests[count++] = {k_cgroup, bytes, floor_bytes};
+    if (pin_bytes) requests[count++] = {k_pin, *pin_bytes, 0};
+    const auto demand = std::span(requests).first(count);
+    auto reserve_checked = [&] {
+        check_host_headroom_overflow(ledger, demand);
+        try {
+            return ledger.reserve(demand);
+        } catch (const std::overflow_error&) {
+            if (floor_bytes == 0) throw;
+            throw Exhausted(k_ram, "host headroom", std::numeric_limits<std::size_t>::max(), bytes);
+        }
     };
-    const detail::PinCheckResult res = detail::check_pin_headroom_with_trim(
-        span_bytes, eff_headroom_bytes, cur, limit, pg, measure,
-        []() noexcept { os::trim_working_set(0); }, error_out);
-    if (mem_out) *mem_out = mem;
-    return res;
+    try {
+        return reserve_checked();
+    } catch (const Exhausted& error) {
+        if (!os::k_is_windows || (error.resource != k_ram && error.resource != k_commit)) throw;
+        if (bytes > std::numeric_limits<std::size_t>::max() - floor_bytes) throw;
+        const auto pin = ledger.inspect(k_pin)->account;
+        if (pin_bytes && *pin_bytes && pin.cap_bytes &&
+            !detail::fits_pin_quota(*pin_bytes, pin.owned_bytes + pin.pending_owned_bytes,
+                                    *pin.cap_bytes, os::page_size_bytes())) throw;
+        os::trim_working_set();
+        refresh_host_memory();
+        return reserve_checked();
+    }
 }
 
-bool can_reserve_pin(std::size_t bytes, std::size_t headroom_bytes, std::string* error_out) {
-    if (bytes == 0) {
-        if (error_out) *error_out = "requested 0 bytes";
-        return false;
+void fault_host_pages(std::byte* data, std::size_t mapped_bytes) noexcept {
+    const auto page = os::page_size_bytes();
+    for (std::size_t offset = 0; offset < mapped_bytes; offset += page) {
+        data[offset] = std::byte{};
     }
-    const auto aligned = detail::align_pin_bytes(bytes, os::page_size_bytes());
-    if (!aligned) {
-        if (error_out) *error_out = "requested size overflows page alignment";
-        return false;
-    }
-    const std::size_t eff_headroom = effective_pin_headroom_bytes(headroom_bytes);
-    return check_pin_headroom(*aligned, eff_headroom, nullptr, error_out) ==
-           detail::PinCheckResult::ok;
 }
 
-bool reserve_pin_quota(std::size_t span, std::string* error_out) {
-    const std::size_t limit = os::host_pin_limit_bytes();
-    std::size_t cur = g_pinned_bytes.load(std::memory_order_relaxed);
-    for (;;) {
-        if (span > limit || cur > limit - span) {
-            if (error_out) *error_out = detail::format_pin_quota_error(span, cur, limit);
-            return false;
-        }
-        if (g_pinned_bytes.compare_exchange_weak(cur, cur + span, std::memory_order_acq_rel,
-                                                 std::memory_order_relaxed)) {
-            return true;
-        }
+void report_pressure(const Exhausted& error, std::size_t span_bytes, std::size_t headroom_bytes,
+                     const char* perf_key, std::string* error_out) {
+    const bool is_quota = error.resource == k_pin && error.shortfall_bytes.has_value();
+    if (perf_key) {
+        const char* reason = is_quota ? "pin_quota" : "low_host_ram";
+        perf::state().note(perf_key, error.shortfall_bytes ? reason : "cudaHostRegister_fallback");
+    }
+    if (!error_out) return;
+    if (!error.shortfall_bytes) {
+        *error_out = std::string(error.what()) + " failed: out of memory";
+        return;
+    }
+    const auto account = memory_ledger().inspect(error.resource)->account;
+    const auto request = "requested " + format_mib(span_bytes) + " MiB";
+    if (is_quota) {
+        *error_out = request + " + currently pinned " + format_mib(account.owned_bytes) +
+                     " MiB exceeds host pin limit " + format_mib(account.cap_bytes.value()) +
+                     " MiB (override via SEPPIA_HOST_PIN_LIMIT_MB)";
+    } else {
+        *error_out = request + " exceeds available host RAM " + format_mib(account.free_bytes) +
+                     " MiB (headroom " +
+                     format_mib(std::max(headroom_bytes, os::host_pin_headroom_bytes())) + " MiB)";
+    }
+}
+
+int pin_device(const char* operation) {
+    if (!has_driver()) {
+        throw PinUnavailable(std::string(operation) + " failed: NVIDIA CUDA driver not found");
+    }
+    int device = -1;
+    const auto status = cudaGetDevice(&device);
+    if (status == cudaErrorNoDevice || status == cudaErrorInsufficientDriver) {
+        (void)cudaGetLastError();
+        throw PinUnavailable(std::string(operation) + " failed: " + cudaGetErrorString(status));
+    }
+    CUDA_CHECK(status);
+    return device;
+}
+
+void check_pin_status(cudaError_t status, const char* operation) {
+    switch (classify_pin_status(static_cast<int>(status))) {
+        case PinStatus::ok:
+            return;
+        case PinStatus::exhausted:
+            (void)cudaGetLastError();
+            throw Exhausted(k_pin, operation);
+        case PinStatus::unavailable:
+            (void)cudaGetLastError();
+            throw PinUnavailable(std::string(operation) + " failed: " + cudaGetErrorString(status));
+        case PinStatus::error:
+            check(status, operation, __FILE__, __LINE__);
     }
 }
 
@@ -89,25 +168,36 @@ bool has_driver() noexcept {
 DeviceBuffer::DeviceBuffer(std::size_t bytes) : bytes_(bytes) {
     if (bytes == 0) return;
     if (!has_driver()) throw std::runtime_error("cuda::DeviceBuffer: NVIDIA CUDA driver not found");
+    CUDA_CHECK(cudaGetDevice(&device_));
+    const admission::Resource device{admission::ResourceKind::device, device_};
+    grant_ = memory_ledger().reserve(std::array{admission::Amount{device, bytes}});
     void* ptr = nullptr;
-    const cudaError_t err = cudaMalloc(&ptr, bytes);
-    if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        CUDA_CHECK(err);
-    }
+    grant_.back([&] {
+        const auto status = cudaMalloc(&ptr, bytes);
+        if (status == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            throw admission::Exhausted(device, "cudaMalloc");
+        }
+        CUDA_CHECK(status);
+    }, [&] {
+        if (ptr) CUDA_CHECK(cudaFree(ptr));
+    });
     data_ = ptr;
 }
 
 DeviceBuffer::~DeviceBuffer() noexcept { reset(); }
 
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
-    : data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)) {}
+    : data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)),
+      device_(other.device_), grant_(std::move(other.grant_)) {}
 
 DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
     if (this != &other) {
         reset();
         data_ = std::exchange(other.data_, nullptr);
         bytes_ = std::exchange(other.bytes_, 0);
+        device_ = other.device_;
+        grant_ = std::move(other.grant_);
     }
     return *this;
 }
@@ -137,155 +227,149 @@ void DeviceBuffer::copy_from_host_async(const void* src, std::size_t count_bytes
 
 void DeviceBuffer::reset() noexcept {
     if (data_ != nullptr) {
-        (void)cudaFree(data_);
+        grant_.teardown([this] {
+            DeviceGuard guard(device_);
+            CUDA_CHECK(cudaFree(data_));
+        });
         data_ = nullptr;
     }
     bytes_ = 0;
 }
 
-PinnedHost::PinnedHost(std::size_t bytes, UnpinnedTag) {
-    constexpr std::size_t k_huge_bytes = std::size_t{2} << 20;
-    mapped_bytes_ = align_page_checked(bytes);
-    data_ = static_cast<std::byte*>(
-        mapped_bytes_ >= k_huge_bytes ? os::alloc_host_huge(mapped_bytes_)
-                                      : os::alloc_host(mapped_bytes_));
-    bytes_ = bytes;
+PinnedHost::PinnedHost(std::size_t bytes, std::size_t mapped_bytes, Ledger::Grant backing)
+    : bytes_(bytes), mapped_bytes_(mapped_bytes), backing_(std::move(backing)) {
+    backing_.back([this] {
+        try {
+            data_ = static_cast<std::byte*>(os::alloc_host_huge(mapped_bytes_));
+        } catch (const std::bad_alloc&) {
+            throw Exhausted(k_ram, "host allocation");
+        }
+    });
 }
 
-PinnedHost PinnedHost::unpinned(std::size_t bytes) { return PinnedHost(bytes, UnpinnedTag{}); }
+PinnedHost PinnedHost::unpinned(std::size_t bytes) {
+    const auto mapped = align_page_checked(bytes);
+    refresh_host_memory();
+    PinnedHost buffer(bytes, mapped, reserve_host(mapped));
+    fault_host_pages(buffer.data_, buffer.mapped_bytes_);
+    return buffer;
+}
 
 std::size_t PinnedHost::total_pinned_bytes() noexcept {
-    return g_pinned_bytes.load(std::memory_order_relaxed);
+    const auto account = memory_ledger().inspect(k_pin)->account;
+    return account.owned_bytes + account.pending_owned_bytes;
 }
 
 PinnedHost::PinnedHost(std::size_t bytes, std::size_t headroom_bytes)
-    : PinnedHost(bytes, UnpinnedTag{}) {
-    (void)pin(0, bytes_, headroom_bytes, "host_pin_pageable");
+    : PinnedHost(bytes, align_page_checked(bytes),
+                 reserve_host(align_page_checked(bytes), std::nullopt,
+                              std::max(headroom_bytes, refresh_host_memory()))) {
+    if (!pin(0, bytes_, headroom_bytes)) {
+        fault_host_pages(data_, mapped_bytes_);
+    }
+}
+
+void PinnedHost::register_pages(std::byte* base, std::size_t span_bytes, Ledger::Grant pin) {
+    pin.back([&] {
+        device_ = pin_device("cudaHostRegister");
+        check_pin_status(cudaHostRegister(base, span_bytes, cudaHostRegisterPortable |
+                                         cudaHostRegisterMapped), "cudaHostRegister");
+        pinned_base_ = base;
+        if (base == data_) {
+            const auto status = cudaHostGetDevicePointer(&device_ptr_, base, 0);
+            if (status == cudaErrorNotSupported) {
+                (void)cudaGetLastError();
+                device_ptr_ = nullptr;
+            } else {
+                CUDA_CHECK(status);
+            }
+        }
+    }, [this] {
+        if (pinned_base_) unregister_pages();
+    });
+    pinned_bytes_ = span_bytes;
+    pin_ = std::move(pin);
 }
 
 bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes,
                      const char* perf_key, std::string* error_out) {
     if (error_out) error_out->clear();
-    if (!data_ || bytes == 0 || offset_bytes >= bytes_) {
+    if (!bytes) {
         unpin();
         return true;
     }
-    const std::size_t clamped = std::min(bytes, bytes_ - offset_bytes);
-    const std::size_t pg = os::page_size_bytes();
-    const std::size_t start = (offset_bytes / pg) * pg;
-    const std::size_t end = std::min(mapped_bytes_, math::align_up(offset_bytes + clamped, pg));
-    const std::size_t span = end - start;
-    if (span == 0) {
-        unpin();
-        return true;
+    if (!data_ || offset_bytes >= bytes_ || bytes > bytes_ - offset_bytes) {
+        throw std::out_of_range("cuda::PinnedHost::pin: range out of bounds");
     }
-    if (is_pinned_ && pinned_base_ == data_ + start && pinned_bytes_ == span) return true;
-
-    unpin();
-    const std::size_t eff_headroom = effective_pin_headroom_bytes(headroom_bytes);
-    os::HostMemInfo mem{};
-    const detail::PinCheckResult check = check_pin_headroom(span, eff_headroom, &mem, error_out);
-    if (check != detail::PinCheckResult::ok) {
-        if (perf_key) {
-            perf::state().note(perf_key, check == detail::PinCheckResult::pin_quota
-                                             ? "pin_quota"
-                                             : "low_host_ram");
+    const auto page = os::page_size_bytes();
+    const auto first = offset_bytes - offset_bytes % page;
+    const auto span = align_page_checked(offset_bytes + bytes) - first;
+    try {
+        const auto floor = std::max(headroom_bytes, refresh_host_memory());
+        std::byte* prev_base = pinned_base_;
+        std::size_t prev_bytes = pinned_bytes_;
+        if (prev_base) {
+            const auto delta = span > prev_bytes ? span - prev_bytes : 0;
+            (void)reserve_host(0, delta, floor);
+            if (prev_base == data_ + first && prev_bytes == span) return true;
+            unpin();
         }
-        return false;
-    }
-    if (!reserve_pin_quota(span, error_out)) {
-        if (perf_key) perf::state().note(perf_key, "pin_quota");
-        return false;
-    }
-
-    const std::size_t raw_phys =
-        mem.available_bytes >= mem.reclaimable_ws_bytes
-            ? (mem.available_bytes - mem.reclaimable_ws_bytes)
-            : 0;
-    if (mem.reclaimable_ws_bytes > 0 && (span > raw_phys || eff_headroom > raw_phys - span)) {
-        os::trim_working_set(std::size_t{256} << 20);
-    }
-
-    if (!has_driver()) {
-        g_pinned_bytes.fetch_sub(span, std::memory_order_acq_rel);
-        if (error_out) {
-            *error_out = "cudaHostRegister(" + detail::format_mib(span) +
-                         " MiB) failed: NVIDIA CUDA driver not found";
-        }
-        if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
-        return false;
-    }
-
-    const cudaError_t err =
-        cudaHostRegister(data_ + start, span, cudaHostRegisterPortable | cudaHostRegisterMapped);
-    if (err == cudaSuccess) {
-        pinned_base_ = data_ + start;
-        pinned_bytes_ = span;
-        is_pinned_ = true;
-        device_ptr_ = nullptr;
-        if (pinned_base_ == data_) {
-            void* dev = nullptr;
-            if (cudaHostGetDevicePointer(&dev, data_, 0) == cudaSuccess) {
-                device_ptr_ = dev;
-            } else {
-                (void)cudaGetLastError();
+        try {
+            register_pages(data_ + first, span, reserve_host(0, span, floor));
+            return true;
+        } catch (...) {
+            if (prev_base) {
+                try {
+                    register_pages(prev_base, prev_bytes, reserve_host(0, prev_bytes));
+                } catch (...) {
+                }
             }
+            throw;
         }
-        return true;
+    } catch (const Exhausted& error) {
+        report_pressure(error, span, headroom_bytes, perf_key, error_out);
+    } catch (const PinUnavailable& error) {
+        if (error_out) *error_out = error.what();
+        if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
     }
-    g_pinned_bytes.fetch_sub(span, std::memory_order_acq_rel);
-    (void)cudaGetLastError();
-    if (error_out) {
-        *error_out = "cudaHostRegister(" + detail::format_mib(span) + " MiB) failed: " +
-                     cudaGetErrorName(err) + " (" + cudaGetErrorString(err) + ")";
-    }
-    if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
     return false;
 }
 
-void PinnedHost::unpin() noexcept {
-    if (is_pinned_ && pinned_base_ != nullptr) {
-        (void)cudaHostUnregister(pinned_base_);
-        g_pinned_bytes.fetch_sub(pinned_bytes_, std::memory_order_acq_rel);
+void PinnedHost::unregister_pages() {
+    try {
+        DeviceGuard guard(device_);
+        CUDA_CHECK(cudaHostUnregister(pinned_base_));
+    } catch (...) {
+        clear_views();
+        throw;
     }
     pinned_base_ = nullptr;
     device_ptr_ = nullptr;
     pinned_bytes_ = 0;
-    is_pinned_ = false;
+    device_ = -1;
 }
 
-void* PinnedHost::device_ptr() const noexcept { return device_ptr(nullptr); }
+void PinnedHost::unpin() {
+    if (pinned_base_) pin_.release([this] { unregister_pages(); });
+}
+
+void* PinnedHost::device_ptr() const noexcept { return device_ptr_; }
 
 void* PinnedHost::device_ptr(std::string* error_out) const {
-    if (error_out) error_out->clear();
-    if (!is_pinned_ || pinned_base_ != data_) {
-        if (error_out) *error_out = "cudaHostGetDevicePointer failed: buffer is not pinned";
-        return nullptr;
-    }
-    if (device_ptr_ != nullptr) return device_ptr_;
-    void* dev = nullptr;
-    const cudaError_t err = cudaHostGetDevicePointer(&dev, data_, 0);
-    if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        if (error_out) {
-            *error_out = std::string("cudaHostGetDevicePointer failed: ") + cudaGetErrorName(err) +
-                         " (" + cudaGetErrorString(err) + ")";
+    if (error_out) {
+        error_out->clear();
+        if (!device_ptr_) {
+            *error_out = pinned_base_ && pinned_base_ == data_
+                ? "cudaHostGetDevicePointer failed: mapping unsupported"
+                : "cudaHostGetDevicePointer failed: buffer is not pinned";
         }
-        return nullptr;
     }
-    return dev;
+    return device_ptr_;
 }
 
 PinnedHost::~PinnedHost() noexcept { reset(); }
 
-PinnedHost::PinnedHost(PinnedHost&& other) noexcept
-    : data_(std::exchange(other.data_, nullptr)),
-      pinned_base_(std::exchange(other.pinned_base_, nullptr)),
-      device_ptr_(std::exchange(other.device_ptr_, nullptr)),
-      bytes_(std::exchange(other.bytes_, 0)),
-      mapped_bytes_(std::exchange(other.mapped_bytes_, 0)),
-      pinned_bytes_(std::exchange(other.pinned_bytes_, 0)),
-      is_pinned_(std::exchange(other.is_pinned_, false)) {}
+PinnedHost::PinnedHost(PinnedHost&& other) noexcept { *this = std::move(other); }
 
 PinnedHost& PinnedHost::operator=(PinnedHost&& other) noexcept {
     if (this != &other) {
@@ -296,58 +380,73 @@ PinnedHost& PinnedHost::operator=(PinnedHost&& other) noexcept {
         bytes_ = std::exchange(other.bytes_, 0);
         mapped_bytes_ = std::exchange(other.mapped_bytes_, 0);
         pinned_bytes_ = std::exchange(other.pinned_bytes_, 0);
-        is_pinned_ = std::exchange(other.is_pinned_, false);
+        device_ = std::exchange(other.device_, -1);
+        backing_ = std::move(other.backing_);
+        pin_ = std::move(other.pin_);
     }
     return *this;
 }
 
 void PinnedHost::reset() noexcept {
-    unpin();
-    if (data_ != nullptr) {
-        os::free_host(data_, mapped_bytes_);
-        data_ = nullptr;
+    bool unregister_ok = true;
+    if (pinned_base_) {
+        pin_.teardown([this, &unregister_ok] {
+            try {
+                unregister_pages();
+            } catch (...) {
+                unregister_ok = false;
+                throw;
+            }
+        });
     }
-    bytes_ = 0;
-    mapped_bytes_ = 0;
+    if (unregister_ok) {
+        if (data_ && !pinned_base_) {
+            backing_.teardown([this] {
+                if (!os::free_host(data_, mapped_bytes_)) {
+                    throw std::runtime_error("host release failed");
+                }
+            });
+        }
+    } else {
+        backing_ = {};
+    }
+    clear_views();
 }
 
-MappedHost::MappedHost(std::size_t bytes) {
-    if (bytes == 0) throw std::invalid_argument("cuda::MappedHost: bytes must be nonzero");
-    if (!has_driver()) throw std::runtime_error("cuda::MappedHost: NVIDIA CUDA driver not found");
-    const std::size_t reserved_bytes = align_page_checked(bytes);
-    std::string quota_err;
-    if (!reserve_pin_quota(reserved_bytes, &quota_err)) {
-        throw std::runtime_error("cuda::MappedHost: " + quota_err);
-    }
+void PinnedHost::clear_views() noexcept {
+    data_ = nullptr;
+    pinned_base_ = nullptr;
+    device_ptr_ = nullptr;
+    bytes_ = 0;
+    mapped_bytes_ = 0;
+    pinned_bytes_ = 0;
+    device_ = -1;
+}
+
+MappedHost::MappedHost(std::size_t bytes, std::size_t headroom_bytes) {
+    const auto span = align_page_checked(bytes);
+    const auto floor = std::max(headroom_bytes, refresh_host_memory());
+    grant_ = reserve_host(span, span, floor);
     void* ptr = nullptr;
-    const cudaError_t err = cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable | cudaHostAllocMapped);
-    if (err != cudaSuccess) {
-        g_pinned_bytes.fetch_sub(reserved_bytes, std::memory_order_acq_rel);
-        (void)cudaGetLastError();
-        CUDA_CHECK(err);
-    }
     void* dev = nullptr;
-    const cudaError_t dev_err = cudaHostGetDevicePointer(&dev, ptr, 0);
-    if (dev_err != cudaSuccess) {
-        (void)cudaFreeHost(ptr);
-        g_pinned_bytes.fetch_sub(reserved_bytes, std::memory_order_acq_rel);
-        (void)cudaGetLastError();
-        CUDA_CHECK(dev_err);
-    }
-    std::memset(ptr, 0, bytes);
+    grant_.back([&] {
+        device_ = pin_device("cudaHostAlloc");
+        check_pin_status(cudaHostAlloc(&ptr, span, cudaHostAllocPortable | cudaHostAllocMapped),
+                         "cudaHostAlloc");
+        CUDA_CHECK(cudaHostGetDevicePointer(&dev, ptr, 0));
+        SEPPIA_CHECK(dev != nullptr, "cuda::MappedHost: null device pointer");
+        std::memset(ptr, 0, bytes);
+    }, [&] {
+        if (ptr) CUDA_CHECK(cudaFreeHost(ptr));
+    });
     data_ = ptr;
     device_ptr_ = dev;
     bytes_ = bytes;
-    reserved_bytes_ = reserved_bytes;
 }
 
 MappedHost::~MappedHost() noexcept { reset(); }
 
-MappedHost::MappedHost(MappedHost&& other) noexcept
-    : data_(std::exchange(other.data_, nullptr)),
-      device_ptr_(std::exchange(other.device_ptr_, nullptr)),
-      bytes_(std::exchange(other.bytes_, 0)),
-      reserved_bytes_(std::exchange(other.reserved_bytes_, 0)) {}
+MappedHost::MappedHost(MappedHost&& other) noexcept { *this = std::move(other); }
 
 MappedHost& MappedHost::operator=(MappedHost&& other) noexcept {
     if (this != &other) {
@@ -355,50 +454,56 @@ MappedHost& MappedHost::operator=(MappedHost&& other) noexcept {
         data_ = std::exchange(other.data_, nullptr);
         device_ptr_ = std::exchange(other.device_ptr_, nullptr);
         bytes_ = std::exchange(other.bytes_, 0);
-        reserved_bytes_ = std::exchange(other.reserved_bytes_, 0);
+        device_ = std::exchange(other.device_, -1);
+        grant_ = std::move(other.grant_);
     }
     return *this;
 }
 
 void MappedHost::reset() noexcept {
-    if (data_ != nullptr) {
-        (void)cudaFreeHost(data_);
-        g_pinned_bytes.fetch_sub(reserved_bytes_, std::memory_order_acq_rel);
-        data_ = nullptr;
-    }
+    if (data_) grant_.teardown([this] {
+        DeviceGuard guard(device_);
+        CUDA_CHECK(cudaFreeHost(data_));
+    });
+    data_ = nullptr;
     device_ptr_ = nullptr;
     bytes_ = 0;
-    reserved_bytes_ = 0;
+    device_ = -1;
 }
 
 std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes,
                                   std::string* error_out, const char* perf_key) {
     if (error_out) error_out->clear();
-    if (!can_reserve_pin(bytes, headroom_bytes, error_out)) return std::nullopt;
-    try {
-        PinnedHost buf = PinnedHost::unpinned(bytes);
-        if (!buf.pin(0, bytes, headroom_bytes, perf_key, error_out)) {
-            return std::nullopt;
-        }
-        return buf;
-    } catch (const std::exception& e) {
-        if (has_driver()) (void)cudaGetLastError();
-        if (error_out && error_out->empty()) *error_out = e.what();
-        return std::nullopt;
-    } catch (...) {
-        if (has_driver()) (void)cudaGetLastError();
-        if (error_out && error_out->empty()) *error_out = "unknown host allocation failure";
-        return std::nullopt;
+    const auto span = vram::align_pin_bytes(bytes, os::page_size_bytes());
+    if (!span) {
+        if (error_out) *error_out = bytes ? "requested size overflows page alignment" : "requested 0 bytes";
+        return {};
     }
+    try {
+        const auto floor = std::max(headroom_bytes, refresh_host_memory());
+        auto backing = reserve_host(*span, std::nullopt, floor);
+        auto pin = reserve_host(0, *span, floor);
+        PinnedHost buffer(bytes, *span, std::move(backing));
+        buffer.register_pages(buffer.data_, *span, std::move(pin));
+        return buffer;
+    } catch (const Exhausted& error) {
+        report_pressure(error, *span, headroom_bytes, error.shortfall_bytes ? nullptr : perf_key,
+                        error_out);
+    } catch (const PinUnavailable& error) {
+        if (error_out) *error_out = error.what();
+        if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
+    }
+    return {};
 }
 
 std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes) {
-    if (!has_driver() || !can_reserve_pin(bytes, headroom_bytes, nullptr)) return std::nullopt;
+    if (!vram::align_pin_bytes(bytes, os::page_size_bytes())) return {};
     try {
-        return MappedHost(bytes);
-    } catch (...) {
-        if (has_driver()) (void)cudaGetLastError();
-        return std::nullopt;
+        return MappedHost(bytes, headroom_bytes);
+    } catch (const Exhausted&) {
+        return {};
+    } catch (const PinUnavailable&) {
+        return {};
     }
 }
 

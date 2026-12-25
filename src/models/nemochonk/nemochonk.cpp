@@ -107,15 +107,10 @@ NemochonkRuntime::NemochonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_pla
         }
     }
 
-    if (weights_->arch.has_vision && cfg_.vision_mode != gpu::VisionMode::off) {
-        std::optional<std::filesystem::path> vpath = cfg_.vision_path;
-        if (!vpath.has_value()) vpath = find_vision_weights(cfg_.model_path);
-        if (vpath.has_value() && has_vision_weights(*vpath)) {
-            const bool allow_res = (cfg_.vision_mode == gpu::VisionMode::resident);
-            vision_ = std::make_unique<VisionEncoder>(*vpath, weights_->arch.vision, model_.hidden,
-                                                      cfg_.facts, cfg_.profile.precision.paths,
-                                                      stream_.get(), allow_res);
-        }
+    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
+        vision_ = std::make_unique<VisionEncoder>(
+            *cfg_.vision_path, weights_->arch.vision, model_.hidden, cfg_.facts, cfg_.profile.precision.paths,
+            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
     }
 
     const int pt = kernels::attn::k_kv_page_tokens;
@@ -128,6 +123,13 @@ NemochonkRuntime::NemochonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_pla
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&state_->kv_reservoir);
     }
+
+    const bool has_s8tc_moe = std::any_of(
+        weights_->layers.begin(), weights_->layers.end(), [](const LayerWeights& lw) noexcept {
+            return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
+                   lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
+        });
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, has_s8tc_moe, true);
 }
 
 NemochonkRuntime::~NemochonkRuntime() noexcept {
@@ -153,6 +155,7 @@ NemochonkRuntime::~NemochonkRuntime() noexcept {
         }
         cuda::drain_teardown(stream_.get());
     }
+    if (state_ != nullptr) state_->kv_resident.release();
 }
 
 std::size_t NemochonkRuntime::kv_bytes_for(int ctx_tokens) const noexcept {
@@ -177,28 +180,6 @@ draft::SharedWeights NemochonkRuntime::shared_drafter_weights() const noexcept {
         .image_placeholder_token_id = weights_->arch.vision.image_token_id,
         .embed_on_host = weights_->embed_on_host,
     };
-}
-
-std::size_t NemochonkRuntime::finalize_reserve_bytes() const noexcept {
-    std::size_t total = 0;
-    if (cfg_.use_pruned_unembed) {
-        total += state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
-    }
-    const int chunk = std::clamp(cfg_.profile.prefill_chunk_tokens, 64, 512);
-    if (num_taps_ > 0 && state_->dev_prefill_taps_cap_rows < chunk) {
-        total += static_cast<std::size_t>(chunk) * static_cast<std::size_t>(num_taps_) *
-                 static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
-    }
-    if (graphs_enabled_) {
-        total += k_graph_reserve_bytes;
-    }
-    try {
-        const std::size_t need = measure_prefill_scratch_bytes(chunk);
-        const std::size_t have = state_->prefill_scratch.capacity_bytes();
-        if (need > have) total += (need - have);
-    } catch (...) {
-    }
-    return total;
 }
 
 SpillStats NemochonkRuntime::spill_stats() const noexcept {

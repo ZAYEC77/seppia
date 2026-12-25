@@ -17,7 +17,7 @@ namespace seppia::kernels::dense {
 
 inline constexpr int k_max_decode_m = 8;
 inline constexpr int k_mx_mma_max_m = 63;
-inline constexpr int k_mxfp8_lt_min_m = 16;
+inline constexpr int k_mxfp8_lt_min_m = 33;
 inline constexpr int k_mxfp8_lt_mid_min_m = 48;
 inline constexpr int k_mxfp8_lt_wide_min_m = 96;
 inline constexpr int k_max_batch_decode_m = 32;
@@ -42,6 +42,33 @@ struct Workspace {
     uint32_t* counters = nullptr;
     std::size_t counter_bytes = 0;
 };
+
+constexpr std::size_t dense_scratch_bytes(int max_m, int experts = 128) noexcept {
+    constexpr int k_cl = 16;
+    const std::size_t g_down = math::align_up(
+        static_cast<std::size_t>(k_max_gates) * static_cast<std::size_t>(max_m) * k_gate_rank *
+            sizeof(float),
+        std::size_t{256});
+    const std::size_t g_ss = math::align_up(
+        static_cast<std::size_t>(k_max_gates) * k_cl * static_cast<std::size_t>(max_m) *
+            sizeof(float),
+        std::size_t{256});
+    const std::size_t g_gated = math::align_up(
+        static_cast<std::size_t>(k_max_gates) * static_cast<std::size_t>(max_m) * k_head_hidden *
+            sizeof(float),
+        std::size_t{256});
+    const std::size_t g_bytes = g_down + g_ss + g_gated;
+    const std::size_t r_bytes = math::align_up(
+        static_cast<std::size_t>(max_m) * static_cast<std::size_t>(experts) * sizeof(float),
+        std::size_t{256});
+    return g_bytes > r_bytes ? g_bytes : r_bytes;
+}
+
+constexpr std::size_t dense_counter_bytes() noexcept { return std::size_t{256}; }
+
+constexpr WorkspaceBytes router_workspace_bytes(int max_m, int experts = 128) noexcept {
+    return WorkspaceBytes{dense_scratch_bytes(max_m, experts), dense_counter_bytes()};
+}
 
 WorkspaceBytes workspace_bytes(const gpu::Facts& facts, const gpu::Paths& paths, int max_m,
                                int experts = 128);

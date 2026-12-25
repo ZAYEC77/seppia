@@ -1,5 +1,5 @@
 #include "seppia/gpu.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "test_support.h"
 
 #include <cstdio>
@@ -101,7 +101,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.support == Support::tested);
         SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::int8);
         SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::k8v4);
-        SEPPIA_TEST_CHECK(p.ctx == (CtxLimit{CtxMode::auto_fit, 512000}));
+        SEPPIA_TEST_CHECK(p.ctx == CtxLimit::auto_uncapped());
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 2048);
         SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
         SEPPIA_TEST_CHECK(p.is_embed_host);
@@ -117,7 +117,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.support == Support::tested);
         SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::int8);
         SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::k8v4);
-        SEPPIA_TEST_CHECK(p.ctx == (CtxLimit{CtxMode::auto_fit, 512000}));
+        SEPPIA_TEST_CHECK(p.ctx == CtxLimit::auto_uncapped());
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 2048);
         SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
         SEPPIA_TEST_CHECK(p.is_embed_host);
@@ -135,7 +135,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.support == Support::tested);
         SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::fp8);
         SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::fp8);
-        SEPPIA_TEST_CHECK(p.ctx == (CtxLimit{CtxMode::auto_fit, 512000}));
+        SEPPIA_TEST_CHECK(p.ctx == CtxLimit::auto_uncapped());
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 8192);
         SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
         SEPPIA_TEST_CHECK(!p.is_embed_host);
@@ -281,15 +281,18 @@ int main() {
     }
 
     {
+        const auto max_ctx = [](std::size_t avail, const KvFormatFootprint& kvf, int cap) {
+            const int cap_pages = 1 + (cap - 1) / kvf.page_tokens;
+            const int pages = kvf.fitting_pages(avail, cap_pages);
+            return pages == cap_pages ? cap : pages * kvf.page_tokens;
+        };
         const std::size_t one_block = kv::total_bytes(kv::Format::k8v4, 16);
-        const KvFormatFootprint ink_k8v4{.page_tokens = 16, .bytes_per_page = one_block,
-                                         .fixed_bytes = kv::fixed_bytes(kv::Format::k8v4)};
-        SEPPIA_TEST_EQ(largest_context(one_block * 10, ink_k8v4, 512000), 160);
-        SEPPIA_TEST_EQ(largest_context(one_block * 10, ink_k8v4, 159), 159);
-        SEPPIA_TEST_EQ(largest_context(one_block * 10, ink_k8v4, 161), 160);
-        SEPPIA_TEST_EQ(largest_context(0, ink_k8v4, 512000), 0);
-        const int fitted =
-            largest_context((6ULL << 30) - (512ULL << 20), ink_k8v4, 512000);
+        const KvFormatFootprint ink_k8v4{16, one_block, kv::fixed_bytes(kv::Format::k8v4)};
+        SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_k8v4, 512000), 160);
+        SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_k8v4, 159), 159);
+        SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_k8v4, 161), 160);
+        SEPPIA_TEST_EQ(max_ctx(0, ink_k8v4, 512000), 0);
+        const int fitted = max_ctx((6ULL << 30) - (512ULL << 20), ink_k8v4, 512000);
         SEPPIA_TEST_CHECK(fitted > 0 && fitted <= 512000);
         SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::k8v4, fitted) <= (6ULL << 30) - (512ULL << 20));
 
@@ -300,9 +303,8 @@ int main() {
         llama32.head_dim = 128;
         const std::size_t llama_block = kv::total_bytes(kv::Format::k8v4, 16, llama32);
         SEPPIA_TEST_CHECK(llama_block == one_block * 4);
-        const KvFormatFootprint llama_k8v4{.page_tokens = 16, .bytes_per_page = llama_block,
-                                           .fixed_bytes = kv::fixed_bytes(kv::Format::k8v4)};
-        SEPPIA_TEST_EQ(largest_context(llama_block * 5, llama_k8v4, 512000), 80);
+        const KvFormatFootprint llama_k8v4{16, llama_block, kv::fixed_bytes(kv::Format::k8v4)};
+        SEPPIA_TEST_EQ(max_ctx(llama_block * 5, llama_k8v4, 512000), 80);
     }
 
     {
@@ -452,19 +454,47 @@ int main() {
     {
         ModelConfig hc4_model{};
         hc4_model.hc_count = 4;
+        hc4_model.hc_lowrank = 256;
+        hc4_model.indexer_budget = 2048;
         SEPPIA_TEST_CHECK(pick(f3090, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens ==
                           4096);
         SEPPIA_TEST_CHECK(pick(f4090, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens ==
                           4096);
+        SEPPIA_TEST_CHECK(pick(f5090, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens ==
+                          8192);
         Facts generic_24g = f4090;
         generic_24g.sms = 96;
         SEPPIA_TEST_CHECK(
             pick(generic_24g, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens == 4096);
+        ModelConfig sparse_hc_model{};
+        sparse_hc_model.hc_count = 3;
+        sparse_hc_model.hc_lowrank = 0;
+        sparse_hc_model.indexer_budget = 2048;
+        SEPPIA_TEST_CHECK(
+            pick(f3090, Preset::auto_pick, {}, sparse_hc_model).prefill_chunk_tokens == 8192);
+        SEPPIA_TEST_CHECK(
+            pick(f4090, Preset::auto_pick, {}, sparse_hc_model).prefill_chunk_tokens == 8192);
+        SEPPIA_TEST_CHECK(
+            pick(f5090, Preset::auto_pick, {}, sparse_hc_model).prefill_chunk_tokens == 16384);
+        Facts generic_12g = generic_24g;
+        generic_12g.vram_bytes = std::size_t{12} << 30;
+        SEPPIA_TEST_CHECK(
+            pick(generic_12g, Preset::auto_pick, {}, sparse_hc_model).prefill_chunk_tokens == 4096);
         SEPPIA_TEST_CHECK(pick(generic_24g, Preset::auto_pick).prefill_chunk_tokens == 2048);
         Overrides ov{};
         ov.prefill_chunk_tokens = 1024;
         SEPPIA_TEST_CHECK(pick(f4090, Preset::auto_pick, ov, hc4_model).prefill_chunk_tokens ==
                           1024);
+    }
+
+    {
+        SEPPIA_TEST_THROWS((void)pick(f3090, Preset::rtx_5090), std::invalid_argument);
+        Overrides safe_5090_on_3090{};
+        safe_5090_on_3090.dense = weights::DenseFormat::int8;
+        safe_5090_on_3090.kv = kv::Format::int8;
+        const Profile p = pick(f3090, Preset::rtx_5090, safe_5090_on_3090);
+        SEPPIA_TEST_EQ(p.precision.dense, weights::DenseFormat::int8);
+        SEPPIA_TEST_EQ(p.precision.kv, kv::Format::int8);
     }
 
     });

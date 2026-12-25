@@ -4,8 +4,9 @@
 #include "core/check.h"
 #include "core/convert.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
-#include "seppia/vram.h"
+#include "models/common/nvfp4_reorder.h"
 
 #include <cuda_runtime.h>
 
@@ -44,16 +45,7 @@ std::byte* WeightStorage::alloc_host(std::size_t bytes, const char* note_reason,
     return base;
 }
 
-bool WeightStorage::try_promote_resident(Stream stream, std::size_t headroom_bytes) {
-    std::size_t usable_vram = 0;
-    try {
-        usable_vram = vram::usable_bytes(-1, 0, 0);
-    } catch (...) {
-        return false;
-    }
-    if (usable_vram <= total_bytes + headroom_bytes) {
-        return false;
-    }
+void WeightStorage::promote_resident(Stream stream) {
     cuda::DeviceBuffer dev(total_bytes);
     CUDA_CHECK(cudaMemcpyAsync(dev.data(), host_base(), total_bytes, cudaMemcpyHostToDevice,
                                stream));
@@ -62,7 +54,6 @@ bool WeightStorage::try_promote_resident(Stream stream, std::size_t headroom_byt
     host_pinned = cuda::PinnedHost{};
     host_fallback.clear();
     host_fallback.shrink_to_fit();
-    return true;
 }
 
 LayerStreamer::Lease::Lease(LayerStreamer* owner, const std::byte* ptr, Kind kind,
@@ -145,8 +136,8 @@ LayerStreamer::Lease LayerStreamer::begin_prologue_and_layer0(
                  "LayerStreamer::begin_prologue_and_layer0: prologue range out of bounds");
     if (num_layers > 0) {
         SEPPIA_CHECK(layers_off <= st.total_bytes &&
-                         layer_stride_bytes <= st.total_bytes - layers_off,
-                     "LayerStreamer::begin_prologue_and_layer0: layer 0 range out of bounds");
+                         layer_stride_bytes <= (st.total_bytes - layers_off) / num_layers,
+                     "LayerStreamer::begin_prologue_and_layer0: layer range out of bounds");
     }
     if (st.is_resident()) {
         has_active_lease_ = true;
@@ -189,10 +180,11 @@ LayerStreamer::Lease LayerStreamer::acquire_layer(const WeightStorage& st, int i
     check_pending_error();
     SEPPIA_CHECK(!has_active_lease_, "LayerStreamer::acquire_layer: previous lease still active");
     SEPPIA_CHECK(i >= 0 && i < num_layers, "LayerStreamer::acquire_layer: layer index out of range");
-    const std::size_t cur_off = layers_off + static_cast<std::size_t>(i) * layer_stride_bytes;
-    SEPPIA_CHECK(cur_off <= st.total_bytes && layer_stride_bytes <= st.total_bytes - cur_off,
+    SEPPIA_CHECK(layers_off <= st.total_bytes &&
+                     layer_stride_bytes <= (st.total_bytes - layers_off) / num_layers,
                  "LayerStreamer::acquire_layer: layer range out of bounds");
     if (st.is_resident()) {
+        const std::size_t cur_off = layers_off + static_cast<std::size_t>(i) * layer_stride_bytes;
         has_active_lease_ = true;
         return Lease(this, st.resident_base() + cur_off, Lease::Kind::resident, nullptr);
     }
@@ -204,8 +196,6 @@ LayerStreamer::Lease LayerStreamer::acquire_layer(const WeightStorage& st, int i
     if (i + 1 < num_layers) {
         const std::size_t nxt_off =
             layers_off + static_cast<std::size_t>(i + 1) * layer_stride_bytes;
-        SEPPIA_CHECK(nxt_off <= st.total_bytes && layer_stride_bytes <= st.total_bytes - nxt_off,
-                     "LayerStreamer::acquire_layer: next layer range out of bounds");
         wait_epilogue_if_recorded();
         compute_done_[nxt].wait(copy_stream_.get());
         if (layer_stride_bytes > 0) {
@@ -247,27 +237,6 @@ LayerStreamer::Lease LayerStreamer::acquire_epilogue(const WeightStorage& st,
     return Lease(this, stage.base, Lease::Kind::epilogue, compute_stream);
 }
 
-std::size_t matrix_bytes(std::size_t rows, std::size_t cols, gpu::VisionFormat fmt) noexcept {
-    if (fmt == gpu::VisionFormat::bf16) return rows * cols * sizeof(uint16_t);
-    if (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::nvfp4) return rows * (cols / 2);
-    return rows * cols;
-}
-
-std::size_t alloc_off(Bump& b, std::size_t bytes) noexcept {
-    const std::size_t off = math::align_up(b.offset, k_align_bytes);
-    b.offset = off;
-    (void)b.alloc<std::byte>(bytes, k_align_bytes);
-    return off;
-}
-
-const checkpoint::TensorInfo* find_first(const checkpoint::Bundle& b,
-                                         std::initializer_list<std::string_view> names) noexcept {
-    for (std::string_view n : names) {
-        if (const auto* t = b.find(n)) return t;
-    }
-    return nullptr;
-}
-
 const checkpoint::TensorInfo& require_first(const checkpoint::Bundle& b,
                                             std::initializer_list<std::string_view> names,
                                             const char* prefix) {
@@ -284,7 +253,7 @@ std::vector<float> read_f32(const checkpoint::Bundle& b,
                             std::initializer_list<std::string_view> names,
                             std::size_t expected_numel, const char* prefix) {
     const auto& t = require_first(b, names, prefix);
-    std::vector<float> v = b.read_f32(t.name);
+    std::vector<float> v = model::read_tensor_f32(b, t);
     if (v.size() != expected_numel) {
         throw std::runtime_error(std::string(prefix) + ": " + t.name + " numel mismatch");
     }
@@ -465,7 +434,7 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
             }
             return;
         }
-        const std::vector<float> vals = b.read_f32(t.name);
+        const std::vector<float> vals = model::read_tensor_f32(b, t);
         SEPPIA_CHECK(vals.size() == src_elems, std::string(prefix) + ": matrix numel mismatch");
         for (std::size_t r = 0; r < src_rows; ++r) {
             for (std::size_t c = 0; c < src_cols; ++c) {
@@ -525,7 +494,7 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
             emit_row(r);
         }
     } else {
-        const std::vector<float> vals = b.read_f32(t.name);
+        const std::vector<float> vals = model::read_tensor_f32(b, t);
         SEPPIA_CHECK(vals.size() == src_elems, std::string(prefix) + ": matrix numel mismatch");
         for (std::size_t r = 0; r < src_rows; ++r) {
             std::memcpy(row_buf.data(), vals.data() + r * src_cols, src_cols * sizeof(float));
@@ -542,7 +511,7 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
 void run_parallel_load(int num_layers, const std::function<void(int)>& load_layer,
                        const std::function<void()>& load_epilogue) {
     const unsigned n_threads =
-        std::min<unsigned>(8u, std::max(1u, std::thread::hardware_concurrency()));
+        std::min<unsigned>(8u, static_cast<unsigned>(std::max(1, os::effective_cpu_count())));
     std::atomic<int> next_job{0};
     std::mutex err_mu;
     std::exception_ptr err_ptr;

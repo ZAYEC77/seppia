@@ -1,7 +1,11 @@
 #include "models/nemochonk/load_host.h"
 
+#include "core/checked.h"
 #include "core/convert.h"
+#include "core/math.h"
+#include "core/perf.h"
 #include "models/nemochonk/arch.h"
+#include "models/nemochonk/names.h"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +15,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace seppia::models::nemochonk {
 namespace {
@@ -140,15 +145,114 @@ void quantize_q6_k_block(const float x[k_q6_k_block_elems], uint8_t* dst) {
     }
 }
 
+bool is_dir_writable(const std::filesystem::path& dir) noexcept {
+    try {
+        const std::filesystem::path probe = os::unique_temp_path(dir / ".seppia_write_probe");
+        std::FILE* fp = os::open_temp_file_exclusive(probe);
+        if (fp == nullptr) return false;
+        (void)std::fclose(fp);
+        std::error_code ec;
+        std::filesystem::remove(probe, ec);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool has_disk_space_bytes(const std::filesystem::path& dir, std::size_t need_bytes) noexcept {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec) return false;
     const auto sp = std::filesystem::space(dir, ec);
-    return !ec && sp.available >= need_bytes;
+    if (ec || sp.available < need_bytes) return false;
+    return is_dir_writable(dir);
+}
+
+std::optional<lora::Alias> resolve_lora_alias_cb(const void* ctx, std::string_view raw_key) {
+    const auto* sched = static_cast<const Schedule*>(ctx);
+    const std::string_view stripped = lora::strip_prefixes(raw_key);
+    if (stripped.starts_with("blk.")) {
+        return lora::Alias{.target_key = std::string(stripped), .row_offset = 0};
+    }
+    const std::string with_w = std::string(stripped) + ".weight";
+    const auto mapped = map_safetensors_key(with_w, *sched);
+    if (mapped.has_value() && !mapped->is_ignored && !mapped->canonical.empty()) {
+        return lora::Alias{
+            .target_key = std::string(lora::strip_weight_suffix(mapped->canonical)),
+            .row_offset = 0,
+        };
+    }
+    return std::nullopt;
+}
+
+std::vector<lora::Linear> build_lora_linear_table(const ArchConfig& arch) {
+    std::vector<lora::Linear> out;
+    const int d = arch.base.hidden;
+    const int h = arch.base.gdn_k_heads;
+    const int qk = arch.base.gdn_head_dim;
+    const int vd = arch.gdp_v_head_dim;
+    const int r = arch.num_householder;
+    const int qh = arch.base.q_heads;
+    const int hd = arch.base.head_dim;
+    const int ih = arch.base.indexer_q_heads;
+    const int id = arch.base.indexer_head_dim;
+
+    for (int b = 0; b < arch.schedule.num_blocks(); ++b) {
+        const BlockSpec& blk = arch.schedule.blocks[static_cast<std::size_t>(b)];
+        const std::string pfx = "blk." + std::to_string(b) + ".";
+        if (blk.mixer == MixerKind::gdp) {
+            out.push_back({pfx + "attn_q", h * qk, d});
+            out.push_back({pfx + "attn_k", r * h * qk, d});
+            out.push_back({pfx + "attn_v", r * h * vd, d});
+            out.push_back({pfx + "attn_gate", h * vd, d});
+            out.push_back({pfx + "ssm_alpha", h, d});
+            out.push_back({pfx + "ssm_beta", r * h, d});
+            out.push_back({pfx + "attn_output", d, h * vd});
+        } else {
+            out.push_back({pfx + "attn_q", qh * hd, d});
+            out.push_back({pfx + "attn_k", hd, d});
+            out.push_back({pfx + "attn_v", hd, d});
+            out.push_back({pfx + "attn_output", d, qh * hd});
+            out.push_back({pfx + "indexer.attn_q_b", ih * id, d});
+            out.push_back({pfx + "indexer.attn_k", id, d});
+            out.push_back({pfx + "indexer.proj", ih, d});
+        }
+        if (blk.ffn == FfnKind::dense) {
+            out.push_back({pfx + "ffn_up", arch.dense_inter_size, d});
+            out.push_back({pfx + "ffn_down", d, arch.dense_inter_size});
+        } else if (blk.ffn == FfnKind::moe) {
+            out.push_back({pfx + "ffn_latent_down", arch.moe_latent_dim, d});
+            out.push_back({pfx + "ffn_latent_up", d, arch.moe_latent_dim});
+            out.push_back({pfx + "ffn_up_shexp", arch.moe_inter_size, d});
+            out.push_back({pfx + "ffn_down_shexp", d, arch.moe_inter_size});
+            if (arch.base.experts > 0) {
+                out.push_back({pfx + "ffn_up_exps", arch.moe_inter_size, arch.moe_latent_dim, 0,
+                               false, arch.base.experts});
+                out.push_back({pfx + "ffn_down_exps", arch.moe_latent_dim, arch.moe_inter_size, 0,
+                               false, arch.base.experts});
+            }
+        }
+    }
+    return out;
 }
 
 }  // namespace
+
+lora::Stack open_adapters(const ArchConfig& arch, lora::AdapterFiles files) {
+    lora::KeyPolicy policy{};
+    policy.ctx = &arch.schedule;
+    policy.alias = &resolve_lora_alias_cb;
+    policy.expected_arch = "nemochonk";
+    auto stack = lora::open_folded(files, build_lora_linear_table(arch), std::move(policy));
+    for (const auto& target : lora::matched_targets(stack, lora::Apply::fold)) {
+        if (target.find("ffn_up_exps") != std::string::npos ||
+            target.find(".experts.up_proj") != std::string::npos) {
+            throw std::invalid_argument(
+                "nemochonk: routed-expert up LoRA is not supported for non-gated experts");
+        }
+    }
+    return stack;
+}
 
 std::string repacked_mxfp4_cache_filename(uint64_t fingerprint) {
     return "moe_mxfp4_" + os::hex_u64(fingerprint) + ".bin";
@@ -163,12 +267,32 @@ bool validate_repacked_mxfp4_header(const os::MappedFile& mf,
     std::memcpy(&got, mf.data(), sizeof(got));
     return std::memcmp(got.magic, want.magic, sizeof(want.magic)) == 0 &&
            got.version == want.version && got.num_layers == want.num_layers &&
-           got.experts == want.experts && got.fingerprint == want.fingerprint &&
-           got.blocks_hash == want.blocks_hash && got.w1_stride_bytes == want.w1_stride_bytes &&
+           got.experts == want.experts && got.w2_layout == want.w2_layout &&
+           got.fingerprint == want.fingerprint && got.blocks_hash == want.blocks_hash &&
+           got.w1_stride_bytes == want.w1_stride_bytes &&
            got.w2_stride_bytes == want.w2_stride_bytes &&
            got.w2_plane_offset_bytes == want.w2_plane_offset_bytes &&
            got.layer_stride_bytes == want.layer_stride_bytes &&
            got.total_file_bytes == want.total_file_bytes;
+}
+
+kernels::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
+                                                      kernels::ExpertFormat w2_format, int hidden,
+                                                      int inter,
+                                                      bool& noted_gguf_mmap_fallback) noexcept {
+    if (w2_format != kernels::ExpertFormat::mxfp4 || hidden <= 0 || inter <= 0 ||
+        (hidden % 128) != 0 || (inter % 32) != 0) {
+        return kernels::ExpertLayout::row_major;
+    }
+    if (is_gguf && is_file_mmap) {
+        if (!noted_gguf_mmap_fallback) {
+            noted_gguf_mmap_fallback = true;
+            perf::state().note("spill_gguf_mmap_row_major_w2",
+                               "GGUF read-only file-mmap keeps row_major w2");
+        }
+        return kernels::ExpertLayout::row_major;
+    }
+    return kernels::ExpertLayout::mxfp4_col_g32;
 }
 
 std::vector<std::filesystem::path> repacked_mxfp4_cache_dirs(
@@ -219,6 +343,11 @@ std::filesystem::path choose_repack_cache_dir(const std::filesystem::path& model
                                                           : k_max;
     for (const std::filesystem::path& dir : repacked_mxfp4_cache_dirs(model_path, qcache_dir)) {
         if (has_disk_space_bytes(dir, need_bytes)) return dir;
+    }
+    if (qcache_dir.empty()) {
+        std::error_code ec;
+        const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path(ec);
+        if (!ec && !tmp_dir.empty() && has_disk_space_bytes(tmp_dir, need_bytes)) return tmp_dir;
     }
     const std::size_t need_gib =
         (need_bytes >> 30) + ((need_bytes & ((std::size_t{1} << 30) - 1u)) != 0u ? 1u : 0u);
@@ -564,109 +693,130 @@ void swizzle_mxfp8_scales_host(const uint8_t* linear_e8m0, uint8_t* swizzled_e8m
 MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Schedule& schedule,
                                          int num_experts, int top_k) {
     MoeSpillSlotPlan out{};
-    const int num_moe = schedule.num_moe;
-    out.layer_vram_slots.assign(static_cast<std::size_t>(std::max(0, num_moe)), num_experts);
-    out.layer_fetch_scratch_slots.assign(static_cast<std::size_t>(std::max(0, num_moe)), 0);
-    if (num_moe <= 0 || num_experts <= 1 || plan.expert_layers.empty()) return out;
-
-    std::vector<int> moe_block_idx;
-    moe_block_idx.reserve(static_cast<std::size_t>(num_moe));
-    for (int b = 0; b < schedule.num_blocks(); ++b) {
-        if (schedule.blocks[static_cast<std::size_t>(b)].ffn == FfnKind::moe) {
-            moe_block_idx.push_back(b);
-        }
+    if (schedule.num_moe < 0 || num_experts < 0 || (schedule.num_moe && num_experts <= 0)) {
+        throw std::invalid_argument("invalid expert dimensions");
     }
-    if (static_cast<int>(moe_block_idx.size()) != num_moe) return out;
-
-    std::vector<bool> layer_spilled(static_cast<std::size_t>(num_moe), false);
-    std::size_t total_planned_lru = 0;
-    int spilled_count = 0;
-    bool any_fetch_scratch = false;
-
-    for (int mi = 0; mi < num_moe; ++mi) {
-        const int block_id = moe_block_idx[static_cast<std::size_t>(mi)];
-        const gpu::LayerExpertPlan* matched = nullptr;
-        for (const gpu::LayerExpertPlan& lep : plan.expert_layers) {
-            if (lep.layer == block_id) {
-                matched = &lep;
-                break;
+    const auto count = static_cast<std::size_t>(schedule.num_moe);
+    out.layer_vram_slots.assign(count, num_experts);
+    out.layer_fetch_scratch_slots.assign(count, 0);
+    if (plan.expert_layers.empty()) return out;
+    std::vector<bool> assigned(count);
+    int floor = plan.resolved_spill_mode == SpillMode::hybrid ? std::max(1, top_k) : 1;
+    for (const auto& layer : plan.expert_layers) {
+        const int slots = layer.primary_vram_slots;
+        const int fetch = layer.fetch_scratch_slots;
+        if (layer.peer_vram_slots || slots < 0 || slots > num_experts || fetch < 0 ||
+            (fetch > 0 && fetch >= num_experts - slots) || (slots == 0 && fetch == 0) ||
+            (fetch && plan.resolved_spill_mode == SpillMode::hybrid)) {
+            throw std::invalid_argument("unsupported expert placement");
+        }
+        if (layer.layer == schedule.num_blocks()) {
+            if (out.mtp_vram_slots >= 0 || fetch) {
+                throw std::invalid_argument("invalid MTP expert placement");
             }
+            out.mtp_vram_slots = slots;
+            continue;
         }
-        if (matched == nullptr) continue;
-        if (matched->peer_vram_slots > 0 || matched->primary_vram_slots >= num_experts) continue;
-
-        const int fs = std::clamp(matched->fetch_scratch_slots, 0, num_experts - 1);
-        const int max_lru = std::max(0, num_experts - 1 - fs);
-        const int lru = std::clamp(matched->primary_vram_slots, 0, max_lru);
-        if (lru == 0 && fs == 0) continue;
-
-        layer_spilled[static_cast<std::size_t>(mi)] = true;
-        out.layer_fetch_scratch_slots[static_cast<std::size_t>(mi)] = fs;
-        out.layer_vram_slots[static_cast<std::size_t>(mi)] = lru;
-        total_planned_lru += static_cast<std::size_t>(lru);
-        if (fs > 0) any_fetch_scratch = true;
-        ++spilled_count;
-    }
-
-    if (spilled_count == 0) return out;
-    out.is_spilled = true;
-
-    if (num_moe == static_cast<int>(k_moe_miss_weights.size()) && spilled_count == num_moe) {
-        double wsum = 0.0;
-        for (float wt : k_moe_miss_weights) wsum += wt;
-        const int desired_floor = std::max(0, top_k * 2);
-        const bool can_keep_floor =
-            desired_floor > 0 &&
-            total_planned_lru >=
-                static_cast<std::size_t>(num_moe) * static_cast<std::size_t>(desired_floor);
-        std::size_t assigned = 0;
-        for (int mi = 0; mi < num_moe; ++mi) {
-            const int max_lru = std::max(
-                0, num_experts - 1 - out.layer_fetch_scratch_slots[static_cast<std::size_t>(mi)]);
-            const int min_lru = can_keep_floor ? std::min(max_lru, desired_floor) : 0;
-            const double raw = static_cast<double>(total_planned_lru) *
-                               k_moe_miss_weights[static_cast<std::size_t>(mi)] / wsum;
-            const int s = std::clamp(static_cast<int>(std::floor(raw)), min_lru, max_lru);
-            out.layer_vram_slots[static_cast<std::size_t>(mi)] = s;
-            assigned += static_cast<std::size_t>(s);
+        if (layer.layer < 0 || layer.layer >= schedule.num_blocks()) {
+            throw std::invalid_argument("invalid expert block");
         }
-        for (int mi = num_moe - 1; mi >= 0 && assigned > total_planned_lru; --mi) {
-            int& s = out.layer_vram_slots[static_cast<std::size_t>(mi)];
-            const int excess = static_cast<int>(std::min<std::size_t>(
-                assigned - total_planned_lru, static_cast<std::size_t>(s)));
-            s -= excess;
-            assigned -= static_cast<std::size_t>(excess);
+        const auto& block = schedule.blocks[static_cast<std::size_t>(layer.layer)];
+        const auto index = static_cast<std::size_t>(block.moe_index);
+        if (block.ffn != FfnKind::moe || index >= count || assigned[index]) {
+            throw std::invalid_argument("unexpected expert block");
         }
-        bool progressed = true;
-        while (assigned < total_planned_lru && progressed) {
-            progressed = false;
-            for (int mi = 0; mi < num_moe && assigned < total_planned_lru; ++mi) {
-                const int max_lru = std::max(
-                    0,
-                    num_experts - 1 - out.layer_fetch_scratch_slots[static_cast<std::size_t>(mi)]);
-                int& s = out.layer_vram_slots[static_cast<std::size_t>(mi)];
-                if (s < max_lru) {
-                    ++s;
-                    ++assigned;
-                    progressed = true;
-                }
-            }
+        assigned[index] = true;
+        out.layer_vram_slots[index] = slots;
+        out.layer_fetch_scratch_slots[index] = fetch;
+        if (slots < num_experts) {
+            out.is_spilled = true;
+            floor = std::min(floor, fetch ? 0 : slots);
         }
     }
-
-    int final_min_lru = num_experts;
-    for (int mi = 0; mi < num_moe; ++mi) {
-        if (layer_spilled[static_cast<std::size_t>(mi)]) {
-            final_min_lru =
-                std::min(final_min_lru, out.layer_vram_slots[static_cast<std::size_t>(mi)]);
-        }
+    if (std::ranges::find(assigned, false) != assigned.end()) {
+        throw std::invalid_argument("missing expert block");
     }
-    if (plan.resolved_spill_mode == SpillMode::hybrid) {
-        out.floor_slots = std::min(final_min_lru, std::max(1, top_k));
-    } else {
-        out.floor_slots = any_fetch_scratch ? 0 : std::min(final_min_lru, 1);
-    }
+    if (out.is_spilled) out.floor_slots = floor;
     return out;
+}
+
+model::DensePlanes mtp_native_planes(const weights::Dense& src, std::size_t raw_bytes) {
+    if (src.format == weights::DenseFormat::bf16) {
+        return {model::matrix_elements(src.rows, src.cols) * sizeof(uint16_t)};
+    }
+    if (src.format == weights::DenseFormat::q8_0) {
+        return model::split_q8_planes(src.rows, src.cols);
+    }
+    return {raw_bytes};
+}
+
+std::optional<MtpBodyPack> mtp_body_pack(const weights::Dense& src, const gpu::Facts& facts) {
+    using F = weights::DenseFormat;
+    if (src.rows < 256 || src.cols < 256 || src.rows % 16 != 0 || src.cols % 128 != 0 ||
+        src.layout != weights::DenseLayout::row_major || src.row_map != nullptr) {
+        return std::nullopt;
+    }
+    if (src.format != F::bf16 && src.format != F::mxfp8 && src.format != F::fp8 &&
+        src.format != F::q8_0) {
+        return std::nullopt;
+    }
+    if (facts.has_block_scaled_mma) {
+        return MtpBodyPack{F::nvfp4, model::nvfp4_planes(src.rows, src.cols)};
+    }
+    if (facts.cc_major >= 8) {
+        const auto bytes = kernels::dense::s8tc_matrix_bytes(F::q4_0, src.rows, src.cols);
+        if (bytes != 0) return MtpBodyPack{F::q4_0, {bytes}};
+    }
+    return std::nullopt;
+}
+
+MtpSource::MtpSource(const checkpoint::Bundle& target,
+                     const std::optional<std::filesystem::path>& drafter_path)
+    : target_(target) {
+    if (drafter_path && !drafter_path->empty()) sidecar_.emplace(*drafter_path);
+}
+
+bool same_checkpoint_path(const std::filesystem::path& a,
+                          const std::filesystem::path& b) noexcept {
+    if (a.empty() && b.empty()) return true;
+    if (a.empty() || b.empty()) return false;
+    std::error_code ec;
+    if (std::filesystem::equivalent(a, b, ec) && !ec) return true;
+    ec.clear();
+    const std::filesystem::path ca = std::filesystem::weakly_canonical(a, ec);
+    if (ec) return a.lexically_normal() == b.lexically_normal();
+    const std::filesystem::path cb = std::filesystem::weakly_canonical(b, ec);
+    if (ec) return a.lexically_normal() == b.lexically_normal();
+    return ca == cb;
+}
+
+MtpMxfp4Layout MtpSource::tierable_mxfp4(int trunk_blocks) const {
+    const auto aligned = [](std::size_t bytes) { return checked::align_up(bytes, 256); };
+    const auto& source = bundle();
+    if (source.gguf()) {
+        const std::string prefix = "blk." + std::to_string(trunk_blocks) + ".";
+        const auto* up = source.find(prefix + "ffn_up_exps.weight");
+        const auto* down = source.find(prefix + "ffn_down_exps.weight");
+        if (!up || !down || up->storage != weights::Storage::mxfp4 ||
+            down->storage != weights::Storage::mxfp4 || !up->bytes || !down->bytes) {
+            return {};
+        }
+        return {checked::add(aligned(up->bytes), aligned(down->bytes)), {up->bytes, down->bytes}};
+    }
+
+    bool has_scales = false;
+    std::size_t bytes = 0;
+    for (const auto& tensor : source.tensors()) {
+        const auto& name = tensor.name;
+        if (name.find("mtp_layers.") == std::string_view::npos ||
+            name.find(".experts.") == std::string_view::npos || name.ends_with(".qscale_act")) {
+            continue;
+        }
+        if (name.ends_with(".trellis")) return {};
+        has_scales |= name.ends_with(".weight_scale");
+        bytes = checked::add(bytes, aligned(tensor.bytes));
+    }
+    return has_scales ? MtpMxfp4Layout{bytes, {}} : MtpMxfp4Layout{};
 }
 
 }  // namespace seppia::models::nemochonk

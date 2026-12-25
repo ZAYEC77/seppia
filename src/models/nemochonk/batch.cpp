@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <vector>
 
 namespace seppia::models::nemochonk {
 namespace {
@@ -55,6 +56,27 @@ SlotSampleResult NemochonkRuntime::sample_slot_logits(int32_t slot_id, const Slo
             : state_->dev_logits;
     return state_->batch_sampler.sample_single_logits(
         slot_id, logits_dev, model_.vocab_size, sampling, bitmask_host, bitmask_stride_words,
+        stream_.get());
+}
+
+SlotSampleResult NemochonkRuntime::sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                                     int64_t logits_stride_elems, int row_idx,
+                                                     const SlotSampling& sampling,
+                                                     const uint32_t* bitmask_host,
+                                                     int bitmask_stride_words) {
+    SEPPIA_CHECK(state_->batch_pool_initialized,
+                 "nemochonk::sample_logits_row: init_batch_pool not called");
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
+                 "nemochonk::sample_logits_row: invalid slot_id");
+    const float* base = logits_dev != nullptr ? logits_dev : state_->dev_batch_logits;
+    const int64_t stride =
+        logits_stride_elems > 0 ? logits_stride_elems : static_cast<int64_t>(model_.vocab_size);
+    SEPPIA_CHECK(base != nullptr && row_idx >= 0, "nemochonk::sample_logits_row: invalid logits");
+    flush_pending_gdp_if_needed(stream_.get());
+    const float* logits_ptr =
+        base + static_cast<std::size_t>(row_idx) * static_cast<std::size_t>(stride);
+    return state_->batch_sampler.sample_single_logits(
+        slot_id, logits_ptr, static_cast<int>(stride), sampling, bitmask_host, bitmask_stride_words,
         stream_.get());
 }
 
@@ -163,8 +185,6 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
     key.flags = static_cast<uint16_t>(k_step_paged_kv) |
                 (any_sparse ? static_cast<uint16_t>(k_step_sparse_dsa) : uint16_t{0}) |
                 (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0}) |
-                (sk.has_modifiers ? static_cast<uint16_t>(k_step_has_modifiers) : uint16_t{0}) |
-                (sk.has_bitmask ? static_cast<uint16_t>(k_step_has_bitmask) : uint16_t{0}) |
                 (defer_gdp ? static_cast<uint16_t>(k_step_defer_gdp) : uint16_t{0}) |
                 (record_dflash_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0});
 
@@ -186,6 +206,9 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
         l2_suspend.emplace(stream);
     }
 
+    if (state_->kv_resident.is_active()) {
+        state_->kv_resident.wait_d2h_on_compute(stream);
+    }
     const bool had_graph = step_graphs_.contains(key);
     run_or_replay_step(key, [&](nn::Ctx& c) {
         emit_step_body(c, key, exec_rows, 0, nullptr, state_->dev_batch_tokens,
@@ -299,7 +322,73 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
             if (si.slot_id == 0) state_->cur_pos = si.seq_tokens + acc;
         }
     }
+    if (state_->kv_resident.is_active()) state_->kv_resident.poll_stats(stream);
     return res;
+}
+
+void NemochonkRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
+                                         std::span<const int> verify_row_buckets,
+                                         std::size_t vram_floor_bytes) {
+    if (!graphs_enabled_ || layer_dump_cb_ || !state_->batch_pool_initialized) return;
+
+    const bool fast = state_->pruned_unembed.ready;
+    const bool taps = drafter_ && num_taps_ > 0 && state_->dev_taps;
+    const Stream stream = stream_.get();
+    step_graphs_.prepare(vram_floor_bytes, [&] {
+        for (int slots : slot_buckets) {
+            if (slots < 1 || slots > state_->max_slots) continue;
+            const bool pruned = fast && pick_step_row_bucket(slots) <= kernels::head::pruned::k_max_rows;
+            prepare_decode(*this, slots, pruned, taps);
+            for (int rows : verify_row_buckets) {
+                if (rows <= slots || rows > slots * k_max_decode_m ||
+                    pick_step_row_bucket(rows) > state_->batch_logits_rows) continue;
+                prepare_batch(*this, {slots, rows, WarmHead::greedy, taps});
+                if (fast && pick_step_row_bucket(rows) <= kernels::head::pruned::k_max_rows) {
+                    prepare_batch(*this, {slots, rows, WarmHead::topk, taps});
+                }
+            }
+        }
+        if (!drafter_ || verify_row_buckets.empty()) return;
+        const int cap = std::min(state_->max_ctx, *std::ranges::max_element(verify_row_buckets));
+        const bool warm_sparse_dsa =
+            model_.indexer_budget > 0 && state_->max_ctx > model_.indexer_budget;
+        const auto warm_solo = [&](int rows, bool sparse_dsa) {
+            if (rows > cap) return;
+            StepGraphKey key{};
+            key.bucket_rows = static_cast<uint8_t>(rows);
+            key.bucket_slots = 1;
+            key.head_kind = fast && rows <= kernels::head::pruned::k_max_rows
+                                ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
+            key.step_kind = rows > 1 ? StepKind::wide_verify : StepKind::linear_decode;
+            key.flags = k_step_paged_kv;
+            if (sparse_dsa) key.flags |= k_step_sparse_dsa;
+            if (edit_plan_.is_active()) key.flags |= k_step_has_edit;
+            if (rows > 1) key.flags |= k_step_defer_gdp;
+            if (taps) key.flags |= k_step_record_taps;
+            prepare_solo(*this, rows, [&](std::span<const int32_t> tokens) {
+                set_inputs(tokens, 0);
+                stage_step_in(stream);
+                if (weights_->embed_on_host) {
+                    auto c = nn::Ctx::over(state_->decode_scratch.data(),
+                                           state_->decode_scratch.capacity_bytes(), stream);
+                    nn::Embedding{weights_->embed, nullptr, &paths(), model_.rms_norm_eps}
+                        .forward_host(c, tokens, {state_->dev_embed_stage, rows, model_.hidden});
+                }
+                run_or_replay_step(key, [&](nn::Ctx& c) {
+                    emit_step_body(c, key, rows, 0, state_->step_in_dev->pos,
+                                   state_->step_in_dev->tokens,
+                                   weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
+                                   nullptr, 1, false, rows > 1, state_->dev_block_tables,
+                                   state_->max_pages_per_slot, state_->dev_logits,
+                                   state_->dev_y_final, 0, taps ? state_->dev_taps : nullptr, nullptr);
+                });
+            });
+        };
+        for (int rows : verify_widths_) {
+            warm_solo(rows, false);
+            if (warm_sparse_dsa) warm_solo(rows, true);
+        }
+    });
 }
 
 }  // namespace seppia::models::nemochonk

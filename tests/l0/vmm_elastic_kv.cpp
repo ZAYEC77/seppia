@@ -6,8 +6,10 @@
 #include "core/memory.h"
 #include "core/stream.h"
 #include "core/vmm.h"
+#include "gpu/layout.h"
 #include "seppia/tier.h"
 
+#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -18,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -33,6 +36,101 @@ std::vector<std::byte> make_pattern(std::size_t bytes, uint8_t seed) {
     return out;
 }
 
+template <class Fn>
+Fn driver_entry(const char* symbol) {
+    void* address = nullptr;
+    constexpr unsigned k_driver_version = 12000;
+    CUDA_CHECK(cudaGetDriverEntryPointByVersion(symbol, &address, k_driver_version,
+                                               cudaEnableDefault));
+    SEPPIA_TEST_CHECK(address != nullptr);
+    return reinterpret_cast<Fn>(address);
+}
+
+void verify_device_probe() {
+    int current = -1;
+    int count = 0;
+    CUDA_CHECK(cudaGetDevice(&current));
+    CUDA_CHECK(cudaGetDeviceCount(&count));
+    SEPPIA_TEST_CHECK(current >= 0 && current < count);
+    const auto get_device = driver_entry<decltype(&cuDeviceGet)>("cuDeviceGet");
+    const auto get_attribute = driver_entry<decltype(&cuDeviceGetAttribute)>("cuDeviceGetAttribute");
+    const auto get_granularity = driver_entry<decltype(&cuMemGetAllocationGranularity)>(
+        "cuMemGetAllocationGranularity");
+    for (int ordinal = 0; ordinal < count; ++ordinal) {
+        CUdevice device{};
+        int supported = 0;
+        SEPPIA_TEST_EQ(get_device(&device, ordinal), CUDA_SUCCESS);
+        constexpr auto k_vmm = CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED;
+        SEPPIA_TEST_EQ(get_attribute(&supported, k_vmm, device), CUDA_SUCCESS);
+        std::size_t expected_bytes = 0;
+        if (supported) {
+            CUmemAllocationProp prop{};
+            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+            prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            prop.location.id = device;
+            SEPPIA_TEST_EQ(get_granularity(&expected_bytes, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+                            CUDA_SUCCESS);
+            SEPPIA_TEST_CHECK(expected_bytes > 0);
+        }
+        SEPPIA_TEST_EQ(cuda::vmm_granularity_bytes(ordinal), expected_bytes);
+        SEPPIA_TEST_EQ(cuda::vmm_supported(ordinal), supported != 0);
+        std::printf("CUDA device=%d VMM=%d granularity=%zu\n", ordinal, supported, expected_bytes);
+    }
+    const std::array invalid_ids{std::numeric_limits<int>::min(), -2, count,
+                                 std::numeric_limits<int>::max()};
+    for (const int invalid : invalid_ids) {
+        SEPPIA_TEST_THROWS((void)cuda::vmm_granularity_bytes(invalid), std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)cuda::vmm_supported(invalid), std::invalid_argument);
+    }
+    int after = -1;
+    CUDA_CHECK(cudaGetDevice(&after));
+    SEPPIA_TEST_EQ(after, current);
+    SEPPIA_TEST_EQ(cuda::vmm_granularity_bytes(-1), cuda::vmm_granularity_bytes(current));
+    SEPPIA_TEST_EQ(cuda::vmm_supported(), cuda::vmm_supported(current));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void verify_driver_mapping() {
+    if (!cuda::vmm_supported()) return;
+    const auto gran = cuda::vmm_granularity_bytes();
+    SEPPIA_TEST_CHECK(gran > 0);
+    constexpr int cap = 33;
+    constexpr int layers = 3;
+    constexpr int tokens = 16;
+    std::array<std::size_t, 4> strides{gran / 16, gran / 9 + 1, 257, gran / 32 + 3};
+    auto layout = gpu::KvFormatFootprint::layered(
+        tokens, layers, strides[0], strides[1], strides[2], strides[3]);
+    layout.granularity_bytes = gran;
+    std::array<std::array<cuda::Heap, 4>, layers> heaps{};
+    for (auto& layer : heaps) {
+        for (std::size_t i = 0; i < layer.size(); ++i) {
+            layer[i].reserve(cap * strides[i]);
+            SEPPIA_TEST_CHECK(!layer[i].is_fallback());
+        }
+    }
+    std::array<std::size_t, cap + 1> observed{};
+    for (int p = 1; p <= cap; ++p) {
+        for (auto& layer : heaps) {
+            for (std::size_t i = 0; i < layer.size(); ++i) {
+                layer[i].grow(static_cast<std::size_t>(p) * strides[i]);
+                observed[p] += layer[i].mapped_bytes();
+            }
+        }
+        SEPPIA_TEST_EQ(layout.mapped_bytes(p), observed[p]);
+    }
+    for (int p = 1; p <= cap; ++p) {
+        for (const auto budget : {observed[p] - 1, observed[p], observed[p] + 1}) {
+            int best = 0;
+            for (int q = 1; q <= cap; ++q) {
+                if (observed[q] <= budget) best = q;
+            }
+            SEPPIA_TEST_EQ(layout.fitting_pages(budget, cap) * tokens, best * tokens);
+        }
+    }
+    std::printf("CUDA KV planes=%zu granularity=%zu observed_peak=%zu capacity_checks=%d\n",
+                heaps.size() * strides.size(), gran, observed.back(), cap * 3);
+}
+
 void verify_vmm_reservoir_and_dual_heap_elasticity(const GpuContext& ctx) {
     if (!cuda::vmm_supported()) return;
     constexpr std::size_t k_mib = std::size_t{1} << 20;
@@ -42,6 +140,8 @@ void verify_vmm_reservoir_and_dual_heap_elasticity(const GpuContext& ctx) {
     cuda::Heap moe_heap;
     kv_heap.reserve(16 * k_mib);
     moe_heap.reserve(16 * k_mib);
+    SEPPIA_TEST_EQ(cuda::vmm_granularity_bytes(), kv_heap.granularity_bytes());
+    SEPPIA_TEST_EQ(cuda::vmm_granularity_bytes(), moe_heap.granularity_bytes());
 
     const std::size_t gran = std::max<std::size_t>(kv_heap.granularity_bytes(), 2 * k_mib);
     void* const kv_base = kv_heap.base();
@@ -251,10 +351,13 @@ int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("vmm_elastic_kv", [] {
         GpuContext ctx;
+        verify_device_probe();
+        verify_driver_mapping();
         verify_vmm_reservoir_and_dual_heap_elasticity(ctx);
         ctx.sync();
 
         VramScope vram;
+        verify_driver_mapping();
         verify_vmm_reservoir_and_dual_heap_elasticity(ctx);
         verify_64bit_va_span_and_chunked_dma_pack(ctx);
         verify_3tier_gpu_l1_l2_l3_flush_and_reopen(ctx);

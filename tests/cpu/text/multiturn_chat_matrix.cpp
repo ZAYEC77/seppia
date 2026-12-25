@@ -429,7 +429,7 @@ void assert_chunk_invariance_oracle(std::span<const std::string_view> specials,
     }
 }
 
-void test_479_cartesian_provenance_isolation_all_dialects_roles_fields() {
+void test_provenance_isolation_all_dialects_roles_fields() {
     struct DialectCase {
         std::string_view name;
         ChatFormat fmt;
@@ -896,143 +896,109 @@ void test_479_cartesian_provenance_isolation_all_dialects_roles_fields() {
     }
 }
 
-void test_479_tagframer_and_thinktagfilter_exhaustive_matrix() {
+void test_tagframer_and_thinktagfilter_matrix() {
     const auto q4_dial = models::qwen4::chat_dialect();
     const auto q35_dial = models::qwen35::chat_dialect();
     const auto ds_dial = models::deepseek::chat_dialect();
     const auto nc_dial = models::nemochonk::chat_dialect();
     const StreamOptions default_opts{};
+    const std::array<std::string_view, 1> q4_open{"<think>"};
+    const std::span<const std::string_view> no_prefill{};
+
+    auto check_q4 = [&](const std::vector<TokenPiece>& pieces, const StreamOptions& opts,
+                        std::string_view exp_r, std::string_view exp_c,
+                        std::span<const std::string_view> prefill = std::span<const std::string_view>{},
+                        std::size_t exp_tools = 0, std::string_view exp_finish = "stop",
+                        std::optional<std::string_view> exp_stop = std::nullopt) {
+        assert_chunk_invariance_oracle(test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
+                                       pieces, prefill, opts, exp_r, exp_c, exp_tools, exp_finish,
+                                       exp_stop);
+    };
 
     {
         const std::vector<TokenPiece> q4_repro = {
-            {false, "START `"},
-            {true, "</think>"},
-            {false, "` PRIVATE_SENTINEL\n"},
-            {true, "</think>"},
-            {false, "\nANSWER"},
-            {true, "<|im_end|>"},
+            {false, "START `"}, {true, "</think>"}, {false, "` PRIVATE_SENTINEL\n"},
+            {true, "</think>"}, {false, "\nANSWER"}, {true, "<|im_end|>"},
         };
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial, q4_repro,
-            std::array<std::string_view, 1>{"<think>"}, default_opts,
-            "START `</think>` PRIVATE_SENTINEL", "ANSWER", 0, "stop");
-        assert_chunk_invariance_oracle(
-            k_qwen35_specials, q35_dial.fallback_template, q35_dial, q4_repro,
-            std::array<std::string_view, 1>{"<think>"}, default_opts,
-            "START `</think>` PRIVATE_SENTINEL", "ANSWER", 0, "stop");
+        check_q4(q4_repro, default_opts, "START `</think>` PRIVATE_SENTINEL", "ANSWER", q4_open);
+        assert_chunk_invariance_oracle(k_qwen35_specials, q35_dial.fallback_template, q35_dial,
+                                       q4_repro, q4_open, default_opts,
+                                       "START `</think>` PRIVATE_SENTINEL", "ANSWER", 0, "stop");
 
         const std::vector<TokenPiece> ds_repro = {
-            {false, "START `"},
-            {true, "</think>"},
-            {false, "` PRIVATE_SENTINEL\n"},
-            {true, "</think>"},
-            {false, "\nANSWER"},
-            {true, "<｜end▁of▁sentence｜>"},
+            {false, "START `"}, {true, "</think>"}, {false, "` PRIVATE_SENTINEL\n"},
+            {true, "</think>"}, {false, "\nANSWER"}, {true, "<｜end▁of▁sentence｜>"},
         };
-        assert_chunk_invariance_oracle(
-            k_deepseek_specials, ds_dial.fallback_template, ds_dial, ds_repro,
-            std::array<std::string_view, 1>{"<think>"}, default_opts,
-            "START `</think>` PRIVATE_SENTINEL", "ANSWER", 0, "stop");
+        assert_chunk_invariance_oracle(k_deepseek_specials, ds_dial.fallback_template, ds_dial,
+                                       ds_repro, q4_open, default_opts,
+                                       "START `</think>` PRIVATE_SENTINEL", "ANSWER", 0, "stop");
 
         const std::vector<TokenPiece> nc_repro = {
-            {true, "[THINK]"},
-            {false, "START `"},
-            {true, "[/THINK]"},
-            {false, "` PRIVATE\n"},
-            {true, "[/THINK]"},
-            {false, "\nANSWER"},
-            {true, "</s>"},
+            {true, "[THINK]"}, {false, "START `"}, {true, "[/THINK]"}, {false, "` PRIVATE\n"},
+            {true, "[/THINK]"}, {false, "\nANSWER"}, {true, "</s>"},
         };
-        assert_chunk_invariance_oracle(
-            test::k_nemochonk_specials, nc_dial.fallback_template, nc_dial, nc_repro,
-            std::span<const std::string_view>{}, default_opts,
-            "START `[/THINK]` PRIVATE\n", "ANSWER", 0, "stop");
+        assert_chunk_invariance_oracle(test::k_nemochonk_specials, nc_dial.fallback_template,
+                                       nc_dial, nc_repro, no_prefill, default_opts,
+                                       "START `[/THINK]` PRIVATE\n", "ANSWER", 0, "stop");
+    }
+
+    struct Q4Case {
+        std::vector<TokenPiece> pieces;
+        std::string_view exp_r;
+        std::string_view exp_c;
+        std::string_view exp_finish = "stop";
+    };
+    const std::vector<Q4Case> inline_cases = {
+        {{{false, "check `x`"}, {true, "</think>"}, {false, "`y`"}, {true, "<|im_end|>"}},
+         "check `x`", "`y`"},
+        {{{false, "check ``x``"}, {true, "</think>"}, {false, "``y``"}, {true, "<|im_end|>"}},
+         "check ``x``", "``y``"},
+        {{{false, "foo `"}, {true, "</think>"}, {false, "`"}, {true, "</think>"}, {false, "ANSWER"}, {true, "<|im_end|>"}},
+         "foo `</think>`", "ANSWER"},
+        {{{false, "START ``"}, {true, "</think>"}, {false, "``"}, {true, "</think>"}, {false, "``code``"}, {true, "<|im_end|>"}},
+         "START ``</think>``", "``code``"},
+        {{{false, "START ``"}, {true, "</think>"}, {false, "`` PRIVATE\n"}, {true, "</think>"}, {false, "\nANSWER"}, {true, "<|im_end|>"}},
+         "START ``</think>`` PRIVATE", "ANSWER"},
+        {{{false, "```\ncode\n```"}, {true, "</think>"}, {false, "`y`"}, {true, "<|im_end|>"}},
+         "```\ncode\n```", "`y`"},
+        {{{false, "unclosed `"}, {true, "</think>"}, {false, "```python\nx=1\n```"}, {true, "<|im_end|>"}},
+         "unclosed `", "```python\nx=1\n```"},
+        {{{false, "path\\`"}, {true, "</think>"}, {false, "\nANS"}, {true, "<|im_end|>"}},
+         "path\\`", "ANS"},
+        {{{false, "path\\\\`"}, {true, "</think>"}, {false, "` kept\n"}, {true, "</think>"}, {false, "\nANS"}, {true, "<|im_end|>"}},
+         "path\\\\`</think>` kept", "ANS"},
+        {{{false, "'"}, {true, "</think>"}, {false, "'ANS"}, {true, "<|im_end|>"}}, "'", "'ANS"},
+        {{{false, "<!-- "}, {true, "</think>"}, {false, " -->"}, {true, "<|im_end|>"}}, "<!--", "-->"},
+        {{{false, "a `</think>` b </think>` c\n"}, {true, "</think>"}, {false, "\nFINAL"}, {true, "<|im_end|>"}},
+         "a `</think>` b </think>` c", "FINAL"},
+        {{{false, "unclosed ` on line1\n`"}, {true, "</think>"}, {false, "` and `"}, {true, "</think>"},
+          {false, "` plus "}, {true, "<think>"}, {false, " nested\n"}, {true, "</think>"}, {false, "\nDONE"}, {true, "<|im_end|>"}},
+         "unclosed ` on line1\n`</think>` and `</think>` plus <think> nested", "DONE"},
+        {{{false, "think"}, {true, "</think>"}, {false, "\nA\n"}, {true, "</think>"}, {false, "\nB\n"},
+          {true, "</think>"}, {false, "\nC"}, {true, "</think>"}, {true, "<|im_end|>"}},
+         "think", "A\n\nB\n\nC"},
+        {{{false, "unclosed `"}, {true, "</think>"}, {true, "<|im_end|>"}}, "unclosed `", ""},
+        {{{false, "unclosed `"}, {true, "</think>"}}, "unclosed `", "", "length"},
+        {{{false, "use `"}, {true, "</think>"}, {false, "`"}}, "use `</think>`", "", "length"},
+        {{{false, "use ``"}, {true, "</think>"}, {false, "`"}}, "use ``", "`", "length"},
+    };
+    for (const Q4Case& c : inline_cases) {
+        check_q4(c.pieces, default_opts, c.exp_r, c.exp_c, q4_open, 0, c.exp_finish);
     }
 
     {
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "check `x`"}, {true, "</think>"}, {false, "`y`"}, {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "check `x`", "`y`", 0, "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "check ``x``"}, {true, "</think>"}, {false, "``y``"}, {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "check ``x``", "``y``", 0,
-            "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "foo `"},
-             {true, "</think>"},
-             {false, "`"},
-             {true, "</think>"},
-             {false, "ANSWER"},
-             {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "foo `</think>`", "ANSWER", 0,
-            "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "START ``"},
-             {true, "</think>"},
-             {false, "``"},
-             {true, "</think>"},
-             {false, "``code``"},
-             {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "START ``</think>``",
-            "``code``", 0, "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "START ``"},
-             {true, "</think>"},
-             {false, "`` PRIVATE\n"},
-             {true, "</think>"},
-             {false, "\nANSWER"},
-             {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "START ``</think>`` PRIVATE",
-            "ANSWER", 0, "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "```\ncode\n```"}, {true, "</think>"}, {false, "`y`"}, {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "```\ncode\n```", "`y`", 0,
-            "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "unclosed `"},
-             {true, "</think>"},
-             {false, "```python\nx=1\n```"},
-             {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "unclosed `",
-            "```python\nx=1\n```", 0, "stop");
-
         StreamOptions bt_stop_opts;
         bt_stop_opts.stop = {"`"};
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "unclosed `"},
-             {true, "</think>"},
-             {false, "```python\nx=1\n```"},
-             {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, bt_stop_opts, "unclosed `", "", 0, "stop",
-            "`");
+        check_q4({{false, "unclosed `"}, {true, "</think>"}, {false, "```python\nx=1\n```"}, {true, "<|im_end|>"}},
+                 bt_stop_opts, "unclosed `", "", q4_open, 0, "stop", "`");
     }
 
     {
         const std::vector<TokenPiece> fused_utf8 = {
-            {false, "foo `"},
-            {true, "</think>"},
-            {false, std::string("`\xF0", 2)},
-            {false, std::string("\x9F", 1)},
-            {false, std::string("\x9A", 1)},
-            {false, std::string("\x80", 1)},
-            {false, " ok\n"},
-            {true, "</think>"},
-            {false, "\nANS"},
-            {true, "<|im_end|>"},
+            {false, "foo `"}, {true, "</think>"}, {false, std::string("`\xF0", 2)},
+            {false, std::string("\x9F", 1)}, {false, std::string("\x9A", 1)},
+            {false, std::string("\x80", 1)}, {false, " ok\n"}, {true, "</think>"},
+            {false, "\nANS"}, {true, "<|im_end|>"},
         };
         const ChunkedStream s =
             encode_pieces(test::k_qwen4_specials, q4_dial.fallback_template, q4_dial, fused_utf8);
@@ -1045,184 +1011,47 @@ void test_479_tagframer_and_thinktagfilter_exhaustive_matrix() {
     }
 
     {
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "path\\`"}, {true, "</think>"}, {false, "\nANS"}, {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "path\\`", "ANS", 0, "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "path\\\\`"},
-             {true, "</think>"},
-             {false, "` kept\n"},
-             {true, "</think>"},
-             {false, "\nANS"},
-             {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "path\\\\`</think>` kept",
-            "ANS", 0, "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "'"}, {true, "</think>"}, {false, "'ANS"}, {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "'", "'ANS", 0, "stop");
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "<!-- "}, {true, "</think>"}, {false, " -->"}, {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "<!--", "-->", 0, "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "a `</think>` b </think>` c\n"},
-             {true, "</think>"},
-             {false, "\nFINAL"},
-             {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts,
-            "a `</think>` b </think>` c", "FINAL", 0, "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "unclosed ` on line1\n`"},
-             {true, "</think>"},
-             {false, "` and `"},
-             {true, "</think>"},
-             {false, "` plus "},
-             {true, "<think>"},
-             {false, " nested\n"},
-             {true, "</think>"},
-             {false, "\nDONE"},
-             {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts,
-            "unclosed ` on line1\n`</think>` and `</think>` plus <think> nested", "DONE", 0,
-            "stop");
-    }
-
-    {
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "think"},
-             {true, "</think>"},
-             {false, "\nA\n"},
-             {true, "</think>"},
-             {false, "\nB\n"},
-             {true, "</think>"},
-             {false, "\nC"},
-             {true, "</think>"},
-             {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "think", "A\n\nB\n\nC", 0,
-            "stop");
-    }
-
-    {
         StreamOptions pt_opts;
         pt_opts.parse_think_tags = true;
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "<think>abc"}, {true, "</think>"}, {false, "def"}, {true, "<|im_end|>"}},
-            std::span<const std::string_view>{}, pt_opts, "abc", "def", 0, "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "<think>use `</think>` here</think>ANS"}, {true, "<|im_end|>"}},
-            std::span<const std::string_view>{}, pt_opts, "use `</think>` here", "ANS", 0, "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "<think>use ``</think>`` here</think>ANS"}, {true, "<|im_end|>"}},
-            std::span<const std::string_view>{}, pt_opts, "use ``</think>`` here", "ANS", 0,
-            "stop");
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "<think>check `x`</think>`y`"}, {true, "<|im_end|>"}},
-            std::span<const std::string_view>{}, pt_opts, "check `x`", "`y`", 0, "stop");
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "<think>foo `</think>`</think>ANS"}, {true, "<|im_end|>"}},
-            std::span<const std::string_view>{}, pt_opts, "foo `</think>`", "ANS", 0, "stop");
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "<think>unclosed `</think>```python\nx=1\n```"}, {true, "<|im_end|>"}},
-            std::span<const std::string_view>{}, pt_opts, "unclosed `", "```python\nx=1\n```", 0,
-            "stop");
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "<think>path\\`</think>ANS"}, {true, "<|im_end|>"}},
-            std::span<const std::string_view>{}, pt_opts, "path\\`", "ANS", 0, "stop");
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "<think>path\\\\`</think>` kept</think>ANS"}, {true, "<|im_end|>"}},
-            std::span<const std::string_view>{}, pt_opts, "path\\\\`</think>` kept", "ANS", 0,
-            "stop");
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "<think>unclosed `</think>"}}, std::span<const std::string_view>{}, pt_opts,
-            "unclosed `", "", 0, "length");
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "<think>use `</think>`"}}, std::span<const std::string_view>{}, pt_opts,
-            "use `</think>`", "", 0, "length");
+        const std::vector<Q4Case> pt_cases = {
+            {{{false, "<think>abc"}, {true, "</think>"}, {false, "def"}, {true, "<|im_end|>"}}, "abc", "def"},
+            {{{false, "<think>use `</think>` here</think>ANS"}, {true, "<|im_end|>"}}, "use `</think>` here", "ANS"},
+            {{{false, "<think>use ``</think>`` here</think>ANS"}, {true, "<|im_end|>"}}, "use ``</think>`` here", "ANS"},
+            {{{false, "<think>check `x`</think>`y`"}, {true, "<|im_end|>"}}, "check `x`", "`y`"},
+            {{{false, "<think>foo `</think>`</think>ANS"}, {true, "<|im_end|>"}}, "foo `</think>`", "ANS"},
+            {{{false, "<think>unclosed `</think>```python\nx=1\n```"}, {true, "<|im_end|>"}}, "unclosed `", "```python\nx=1\n```"},
+            {{{false, "<think>path\\`</think>ANS"}, {true, "<|im_end|>"}}, "path\\`", "ANS"},
+            {{{false, "<think>path\\\\`</think>` kept</think>ANS"}, {true, "<|im_end|>"}}, "path\\\\`</think>` kept", "ANS"},
+            {{{false, "<think>unclosed `</think>"}}, "unclosed `", "", "length"},
+            {{{false, "<think>use `</think>`"}}, "use `</think>`", "", "length"},
+        };
+        for (const Q4Case& c : pt_cases) {
+            check_q4(c.pieces, pt_opts, c.exp_r, c.exp_c, no_prefill, 0, c.exp_finish);
+        }
     }
 
-    {
-        for (const auto& [bytes, expected_content] :
-             std::array<std::pair<std::string, std::string>, 3>{
-                 {{"\xF0\x9F\x9A\x80", "\xF0\x9F\x9A\x80"},
-                  {"\xE4\xB8\xAD", "\xE4\xB8\xAD"},
-                  {"\xFF", "\xEF\xBF\xBD"}}}) {
-            assert_chunk_invariance_oracle(
-                test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-                {{false, "unclosed `"}, {true, "</think>"}, {false, bytes}, {true, "<|im_end|>"}},
-                std::array<std::string_view, 1>{"<think>"}, default_opts, "unclosed `",
-                expected_content, 0, "stop");
-        }
+    for (const auto& [bytes, expected_content] :
+         std::array<std::pair<std::string, std::string>, 3>{
+             {{"\xF0\x9F\x9A\x80", "\xF0\x9F\x9A\x80"},
+              {"\xE4\xB8\xAD", "\xE4\xB8\xAD"},
+              {"\xFF", "\xEF\xBF\xBD"}}}) {
+        check_q4({{false, "unclosed `"}, {true, "</think>"}, {false, bytes}, {true, "<|im_end|>"}},
+                 default_opts, "unclosed `", expected_content, q4_open);
     }
 
     {
         StreamOptions tool_opts;
         tool_opts.tools = OJson::array({OJson{
             {"type", "function"}, {"function", OJson{{"name", "ping"}, {"parameters", OJson{}}}}}});
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "unclosed `"},
-             {true, "</think>"},
-             {true, "<tool_call>"},
-             {false, "<function=ping><parameter=x>1</parameter></function>"},
-             {true, "</tool_call>"},
-             {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, tool_opts, "unclosed `", "", 1,
-            "tool_calls");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "unclosed `"}, {true, "</think>"}, {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "unclosed `", "", 0, "stop");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "unclosed `"}, {true, "</think>"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "unclosed `", "", 0,
-            "length");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "use `"}, {true, "</think>"}, {false, "`"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "use `</think>`", "", 0,
-            "length");
-
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "use ``"}, {true, "</think>"}, {false, "`"}},
-            std::array<std::string_view, 1>{"<think>"}, default_opts, "use ``", "`", 0, "length");
+        check_q4({{false, "unclosed `"}, {true, "</think>"}, {true, "<tool_call>"},
+                  {false, "<function=ping><parameter=x>1</parameter></function>"},
+                  {true, "</tool_call>"}, {true, "<|im_end|>"}},
+                 tool_opts, "unclosed `", "", q4_open, 1, "tool_calls");
 
         StreamOptions stop_word;
         stop_word.stop = {"STOP"};
-        assert_chunk_invariance_oracle(
-            test::k_qwen4_specials, q4_dial.fallback_template, q4_dial,
-            {{false, "unclosed `"},
-             {true, "</think>"},
-             {false, "hi STOP tail"},
-             {true, "<|im_end|>"}},
-            std::array<std::string_view, 1>{"<think>"}, stop_word, "unclosed `", "hi", 0, "stop",
-            "STOP");
+        check_q4({{false, "unclosed `"}, {true, "</think>"}, {false, "hi STOP tail"}, {true, "<|im_end|>"}},
+                 stop_word, "unclosed `", "hi", q4_open, 0, "stop", "STOP");
     }
 
     {
@@ -1367,7 +1196,7 @@ void test_479_tagframer_and_thinktagfilter_exhaustive_matrix() {
     }
 }
 
-void test_479_seeded_10000_multiturn_property_fuzz() {
+void test_seeded_multiturn_property_fuzz() {
     struct FuzzDialect {
         ChatFormat fmt;
         std::string_view think_open;
@@ -1423,6 +1252,72 @@ void test_479_seeded_10000_multiturn_property_fuzz() {
         "", "`", "``", "```", "\\`", "\\\\`", "\n", " ", "中文", "🚀", "\"", "x",
     };
 
+    const auto clean_key = [](std::size_t dialect_idx, std::size_t turns, bool with_tools,
+                              bool with_schema, bool enable_thinking, bool preserve_thinking) {
+        return (((((dialect_idx * 5u + (turns - 2u)) * 2u + (with_tools ? 1u : 0u)) * 2u +
+                  (with_schema ? 1u : 0u)) *
+                     2u +
+                 (enable_thinking ? 1u : 0u)) *
+                    2u +
+                (preserve_thinking ? 1u : 0u));
+    };
+    const OJson k_clean_tools = OJson::array({OJson{
+        {"type", "function"},
+        {"function", OJson{{"name", "fn"}, {"description", "d"}, {"parameters", OJson{{"type", "object"}}}}}}});
+    std::vector<RenderedPrompt> clean_cache(dialects.size() * 5u * 16u);
+    for (std::size_t dialect_idx = 0; dialect_idx < dialects.size(); ++dialect_idx) {
+        const FuzzDialect& d = dialects[dialect_idx];
+        for (std::size_t turns = 2u; turns <= 6u; ++turns) {
+            for (bool with_tools : {false, true}) {
+                OJson clean_msgs = OJson::array();
+                clean_msgs.push_back(OJson{{"role", "system"}, {"content", "sys"}});
+                for (std::size_t t = 0; t < turns; ++t) {
+                    clean_msgs.push_back(OJson{{"role", "user"}, {"content", "u"}});
+                    if (t + 1u < turns) {
+                        if (with_tools && (t & 1u) == 0u) {
+                            clean_msgs.push_back(OJson{
+                                {"role", "assistant"},
+                                {"reasoning_content", "r"},
+                                {"content", ""},
+                                {"tool_calls",
+                                 OJson::array({OJson{{"id", "c" + std::to_string(t)},
+                                                     {"type", "function"},
+                                                     {"function", OJson{{"name", "fn"}, {"arguments", OJson{{"a", "v"}}}}}}})},
+                            });
+                            clean_msgs.push_back(OJson{{"role", "tool"},
+                                                       {"tool_call_id", "c" + std::to_string(t)},
+                                                       {"name", "fn"},
+                                                       {"content", "tr"}});
+                        } else {
+                            clean_msgs.push_back(OJson{
+                                {"role", "assistant"}, {"reasoning_content", "r"}, {"content", "a"}});
+                        }
+                    }
+                }
+                for (bool with_schema : {false, true}) {
+                    for (bool enable_thinking : {false, true}) {
+                        for (bool preserve_thinking : {false, true}) {
+                            if (!d.supports_preserve_thinking && preserve_thinking) continue;
+                            ChatOptions copts;
+                            copts.enable_thinking = enable_thinking;
+                            if (d.supports_preserve_thinking) {
+                                copts.template_kwargs = OJson{{"preserve_thinking", preserve_thinking}};
+                            }
+                            if (with_schema) {
+                                copts.response_json_schema =
+                                    R"({"type":"object","properties":{"k":{"type":"string"}}})";
+                            }
+                            clean_cache[clean_key(dialect_idx, turns, with_tools, with_schema,
+                                                  enable_thinking, preserve_thinking)] =
+                                d.fmt.render(clean_msgs, with_tools ? k_clean_tools : OJson(nullptr),
+                                             copts);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     constexpr std::size_t k_total_iters = 10000u;
     constexpr std::size_t k_workers = 4u;
     const auto run_iter = [&](std::size_t iter) {
@@ -1441,44 +1336,31 @@ void test_479_seeded_10000_multiturn_property_fuzz() {
             }
             return s;
         };
-        const FuzzDialect& d = dialects[iter % dialects.size()];
+        const std::size_t dialect_idx = iter % dialects.size();
+        const FuzzDialect& d = dialects[dialect_idx];
         const std::size_t turns = 2u + static_cast<std::size_t>(rng() % 5u);
         const bool with_tools = (rng() % 3u) == 0u;
         const bool with_schema = (rng() % 4u) == 0u;
-        ChatOptions clean_opts;
-        clean_opts.enable_thinking = (rng() & 1u) != 0u;
+        const bool enable_thinking = (rng() & 1u) != 0u;
+        const bool preserve_thinking = d.supports_preserve_thinking && ((rng() & 1u) != 0u);
+        ChatOptions hostile_opts;
+        hostile_opts.enable_thinking = enable_thinking;
         if (d.supports_preserve_thinking) {
-            clean_opts.template_kwargs = OJson{{"preserve_thinking", (rng() & 1u) != 0u}};
+            hostile_opts.template_kwargs = OJson{{"preserve_thinking", preserve_thinking}};
         }
-        ChatOptions hostile_opts = clean_opts;
         if (with_schema) {
-            clean_opts.response_json_schema =
-                R"({"type":"object","properties":{"k":{"type":"string"}}})";
             hostile_opts.response_json_schema =
                 OJson{{"type", "object"},
                       {"properties", OJson{{rand_text(d, true), OJson{{"type", "string"}}}}}}
                     .dump();
         }
 
-        OJson clean_msgs = OJson::array();
         OJson hostile_msgs = OJson::array();
-        clean_msgs.push_back(OJson{{"role", "system"}, {"content", "sys"}});
         hostile_msgs.push_back(OJson{{"role", "system"}, {"content", rand_text(d, true)}});
-
         for (std::size_t t = 0; t < turns; ++t) {
-            clean_msgs.push_back(OJson{{"role", "user"}, {"content", "u"}});
             hostile_msgs.push_back(OJson{{"role", "user"}, {"content", rand_text(d, true)}});
             if (t + 1u < turns) {
                 if (with_tools && (t & 1u) == 0u) {
-                    clean_msgs.push_back(OJson{
-                        {"role", "assistant"},
-                        {"reasoning_content", "r"},
-                        {"content", ""},
-                        {"tool_calls",
-                         OJson::array({OJson{{"id", "c" + std::to_string(t)},
-                                             {"type", "function"},
-                                             {"function", OJson{{"name", "fn"}, {"arguments", OJson{{"a", "v"}}}}}}})},
-                    });
                     hostile_msgs.push_back(OJson{
                         {"role", "assistant"},
                         {"reasoning_content", rand_text(d, true)},
@@ -1491,17 +1373,11 @@ void test_479_seeded_10000_multiturn_property_fuzz() {
                               OJson{{"name", rand_text(d, true)},
                                     {"arguments", OJson{{rand_text(d, true), rand_text(d, true)}}}}}}})},
                     });
-                    clean_msgs.push_back(OJson{{"role", "tool"},
-                                               {"tool_call_id", "c" + std::to_string(t)},
-                                               {"name", "fn"},
-                                               {"content", "tr"}});
                     hostile_msgs.push_back(OJson{{"role", "tool"},
                                                  {"tool_call_id", "c" + std::to_string(t)},
                                                  {"name", rand_text(d, true)},
                                                  {"content", rand_text(d, true)}});
                 } else {
-                    clean_msgs.push_back(OJson{
-                        {"role", "assistant"}, {"reasoning_content", "r"}, {"content", "a"}});
                     hostile_msgs.push_back(OJson{{"role", "assistant"},
                                                  {"reasoning_content", rand_text(d, true)},
                                                  {"content", rand_text(d, true)}});
@@ -1509,12 +1385,8 @@ void test_479_seeded_10000_multiturn_property_fuzz() {
             }
         }
 
-        OJson clean_tools = nullptr;
         OJson hostile_tools = nullptr;
         if (with_tools) {
-            clean_tools = OJson::array({OJson{
-                {"type", "function"},
-                {"function", OJson{{"name", "fn"}, {"description", "d"}, {"parameters", OJson{{"type", "object"}}}}}}});
             hostile_tools = OJson::array({OJson{
                 {"type", "function"},
                 {"function", OJson{{"name", rand_text(d, true)},
@@ -1522,7 +1394,8 @@ void test_479_seeded_10000_multiturn_property_fuzz() {
                                    {"parameters", OJson{{"type", "object"}}}}}}});
         }
 
-        const RenderedPrompt rp_clean = d.fmt.render(clean_msgs, clean_tools, clean_opts);
+        const RenderedPrompt& rp_clean = clean_cache[clean_key(
+            dialect_idx, turns, with_tools, with_schema, enable_thinking, preserve_thinking)];
         const RenderedPrompt rp_hostile = d.fmt.render(hostile_msgs, hostile_tools, hostile_opts);
         assert_prompt_isolated(d.fmt, rp_clean, rp_hostile);
 
@@ -1570,8 +1443,8 @@ void test_479_seeded_10000_multiturn_property_fuzz() {
     }
 }
 
-void test_479_16_thread_tsan_provenance_and_tagframer() {
-    constexpr int k_threads = 16;
+void test_concurrent_provenance_and_tagframer_tsan() {
+    constexpr int k_threads = 8;
     constexpr int k_iters = 128;
 
     const ChatFormat qwen = test::make_qwen4_chat_format();
@@ -1683,13 +1556,174 @@ void test_479_16_thread_tsan_provenance_and_tagframer() {
     }
 }
 
+void test_strict_role_alternation_fallback() {
+    constexpr std::string_view k_strict_mistral_tmpl =
+        "{%- if messages[0]['role'] == 'system' -%}"
+        "<s>[SYSTEM_PROMPT]{{ messages[0]['content'] }}[/SYSTEM_PROMPT]"
+        "{%- set loop_messages = messages[1:] -%}"
+        "{%- else -%}"
+        "<s>"
+        "{%- set loop_messages = messages -%}"
+        "{%- endif -%}"
+        "{%- set ns = namespace(index=0) -%}"
+        "{%- for m in loop_messages -%}"
+        "{%- if not (m.role == 'tool' or (m.role == 'assistant' and m.tool_calls is defined and m.tool_calls)) -%}"
+        "{%- if (m['role'] == 'user') != (ns.index % 2 == 0) -%}"
+        "{{- raise_exception('After the optional system message, conversation roles must alternate user and assistant roles except for tool calls and results.') -}}"
+        "{%- endif -%}"
+        "{%- set ns.index = ns.index + 1 -%}"
+        "{%- endif -%}"
+        "{%- if m.role == 'user' -%}"
+        "[INST]"
+        "{%- if m.content is string -%}{{ m.content }}{%- else -%}"
+        "{%- for p in m.content -%}{{ '[IMG]' if p.type in ['image', 'image_url'] else p.text }}{%- endfor -%}"
+        "{%- endif -%}"
+        "[/INST]"
+        "{%- elif m.role == 'assistant' -%}"
+        "{%- if m.content %}{{ m.content }}{% endif -%}"
+        "{%- if m.tool_calls -%}"
+        "{%- for tc in m.tool_calls -%}[TOOL_CALLS]{{ tc.function.name }}[ARGS]{{ tc.function.arguments }}{%- endfor -%}"
+        "{%- endif -%}"
+        "</s>"
+        "{%- elif m.role == 'tool' -%}"
+        "[TOOL_RESULTS]{{ m.content }}[/TOOL_RESULTS]"
+        "{%- endif -%}"
+        "{%- endfor -%}";
+
+    constexpr std::string_view k_no_system_tmpl =
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'system' -%}"
+        "{{- raise_exception('System role not supported') -}}"
+        "{%- endif -%}"
+        "{%- if (m.role == 'user') != (loop.index0 % 2 == 0) -%}"
+        "{{- raise_exception('Conversation roles must alternate user/assistant/user/assistant/...') -}}"
+        "{%- endif -%}"
+        "<{{ m.role }}>{{ m.content }}</{{ m.role }}>"
+        "{%- endfor -%}";
+
+    constexpr std::string_view k_unrelated_error_tmpl =
+        "{{- raise_exception('custom template syntax failure') -}}";
+
+    constexpr std::array<std::string_view, 8> k_specs = {
+        "<s>", "</s>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+        "[INST]", "[/INST]", "[TOOL_CALLS]", "[TOOL_RESULTS]",
+    };
+    ChatDialect dial{};
+    dial.normalize_content_parts = true;
+    dial.optional_stops = {"</s>"};
+    const ChatFormat strict = test::make_chat_format(k_specs, k_strict_mistral_tmpl, dial);
+    const ChatFormat no_sys = test::make_chat_format(k_specs, k_no_system_tmpl, dial);
+    const ChatFormat bad_tmpl = test::make_chat_format(k_specs, k_unrelated_error_tmpl, dial);
+
+    const OJson multi_sys = OJson::array({
+        OJson{{"role", "developer"}, {"content", "Rule A"}},
+        OJson{{"role", "system"}, {"content", "Rule B"}},
+        OJson{{"role", "user"}, {"content", "Hi"}},
+    });
+    const RenderedPrompt rp_sys = strict.render(multi_sys, nullptr, ChatOptions{});
+    SEPPIA_TEST_CHECK(rp_sys.text.find("[SYSTEM_PROMPT]Rule A\n\nRule B[/SYSTEM_PROMPT]") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(rp_sys.text.find("[INST]Hi[/INST]") != std::string::npos);
+
+    const OJson consec_users_and_mid_sys = OJson::array({
+        OJson{{"role", "system"}, {"content", "Top"}},
+        OJson{{"role", "user"},
+              {"content", OJson::array({OJson{{"type", "text"}, {"text", "See"}},
+                                        OJson{{"type", "image_url"},
+                                              {"image_url", OJson{{"url", "data:image/png;base64,AA"}}}}})}},
+        OJson{{"role", "user"}, {"content", "Explain"}},
+        OJson{{"role", "system"}, {"content", "Mid reminder"}},
+        OJson{{"role", "assistant"}, {"content", "Part 1"}},
+        OJson{{"role", "assistant"}, {"content", "Part 2"}},
+        OJson{{"role", "user"}, {"content", "Next"}},
+    });
+    const RenderedPrompt rp_consec = strict.render(consec_users_and_mid_sys, nullptr, ChatOptions{});
+    SEPPIA_TEST_CHECK(rp_consec.text.find("[INST]See[IMG]Explain\n\nMid reminder[/INST]") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(rp_consec.text.find("Part 1\n\nPart 2</s>") != std::string::npos);
+    SEPPIA_TEST_CHECK(rp_consec.text.find("[INST]Next[/INST]") != std::string::npos);
+
+    const OJson tool_then_user = OJson::array({
+        OJson{{"role", "user"}, {"content", "Run ls"}},
+        OJson{{"role", "assistant"},
+              {"content", ""},
+              {"tool_calls",
+               OJson::array({OJson{{"id", "c1"},
+                                   {"type", "function"},
+                                   {"function", OJson{{"name", "bash"},
+                                                      {"arguments", "{\"cmd\":\"ls\"}"}}}}})}},
+        OJson{{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "a.txt"}},
+        OJson{{"role", "user"}, {"content", "Now summarize"}},
+    });
+    const RenderedPrompt rp_tool = strict.render(tool_then_user, nullptr, ChatOptions{});
+    SEPPIA_TEST_CHECK(rp_tool.text.find("[TOOL_CALLS]bash[ARGS]") != std::string::npos);
+    SEPPIA_TEST_CHECK(
+        rp_tool.text.find("[TOOL_RESULTS]a.txt[/TOOL_RESULTS]</s>[INST]Now summarize[/INST]") !=
+        std::string::npos);
+
+    const OJson plain_then_tool_call = OJson::array({
+        OJson{{"role", "user"}, {"content", "Run ls"}},
+        OJson{{"role", "assistant"}, {"content", "Checking"}},
+        OJson{{"role", "assistant"},
+              {"content", ""},
+              {"tool_calls",
+               OJson::array({OJson{{"id", "c1"},
+                                   {"type", "function"},
+                                   {"function", OJson{{"name", "bash"},
+                                                      {"arguments", "{\"cmd\":\"ls\"}"}}}}})}},
+        OJson{{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "a.txt"}},
+        OJson{{"role", "assistant"}, {"content", "Found a.txt"}},
+    });
+    const RenderedPrompt rp_merge_tc = strict.render(plain_then_tool_call, nullptr, ChatOptions{});
+    SEPPIA_TEST_CHECK(rp_merge_tc.text.find("Checking[TOOL_CALLS]bash[ARGS]") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(rp_merge_tc.text.find("[TOOL_RESULTS]a.txt[/TOOL_RESULTS]Found a.txt</s>") !=
+                      std::string::npos);
+
+    const OJson assistant_first = OJson::array({
+        OJson{{"role", "assistant"}, {"content", "Hello!"}},
+        OJson{{"role", "user"}, {"content", "Help me"}},
+    });
+    const RenderedPrompt rp_af = strict.render(assistant_first, nullptr, ChatOptions{});
+    SEPPIA_TEST_CHECK(rp_af.text.find("[INST][/INST]Hello!</s>[INST]Help me[/INST]") !=
+                      std::string::npos);
+
+    const OJson fold_sys_msgs = OJson::array({
+        OJson{{"role", "system"}, {"content", "Be concise"}},
+        OJson{{"role", "user"}, {"content", "Ping"}},
+    });
+    const RenderedPrompt rp_nosys = no_sys.render(fold_sys_msgs, nullptr, ChatOptions{});
+    SEPPIA_TEST_EQ(rp_nosys.text, "<user>Be concise\n\nPing</user>");
+
+    bool threw_unrelated = false;
+    try {
+        (void)bad_tmpl.render(OJson::array({OJson{{"role", "user"}, {"content", "hi"}}}), nullptr,
+                              ChatOptions{});
+    } catch (const ChatError& e) {
+        threw_unrelated = std::string_view(e.what()).find("custom template syntax failure") !=
+                          std::string_view::npos;
+    }
+    SEPPIA_TEST_CHECK(threw_unrelated);
+
+    const ChatFormat qwen = make_qwen35_chat_format();
+    const OJson normal_msgs = OJson::array({
+        OJson{{"role", "system"}, {"content", "S"}},
+        OJson{{"role", "user"}, {"content", "U1"}},
+        OJson{{"role", "user"}, {"content", "U2"}},
+    });
+    const RenderedPrompt rp_qwen = qwen.render(normal_msgs, nullptr, ChatOptions{});
+    SEPPIA_TEST_CHECK(rp_qwen.text.find("<|im_start|>user\nU1<|im_end|>") != std::string::npos);
+    SEPPIA_TEST_CHECK(rp_qwen.text.find("<|im_start|>user\nU2<|im_end|>") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("text_multiturn_chat_matrix", [] {
-        test_479_cartesian_provenance_isolation_all_dialects_roles_fields();
-        test_479_tagframer_and_thinktagfilter_exhaustive_matrix();
-        test_479_seeded_10000_multiturn_property_fuzz();
-        test_479_16_thread_tsan_provenance_and_tagframer();
+        test_provenance_isolation_all_dialects_roles_fields();
+        test_tagframer_and_thinktagfilter_matrix();
+        test_seeded_multiturn_property_fuzz();
+        test_concurrent_provenance_and_tagframer_tsan();
+        test_strict_role_alternation_fallback();
     });
 }

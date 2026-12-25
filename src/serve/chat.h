@@ -3,6 +3,7 @@
 #include "engine/scheduler.h"
 #include "seppia/engine.h"
 #include "serve/admin.h"
+#include "serve/media.h"
 #include "serve/reactor.h"
 #include "serve/metrics.h"
 #include "serve/openai.h"
@@ -73,8 +74,9 @@ bool resolve_multi_model_images_enabled(std::span<const ModelSpec> specs, bool i
                                         bool explicit_vision_off, bool use_preset) noexcept;
 
 uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noexcept;
-uint64_t derive_tenant_ns(std::string_view cache_ns_header, std::string_view presented_api_key,
-                          tier::CacheIsolation isolation = tier::CacheIsolation::tenant) noexcept;
+tier::TenantKey derive_tenant_key(
+    std::string_view cache_ns_header, std::string_view presented_api_key,
+    tier::CacheIsolation isolation = tier::CacheIsolation::tenant) noexcept;
 std::string compute_prefix_hash_hex(std::string_view model_id, uint64_t tenant_ns,
                                     std::span<const int32_t> prompt_ids);
 std::string resolve_request_id(std::string_view incoming, bool& invalid_crlf);
@@ -110,12 +112,14 @@ class ChatService {
 
     void wait_drained(double timeout_s) noexcept;
     int active_requests() const noexcept { return active_requests_.load(std::memory_order_acquire); }
+    void clear_image_cache() noexcept { image_cache_.clear(); }
     void close() noexcept;
 
   private:
     struct ActiveGuard;
+    struct JobKeepalive;
     struct SwapPool;
-    struct SseSession;
+    struct JobSession;
 
     void register_job_protocol(const std::string& job_id, ApiProtocol protocol);
     void unregister_job_protocol(const std::string& job_id);
@@ -124,8 +128,11 @@ class ChatService {
                           const std::optional<Clock::time_point>& first_token_at,
                           const std::optional<std::string>& finish_str);
 
+    bool validate_protocol_cheap(ApiProtocol protocol, const Json& body,
+                                 AsyncResponseHandle& handle,
+                                 std::vector<std::pair<std::string, std::string>>& base_headers);
     bool parse_protocol_request(const ModelLease& lease, ApiProtocol protocol, const Json& body,
-                                AsyncResponseHandle& handle,
+                                CancelToken cancel, AsyncResponseHandle& handle,
                                 std::vector<std::pair<std::string, std::string>>& base_headers,
                                 ChatRequest& out);
     void execute_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
@@ -133,18 +140,11 @@ class ChatService {
                           std::vector<std::pair<std::string, std::string>> base_headers,
                           std::string_view presented_api_key, Json body, std::string target_model,
                           std::shared_ptr<ActiveGuard> active_guard);
-    void complete_sync(ModelLease lease, std::shared_ptr<Job> job, text::StreamParser parser,
-                       const ChatRequest& request, ApiProtocol protocol, AsyncResponseHandle handle,
-                       std::vector<std::pair<std::string, std::string>> base_headers);
-    void complete_sse(ModelLease lease, std::shared_ptr<Job> job, text::StreamParser parser,
-                      const ChatRequest& request, ApiProtocol protocol, AsyncResponseHandle handle,
-                      std::vector<std::pair<std::string, std::string>> base_headers,
-                      std::shared_ptr<ActiveGuard> active_guard);
-    void complete_with_lease(ModelLease lease, ChatRequest request, ApiProtocol protocol,
-                             AsyncResponseHandle handle, std::string req_id, TraceContext trace,
-                             std::string prefix_hash, uint64_t tenant_ns,
-                             std::vector<std::pair<std::string, std::string>> base_headers,
-                             std::shared_ptr<ActiveGuard> active_guard);
+    void launch_session(ModelLease lease, ChatRequest request, ApiProtocol protocol,
+                        AsyncResponseHandle handle, std::string req_id, TraceContext trace,
+                        std::string prefix_hash, tier::TenantKey tenant,
+                        std::vector<std::pair<std::string, std::string>> base_headers,
+                        std::shared_ptr<ActiveGuard> active_guard);
 
     ModelRouter& router_;
     Metrics& metrics_;
@@ -170,6 +170,7 @@ class ChatService {
     std::condition_variable drain_cv_;
     mutable std::mutex job_proto_mu_;
     std::unordered_map<std::string, std::string> job_protocols_;
+    ImageCache image_cache_;
     std::unique_ptr<SwapPool> swap_pool_;
 };
 

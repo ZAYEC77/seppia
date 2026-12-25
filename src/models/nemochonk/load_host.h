@@ -1,18 +1,25 @@
 #pragma once
 
+#include "core/checkpoint.h"
 #include "core/os.h"
+#include "lora/lora.h"
+#include "models/common/weight_layout.h"
+#include "seppia/expert_types.h"
 #include "models/nemochonk/arch.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 namespace seppia::models::nemochonk {
+
+lora::Stack open_adapters(const ArchConfig& arch, lora::AdapterFiles files);
 
 inline constexpr std::array<float, 28> k_moe_miss_weights = {
     1.412f, 1.412f, 1.412f, 1.353f, 1.324f, 1.265f, 1.059f, 1.059f, 1.059f, 1.059f,
@@ -20,19 +27,54 @@ inline constexpr std::array<float, 28> k_moe_miss_weights = {
     0.824f, 0.824f, 0.824f, 0.824f, 0.735f, 0.735f, 0.735f, 0.735f,
 };
 
+inline constexpr float k_mtp_moe_slot_weight = 6.0f;
+
 struct MoeSpillSlotPlan {
     bool is_spilled = false;
     int floor_slots = 0;
+    int mtp_vram_slots = -1;
     std::vector<int> layer_vram_slots;
     std::vector<int> layer_fetch_scratch_slots;
 };
 
+struct MtpBodyPack {
+    weights::DenseFormat format;
+    model::DensePlanes planes;
+};
+
+model::DensePlanes mtp_native_planes(const weights::Dense& src, std::size_t raw_bytes);
+std::optional<MtpBodyPack> mtp_body_pack(const weights::Dense& src, const gpu::Facts& facts);
+
+struct MtpMxfp4Layout {
+    std::size_t expert_file_bytes = 0;
+    std::array<std::size_t, 2> packed_planes{};
+};
+
+class MtpSource {
+  public:
+    MtpSource(const checkpoint::Bundle& target,
+              const std::optional<std::filesystem::path>& drafter_path);
+    bool embedded() const noexcept { return !sidecar_; }
+    const checkpoint::Bundle& bundle() const noexcept { return sidecar_ ? *sidecar_ : target_; }
+    MtpMxfp4Layout tierable_mxfp4(int trunk_blocks) const;
+    std::size_t tierable_mxfp4_bytes(int trunk_blocks) const {
+        return tierable_mxfp4(trunk_blocks).expert_file_bytes;
+    }
+
+  private:
+    const checkpoint::Bundle& target_;
+    std::optional<checkpoint::Bundle> sidecar_;
+};
+
+bool same_checkpoint_path(const std::filesystem::path& a,
+                          const std::filesystem::path& b) noexcept;
+
 struct alignas(4096) RepackedMxfp4Header {
     char magic[8]{'S', 'P', 'M', 'X', 'F', 'P', '4', '\0'};
-    uint32_t version = 1;
+    uint32_t version = 2;
     uint32_t num_layers = 0;
     uint32_t experts = 0;
-    uint32_t reserved = 0;
+    uint32_t w2_layout = static_cast<uint32_t>(kernels::ExpertLayout::mxfp4_col_g32);
     uint64_t fingerprint = 0;
     uint64_t blocks_hash = 0;
     uint64_t w1_stride_bytes = 0;
@@ -43,6 +85,11 @@ struct alignas(4096) RepackedMxfp4Header {
     uint8_t pad[4096 - 80]{};
 };
 static_assert(sizeof(RepackedMxfp4Header) == 4096);
+
+kernels::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
+                                                      kernels::ExpertFormat w2_format, int hidden,
+                                                      int inter,
+                                                      bool& noted_gguf_mmap_fallback) noexcept;
 
 std::string repacked_mxfp4_cache_filename(uint64_t fingerprint);
 

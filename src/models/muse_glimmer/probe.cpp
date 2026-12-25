@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/probe.h"
+#include "models/muse_glimmer/vision_layout.h"
 
 #include "core/checkpoint.h"
 #include "core/gguf.h"
@@ -7,6 +8,8 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/common/weight_layout.h"
+#include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/prompt.h"
 
 #include <nlohmann/json.hpp>
@@ -17,6 +20,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -122,6 +126,8 @@ ArchParams arch_from_model_config(const ModelConfig& cfg) {
     return arch;
 }
 
+constexpr TensorNamingSchema k_muse_glimmer_schema = standard_tensor_schema();
+
 gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     ArchParams arch{};
     if (!in.model_path.empty()) {
@@ -135,10 +141,34 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
         arch = in.config.hidden > 0 ? arch_from_model_config(in.config) : default_arch_params();
     }
 
-    const ModelConfig cfg = arch.to_model_config();
-    gpu::ModelFootprint fp = probe_standard_footprint(
-        in.model_path, cfg, in.profile, in.loras, in.vision_path, in.ple_path, in.drafter_path,
-        in.has_drafter, in.use_pruned_unembed);
+    FootprintProbeInput eff = in;
+    eff.config = arch.to_model_config();
+    auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
+                     const checkpoint::Bundle& bundle) {
+        if (f32_vector(tensor.src.name)) return model::vector_planes<float>(tensor.src.numel());
+        if (!tensor.floating() && tensor.src.source_container == weights::Container::safetensors) {
+            FootprintProbeInput native_in = input;
+            native_in.profile.precision.dense = weights::DenseFormat::bf16;
+            if (const auto* target = tensor.folded_linear()) {
+                return folded_layout(tensor, *target, native_in, bundle,
+                                     ProjectionPolicy{.native_fp8 = true});
+            }
+            if (auto scaled = scaled_projection_layout(
+                    tensor, native_in, bundle, ProjectionPolicy{.native_fp8 = true})) {
+                return *scaled;
+            }
+        }
+        if (tensor.role == DenseRole::embed) return tensor.encoded();
+        if (tensor.floating() && tensor.role == DenseRole::dense) {
+            return tensor.row_quant(input.profile.precision.dense);
+        }
+        return tensor.encoded(input.facts.cc_major >= 8, true);
+    };
+    const auto adapters = [&](const checkpoint::Bundle& bundle) {
+        return open_adapters(arch, WeightNames(bundle, arch), eff.loras);
+    };
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(eff, k_muse_glimmer_schema, nullptr, select, {}, adapters);
     fp.supports_nvme_experts = false;
 
     const bool has_fp8 =
@@ -160,14 +190,11 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
             fp.kv_by_format[i] = gpu::KvFormatFootprint{};
             continue;
         }
-        const std::size_t page_bytes =
-            full_layers *
-            kernels::attn::gqa_visit_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim);
-        fp.kv_by_format[i] = gpu::KvFormatFootprint{
-            .page_tokens = page_tokens,
-            .bytes_per_page = page_bytes,
-            .fixed_bytes = kv::fixed_bytes(fmt, cfg),
-        };
+        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+            page_tokens, full_layers,
+            kernels::attn::gqa_k_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
+            kernels::attn::gqa_v_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
+            kernels::attn::gqa_aux_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim));
     }
 
     const kv::Format probe_kv_fmt =
@@ -185,11 +212,7 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, slot_state_bytes);
     fp.has_slot_checkpoints = (slot_state_bytes > 0);
     fp.bytes_per_checkpoint = slot_state_bytes;
-
-    if (fp.vision_bytes > 0 || arch.has_vision ||
-        (in.vision_path.has_value() && !in.vision_path->empty())) {
-        fp.vision_dynamic_peak_bytes = k_vision_dynamic_peak_bytes;
-    }
+    fp.aliases_prefill_decode_scratch = true;
 
     return fp;
 }
@@ -368,6 +391,23 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
 
 }  // namespace
 
+static vision_host::Layout probe_vision(const checkpoint::Bundle& bundle,
+                                        const FootprintProbeInput& in) {
+    if (!vision_host::find_first(bundle, {"model.vision_tower.patch_embedder.position_embedding_table.weight",
+                                          "vision_tower.patch_embedder.position_embedding_table.weight",
+                                          "v.position_embd.weight"})) return {};
+    const VisionConfig cfg{};
+    for (const char* stem : {"model.vision_projection", "vision_projection", "mm.2"}) {
+        const auto packed = model::detect_nvfp4_dense(bundle, stem);
+        const auto name = packed ? packed->weight : std::string(stem) + ".weight";
+        const int cols = packed ? cfg.adapter_dim / 2 : cfg.adapter_dim;
+        if (vision_host::has_projection(bundle, {name}, in.config.hidden, cols)) {
+            return plan_vision_weights(bundle, cfg, in.config.hidden).layout.footprint();
+        }
+    }
+    return {};
+}
+
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::muse_glimmer,
@@ -382,14 +422,18 @@ const Family& family() noexcept {
         .default_sampling = &default_sampling,
         .caps =
             FamilyCaps{
+                .has_runtime = true,
                 .default_drafter = draft::Kind::none,
                 .default_drafter_requires_mtp = false,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = true,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
+                .batch = {.max_slots = 32, .recommended_max_slots = 32,
+                          .checkpoint_slots = 16, .max_spec_verify_rows = 128},
             },
         .drafter_for_path = &drafter_for_path,
+        .probe_vision = &probe_vision,
     };
     return k_family;
 }

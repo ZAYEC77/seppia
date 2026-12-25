@@ -48,7 +48,8 @@ constexpr uint32_t hash3(int32_t a, int32_t b, int32_t c) noexcept {
 SuffixWideMatch pick_continuation(const int32_t* toks, std::size_t limit_n,
                                   const std::array<std::size_t, k_max_ties>& ties, int n_ties,
                                   int best_ml, std::span<int32_t> out_tokens, bool from_corpus,
-                                  bool require_unanimous = false) noexcept {
+                                  bool require_unanimous = false,
+                                  int max_vocab_size = 0) noexcept {
     SuffixWideMatch out{};
     const int cap = static_cast<int>(
         std::min<std::size_t>(out_tokens.size(), static_cast<std::size_t>(k_suffix_wide_max_tokens)));
@@ -68,7 +69,7 @@ SuffixWideMatch pick_continuation(const int32_t* toks, std::size_t limit_n,
             const std::size_t at = active[static_cast<std::size_t>(i)] + 1 + static_cast<std::size_t>(k);
             if (at >= limit_n) continue;
             const int32_t tok = toks[at];
-            if (tok < 0) continue;
+            if (tok < 0 || (max_vocab_size > 0 && tok >= max_vocab_size)) continue;
             ++valid_seen;
             int found = -1;
             for (int u = 0; u < uniq; ++u) {
@@ -175,7 +176,7 @@ SuffixIndex::SuffixIndex(int cap_tokens, int32_t placeholder_id)
       head1_gen_(static_cast<std::size_t>(short_buckets1_), 0),
       prev1_(static_cast<std::size_t>(short_win_), -1) {}
 
-void SuffixIndex::load_corpus(const std::filesystem::path& path) {
+void SuffixIndex::load_corpus(const std::filesystem::path& path, int vocab_size) {
     os::MappedFile mf(path);
     if (mf.size() < sizeof(SuffixCorpusHeader)) {
         throw std::runtime_error(os::path_utf8(path) + ": suffix corpus too small");
@@ -217,6 +218,17 @@ void SuffixIndex::load_corpus(const std::filesystem::path& path) {
             throw std::runtime_error(os::path_utf8(path) + ": corrupt suffix corpus SA bounds");
         }
     }
+    const int eff_vocab = vocab_size > 0 ? vocab_size : vocab_size_;
+    if (eff_vocab > 0) {
+        for (uint64_t i = 0; i < hdr.num_tokens; ++i) {
+            if (toks[i] >= eff_vocab) {
+                throw std::runtime_error(
+                    os::path_utf8(path) + ": suffix corpus token id " + std::to_string(toks[i]) +
+                    " exceeds vocab_size " + std::to_string(eff_vocab));
+            }
+        }
+        vocab_size_ = eff_vocab;
+    }
 
     corpus_file_ = std::move(mf);
     corpus_tokens_ = toks;
@@ -237,6 +249,7 @@ void SuffixIndex::share_corpus_from(const SuffixIndex& other) noexcept {
     corpus_tokens_n_ = other.corpus_tokens_n_;
     corpus_entries_ = other.corpus_entries_;
     corpus_fp_ = other.corpus_fp_;
+    vocab_size_ = other.vocab_size_;
 }
 
 void SuffixIndex::bump_gen() noexcept {
@@ -433,7 +446,7 @@ SuffixWideMatch SuffixIndex::lookup_tier1_ctx(const VirtualCtx& ctx,
     }
     if (best_ml < 3 || n_ties == 0) return empty;
     return pick_continuation(hist_.data(), hist_.size(), ties, n_ties, best_ml, out_tokens, false,
-                             unanimous_only);
+                             unanimous_only, vocab_size_);
 }
 
 SuffixWideMatch SuffixIndex::lookup_short_ctx(const VirtualCtx& ctx,
@@ -468,7 +481,7 @@ SuffixWideMatch SuffixIndex::lookup_short_ctx(const VirtualCtx& ctx,
             if (n_ties >= 3) {
                 const SuffixWideMatch m2 =
                     pick_continuation(hist_.data(), hist_.size(), ties, n_ties, 2, out_tokens,
-                                      false, true);
+                                      false, true, vocab_size_);
                 if (m2.is_consensus_short()) return m2;
             }
         }
@@ -492,7 +505,7 @@ SuffixWideMatch SuffixIndex::lookup_short_ctx(const VirtualCtx& ctx,
         if (n_ties >= 4) {
             const SuffixWideMatch m1 =
                 pick_continuation(hist_.data(), hist_.size(), ties, n_ties, 1, out_tokens, false,
-                                  true);
+                                  true, vocab_size_);
             if (m1.is_consensus_short()) return m1;
         }
     }
@@ -549,7 +562,7 @@ SuffixWideMatch SuffixIndex::lookup_tier2_ctx(const VirtualCtx& ctx,
     }
     if (n_ties == 0) return empty;
     return pick_continuation(corpus_tokens_, static_cast<std::size_t>(corpus_tokens_n_), ties,
-                             n_ties, best_ml, out_tokens, true, unanimous_only);
+                             n_ties, best_ml, out_tokens, true, unanimous_only, vocab_size_);
 }
 
 SuffixWideMatch SuffixIndex::lookup_wide_ctx(const VirtualCtx& ctx,
@@ -663,8 +676,11 @@ void SuffixIndex::build_corpus_file(const std::filesystem::path& out_path,
 }
 
 SuffixSlotPool::SuffixSlotPool(int32_t placeholder_id, int solo_cap_tokens)
-    : placeholder_id_(placeholder_id),
-      solo_cap_tokens_(std::max(solo_cap_tokens, k_slot_suffix_hist_tokens)) {
+    : placeholder_id_(placeholder_id) {
+    const SuffixPoolSizing sz =
+        plan_suffix_pool_sizing(solo_cap_tokens, 1, os::ram_available_bytes());
+    solo_cap_tokens_ = sz.solo_cap_tokens;
+    slot_cap_tokens_ = sz.slot_cap_tokens;
     slots_.emplace_back(solo_cap_tokens_, placeholder_id_);
 }
 
@@ -676,31 +692,24 @@ int SuffixSlotPool::init(int requested_slots, const SuffixIndex* corpus_owner) {
     const int clamped_req = std::clamp(requested_slots, 1, models::k_max_active_slots);
     if (clamped_req <= 1) {
         if (slots_.size() > 1) slots_.erase(slots_.begin() + 1, slots_.end());
+        slot_cap_tokens_ = solo_cap_tokens_;
         return 1;
     }
 
-    constexpr std::size_t k_slot_bytes =
-        static_cast<std::size_t>(k_slot_suffix_hist_tokens) * (2 * sizeof(int32_t)) +
-        static_cast<std::size_t>(k_suffix_buckets) * (sizeof(int32_t) + sizeof(uint32_t));
-    constexpr std::size_t k_ram_headroom = std::size_t{4} << 20;
-
-    int fitted = clamped_req;
-    const std::size_t avail = os::ram_available_bytes();
-    if (avail > 0) {
-        const std::size_t usable = avail > k_ram_headroom ? (avail - k_ram_headroom) : 0;
-        const int max_by_ram = 1 + static_cast<int>(usable / std::max<std::size_t>(k_slot_bytes, 1));
-        if (max_by_ram < fitted) {
-            fitted = std::max(1, max_by_ram);
-            perf::state().note_engine(
-                "suffix_slots_ram_clamped",
-                "host RAM tight; clamped multi-slot CPU suffix pool capacity");
-        }
+    const SuffixPoolSizing sz =
+        plan_suffix_pool_sizing(solo_cap_tokens_, clamped_req, os::ram_available_bytes());
+    const int fitted = sz.fitted_slots;
+    slot_cap_tokens_ = sz.slot_cap_tokens;
+    if (fitted < clamped_req) {
+        perf::state().note_engine(
+            "suffix_slots_ram_clamped",
+            "host RAM tight; clamped multi-slot CPU suffix pool capacity");
     }
     if (slots_.size() > 1) slots_.erase(slots_.begin() + 1, slots_.end());
     slots_.reserve(static_cast<std::size_t>(fitted));
     const SuffixIndex* const owner = corpus_owner != nullptr ? corpus_owner : &slots_[0];
     for (int i = 1; i < fitted; ++i) {
-        slots_.emplace_back(k_slot_suffix_hist_tokens, placeholder_id_);
+        slots_.emplace_back(slot_cap_tokens_, placeholder_id_);
         if (owner != nullptr && owner->has_corpus()) {
             slots_.back().share_corpus_from(*owner);
         }
@@ -719,7 +728,7 @@ void SuffixSlotPool::reset_all() noexcept {
 
 void SuffixSlotPool::observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens) {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size()) || tokens.empty()) return;
-    const int cap = (slot_id == 0) ? solo_cap_tokens_ : k_slot_suffix_hist_tokens;
+    const int cap = (slot_id == 0) ? solo_cap_tokens_ : slot_cap_tokens_;
     if (tokens.size() > static_cast<std::size_t>(cap)) {
         const std::size_t skip = tokens.size() - static_cast<std::size_t>(cap);
         tokens = tokens.subspan(skip);

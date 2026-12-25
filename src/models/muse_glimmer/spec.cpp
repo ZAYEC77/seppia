@@ -78,18 +78,21 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
     models::LogitModifier modifier;
     modifier.begin(st.penalty_buf, sampling, prompt_ids, s);
     TokenConstraint* constraint = sampling.constraint.get();
+    const bool forced_mode = !sampling.forced.empty();
 
     const int32_t first_tok =
-        sample_one_from_logits(st, vocab, s, sampler, rng, hws, first_logits_dev, modifier,
-                               constraint);
+        forced_mode ? sampling.forced[0]
+                    : sample_one_from_logits(st, vocab, s, sampler, rng, hws, first_logits_dev,
+                                             modifier, constraint);
     validate_sampled_token(first_tok, vocab);
     if (constraint != nullptr) {
-        (void)constraint->try_accept(first_tok);
+        constraint->accept(first_tok);
+        constraint->commit();
     }
     modifier.commit(std::span<const int32_t>(&first_tok, 1), s);
     stats.generated_tokens = 1;
 
-    if (!on_tokens(std::span<const int32_t>(&first_tok, 1))) {
+    if (on_tokens && !on_tokens(std::span<const int32_t>(&first_tok, 1))) {
         stats.finish = FinishReason::cancelled;
         return stats;
     }
@@ -97,8 +100,14 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         stats.finish = FinishReason::stop;
         return stats;
     }
-    if (stats.generated_tokens >= max_new_tokens) {
+    if (stats.generated_tokens >= max_new_tokens ||
+        (forced_mode &&
+         static_cast<std::size_t>(stats.generated_tokens) >= sampling.forced.size())) {
         stats.finish = FinishReason::length;
+        return stats;
+    }
+    if (start_pos >= st.max_ctx) {
+        stats.finish = FinishReason::ctx_limit;
         return stats;
     }
 
@@ -115,11 +124,15 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
     };
 
     const bool use_taps = (num_taps_ > 0 && st.dev_taps != nullptr);
-    const bool tree_hw_ready =
-        use_taps && drafter.supports_tree_mode() && sampling.temperature <= 0.0f &&
-        !modifier.is_active() && (constraint == nullptr || !constraint->is_active()) &&
-        st.pruned_unembed.ready && !weights_->embed_on_host && st.dev_tree_spec != nullptr &&
-        st.dev_tree_commit != nullptr && st.dev_tree_emitted != nullptr;
+    const TreeHwConfig tree_hw_cfg{
+        .base_hw_ready = use_taps && drafter.supports_tree_mode() && sampling.temperature <= 0.0f &&
+                         st.pruned_unembed.ready && !weights_->embed_on_host &&
+                         st.dev_tree_spec != nullptr && st.dev_tree_commit != nullptr &&
+                         st.dev_tree_emitted != nullptr,
+        .has_modifiers = modifier.is_active(),
+        .has_forced = forced_mode,
+        .min_tree_nodes = 8,
+    };
     struct TreeModeResetGuard {
         draft::Drafter& d;
         bool active = false;
@@ -127,9 +140,10 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
             if (active) d.set_tree_config(draft::TreeConfig{.enabled = false});
         }
     } tree_mode_guard{drafter, use_taps};
-    auto target_tree_nodes_for = [&](int rem_tokens, int verify_nodes) noexcept -> int {
-        if (!tree_hw_ready) return 0;
-        const int cap = std::min({k_max_decode_m, verify_nodes, rem_tokens});
+    auto target_tree_nodes_for = [&](const SoloConstraintGate& gate, int rem_ctx_tokens,
+                                     int verify_nodes) noexcept -> int {
+        if (!eval_tree_hw_ready(tree_hw_cfg, gate, rem_ctx_tokens)) return 0;
+        const int cap = std::min({k_max_decode_m, verify_nodes, gate.rem_spec, rem_ctx_tokens});
         if (cap >= 16) return 16;
         if (cap >= 12) return 12;
         if (cap >= 8) return 8;
@@ -139,7 +153,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
     bool tree_enabled = false;
     int configured_tree_nodes = 0;
     auto sync_tree_mode = [&](int target_nodes) noexcept {
-        const bool want = tree_hw_ready && target_nodes >= 8;
+        const bool want = target_nodes >= 8;
         const int next_nodes = want ? target_nodes : 0;
         if (tree_configured && want == tree_enabled && next_nodes == configured_tree_nodes) return;
         tree_configured = true;
@@ -157,8 +171,9 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
     if (use_taps) {
         const int budget0 = drafter.max_verify_nodes();
         const int cap0 = budget0 > 0 ? std::min(k_max_decode_m, budget0) : k_max_decode_m;
-        const int rem0 = std::min(max_new_tokens - stats.generated_tokens, st.max_ctx - pos);
-        sync_tree_mode(target_tree_nodes_for(rem0, cap0));
+        const SoloConstraintGate gate0 = eval_solo_constraint_gate(
+            constraint, max_new_tokens - stats.generated_tokens, cap0, 15, k_max_decode_m);
+        sync_tree_mode(target_tree_nodes_for(gate0, st.max_ctx - pos, cap0));
         drafter.set_sampling(sampler.params.top_k, sampler.params.top_p);
     }
 
@@ -178,12 +193,82 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
             stats.finish = FinishReason::cancelled;
             break;
         }
-        const int rem_gen = max_new_tokens - stats.generated_tokens;
+        int rem_gen = max_new_tokens - stats.generated_tokens;
+        if (forced_mode) {
+            rem_gen = std::min(rem_gen, static_cast<int>(sampling.forced.size()) -
+                                            stats.generated_tokens);
+        }
         const int rem_ctx = st.max_ctx - pos;
         const int budget_nodes = drafter.max_verify_nodes();
         const int verify_cap =
             budget_nodes > 0 ? std::min(k_max_decode_m, budget_nodes) : k_max_decode_m;
-        int max_verify = std::min({verify_cap, rem_gen, rem_ctx});
+        const SoloConstraintGate gate =
+            eval_solo_constraint_gate(constraint, rem_gen, verify_cap, 15, k_max_decode_m);
+        const bool tree_hw_ready = eval_tree_hw_ready(tree_hw_cfg, gate, rem_ctx);
+
+        if (!forced_mode && gate.has_pending_forced) {
+            const int take = std::min(
+                {static_cast<int>(constraint->pending_forced_tokens().size()), rem_gen, rem_ctx});
+            if (take > 0) {
+                if (hook != nullptr && hook->before_round && !hook->before_round(pos, take)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
+                flush_pending_swa_if_needed(s);
+                const PendingForcedStep pf =
+                    take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
+                const int n_f = static_cast<int>(pf.emitted.size());
+                std::vector<int32_t> pages_copy;
+                if (st.batch_pool_initialized && !st.host_slot_pages.empty()) {
+                    pages_copy = st.host_slot_pages[0];
+                }
+                (void)prefill(PrefillRequest{.tokens = pf.feed,
+                                             .start_pos = pos,
+                                             .record_taps = drafter.has_taps(),
+                                             .cancel = cancel,
+                                             .slot_id = 0,
+                                             .page_ids = pages_copy,
+                                             .total_seq_tokens = pos + n_f,
+                                             .wants_logits = false},
+                              &drafter);
+                have_pending_prop = false;
+                pending_tree_nodes = 0;
+                drafter_in_sync = true;
+                modifier.commit(pf.emitted, s);
+                pos += n_f;
+                st.cur_pos = pos;
+                if (!st.host_slot_pos.empty()) st.host_slot_pos[0] = pos;
+                anchor = pf.emitted.back();
+                stats.generated_tokens += n_f;
+                ++stats.rounds;
+                if (on_tokens && !on_tokens(pf.emitted)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
+                if (pf.hit_stop) {
+                    stats.finish = FinishReason::stop;
+                    break;
+                }
+                if (stats.generated_tokens >= max_new_tokens) {
+                    stats.finish = FinishReason::length;
+                    break;
+                }
+                if (pos >= st.max_ctx) {
+                    stats.finish = FinishReason::ctx_limit;
+                    break;
+                }
+                if (hook != nullptr && hook->after_round && !hook->after_round(pos, pf.emitted)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
+                continue;
+            }
+        }
+
+        int max_verify = forced_mode ? 1 : std::min({verify_cap, gate.rem_spec, rem_ctx});
         if (max_verify <= 0) break;
 
         const bool is_nvfp4 =
@@ -209,7 +294,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         }
 
         const bool policy_allows_spec =
-            (spec_policy == nullptr) || spec_policy->should_speculate();
+            !forced_mode && ((spec_policy == nullptr) || spec_policy->should_speculate());
         int max_draft = policy_allows_spec ? std::min(max_verify - 1, drafter.max_tokens()) : 0;
         if (max_draft > 0 && spec_policy != nullptr) {
             max_draft = spec_policy->choose_draft_depth(max_draft, false);
@@ -225,13 +310,13 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         draft::Proposal prop{};
 
         const bool fast_greedy_eligible =
-            (sampling.temperature <= 0.0f) && !modifier.is_active() &&
-            (constraint == nullptr || !constraint->is_active()) && st.pruned_unembed.ready;
+            (sampling.temperature <= 0.0f) && !modifier.is_active() && !gate.constrain_round &&
+            !forced_mode && st.pruned_unembed.ready;
         const int max_linear_draft =
             fast_greedy_eligible ? (max_verify - 1)
                                  : std::min(max_verify - 1, kernels::head::k_fast_max_rows - 1);
 
-        if (max_draft > 0 && fast_greedy_eligible && !kv::is_sealed(st.kv_fmt)) {
+        if (max_draft > 0 && fast_greedy_eligible && gate.allow_wide && !kv::is_sealed(st.kv_fmt)) {
             constexpr int k_min_wide_draft_tokens = 15;
             const WideVerifyPolicy wide_policy{
                 .max_decode_m = k_max_decode_m,
@@ -240,7 +325,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 .allow_sampled = false,
             };
             const int wide_k = wide_policy.plan(drafter, wide_probe, max_wide_rows, rem_ctx,
-                                                rem_gen, sampling.temperature, constraint);
+                                                gate.rem_spec, sampling.temperature, constraint);
             if (wide_k >= k_min_wide_draft_tokens) {
                 k_draft = wide_k;
                 std::copy_n(wide_probe.data(), k_draft, draft_host.data());
@@ -258,7 +343,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 pending_tree_nodes = 0;
             } else {
                 if (use_taps) {
-                    sync_tree_mode(target_tree_nodes_for(std::min(rem_gen, rem_ctx), max_verify));
+                    sync_tree_mode(target_tree_nodes_for(gate, rem_ctx, max_verify));
                 }
                 prop =
                     drafter.propose(anchor, pos, sampling.temperature, rng.seed + rng.counter, s);
@@ -269,8 +354,11 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 is_tree = true;
                 k_draft = prop_tree_nodes - 1;
             } else if (max_linear_draft > 0) {
+                const bool may_act_dev =
+                    constraint != nullptr &&
+                    constraint->may_activate_within(std::max(1, prop.host_count));
                 const bool can_device_handoff =
-                    fast_greedy_eligible && !weights_->embed_on_host &&
+                    fast_greedy_eligible && !may_act_dev && !weights_->embed_on_host &&
                     prop.tokens_dev != nullptr && prop.host_count > 0 &&
                     prop.host_count <= max_linear_draft;
                 if (can_device_handoff) {
@@ -279,7 +367,10 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 } else {
                     k_draft = models::download_draft_tokens(prop, max_linear_draft, &host_count_tmp,
                                                             draft_host.data(), s);
-                    if (constraint != nullptr && constraint->is_active() && k_draft > 0) {
+                    const bool may_act_linear =
+                        constraint != nullptr && constraint->may_activate_within(k_draft);
+                    if (constraint != nullptr && (gate.constrain_round || may_act_linear) &&
+                        k_draft > 0) {
                         k_draft = clip_constrained_draft(
                             constraint,
                             std::span<const int32_t>(draft_host.data(),
@@ -479,8 +570,12 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 bonus_tok = st.host_accept_pinned->next;
             }
         } else if (k_draft == 0) {
-            bonus_tok = sample_one_from_logits(st, vocab, s, sampler, rng, hws, st.dev_logits,
-                                               modifier, constraint);
+            if (forced_mode) {
+                bonus_tok = sampling.forced[static_cast<std::size_t>(stats.generated_tokens)];
+            } else {
+                bonus_tok = sample_one_from_logits(st, vocab, s, sampler, rng, hws, st.dev_logits,
+                                                   modifier, constraint);
+            }
         } else {
             std::copy_n(draft_host.data(), k_draft, st.host_batch_tokens_pinned);
             CUDA_CHECK(cudaMemcpyAsync(st.dev_prop_tokens, st.host_batch_tokens_pinned,
@@ -513,7 +608,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         }
 
         validate_sampled_token(bonus_tok, vocab);
-        const int committed = accepted_drafts + 1;
+        const int raw_committed = accepted_drafts + 1;
 
         std::array<int32_t, k_max_step_rows> emitted{};
         for (int i = 0; i < accepted_drafts; ++i) {
@@ -521,22 +616,20 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         }
         emitted[static_cast<std::size_t>(accepted_drafts)] = bonus_tok;
 
-        int kept = 0;
-        bool hit_stop = false;
-        for (int i = 0; i < committed; ++i) {
-            const int32_t tok = emitted[static_cast<std::size_t>(i)];
-            if (constraint != nullptr) (void)constraint->try_accept(tok);
-            ++kept;
-            if (is_stop_token(tok, stop_ids)) {
-                hit_stop = true;
-                break;
-            }
-            if (stats.generated_tokens + kept >= max_new_tokens) break;
-        }
-
-        const bool will_terminate = hit_stop || (stats.generated_tokens + kept >= max_new_tokens) ||
-                                    (pos + committed >= st.max_ctx);
-        const int keep_acc = will_terminate ? std::max(0, kept - 1) : accepted_drafts;
+        const SpecRoundCommit rc = commit_spec_round_tokens(
+            std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(raw_committed)),
+            rem_gen, stop_ids, constraint, gate.constrain_round);
+        const int kept = rc.emit_tokens;
+        const bool hit_stop = rc.hit_stop;
+        const int committed = rc.round_tokens;
+        const int round_acc = std::max(0, committed - 1);
+        const bool forced_done =
+            forced_mode &&
+            static_cast<std::size_t>(stats.generated_tokens + kept) >= sampling.forced.size();
+        const bool will_terminate =
+            hit_stop || forced_done || (stats.generated_tokens + kept >= max_new_tokens) ||
+            (pos + kept >= st.max_ctx);
+        const int keep_acc = will_terminate ? std::max(0, kept - 1) : round_acc;
 
         if (defer_swa) {
             st.pending_swa.solo_active = true;
@@ -607,13 +700,15 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 pending_tree_nodes = 0;
             } else {
                 const int next_pos = round_pos + committed;
-                const int next_rem =
-                    std::min(max_new_tokens - (stats.generated_tokens + kept), st.max_ctx - next_pos);
-                int next_verify = std::min(verify_cap, next_rem);
+                const int next_rem_gen = max_new_tokens - (stats.generated_tokens + kept);
+                const int next_rem_ctx = st.max_ctx - next_pos;
+                const SoloConstraintGate next_gate = eval_solo_constraint_gate(
+                    constraint, next_rem_gen, verify_cap, 15, k_max_decode_m);
+                int next_verify = std::min({verify_cap, next_gate.rem_spec, next_rem_ctx});
                 if (next_pos >= 8192 && next_verify > 2) {
                     next_verify = draft_policy.choose_solo_verify_width(next_pos, next_verify);
                 }
-                sync_tree_mode(target_tree_nodes_for(next_rem, next_verify));
+                sync_tree_mode(target_tree_nodes_for(next_gate, next_rem_ctx, next_verify));
                 pending_prop = drafter.advance(
                     std::span<const int32_t>(emitted.data(), static_cast<std::size_t>(committed)),
                     nullptr, round_taps_dev, round_pos + 1, sampling.temperature,
@@ -649,16 +744,12 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
 
         if (k_draft > 0) {
             ++stats.rounds;
-            stats.accepted_tokens += accepted_drafts;
+            stats.draft_tokens += k_draft;
+            stats.accepted_tokens += round_acc;
         }
         stats.generated_tokens += kept;
 
-        if (!on_tokens(kept_span)) {
-            stats.drafter_synced = false;
-            stats.finish = FinishReason::cancelled;
-            break;
-        }
-        if (hook != nullptr && hook->after_round && !hook->after_round(pos, kept_span)) {
+        if (on_tokens && !on_tokens(kept_span)) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;
@@ -667,12 +758,17 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
             stats.finish = FinishReason::stop;
             break;
         }
-        if (stats.generated_tokens >= max_new_tokens) {
+        if (forced_done || stats.generated_tokens >= max_new_tokens) {
             stats.finish = FinishReason::length;
             break;
         }
         if (pos >= st.max_ctx) {
             stats.finish = FinishReason::ctx_limit;
+            break;
+        }
+        if (hook != nullptr && hook->after_round && !hook->after_round(pos, kept_span)) {
+            stats.drafter_synced = false;
+            stats.finish = FinishReason::cancelled;
             break;
         }
     }

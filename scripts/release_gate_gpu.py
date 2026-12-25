@@ -19,11 +19,15 @@ import contextlib
 import datetime
 import fnmatch
 import glob
+import hashlib
 import json
 import math
 import os
+import platform
 import re
+import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -35,11 +39,23 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import check_nsys_budget  # noqa: E402
+import memory_growth  # noqa: E402
+import profile_mem  # noqa: E402
+import soak_test  # noqa: E402
+
 SCHEMA_VERSION = 1
 
 DEFAULT_RATCHET_POLICY: dict[str, float] = {
-    "min_prefill_ratio": 0.95,
-    "min_decode_ratio": 0.95,
+    "min_prefill_ratio": 0.97,
+    "min_decode_ratio": 0.97,
+    "min_verify_ratio": 0.97,
+    "min_ctx_ratio": 1.0,
+    "min_hwm_ratio": 0.95,
     "min_accept_delta": -0.15,
     "min_reuse_pct": 95.0,
     "max_dflash2_ws_mib": 64.0,
@@ -49,17 +65,242 @@ DEFAULT_RATCHET_POLICY: dict[str, float] = {
     "max_truetok_drop": 0.0,
 }
 
-TIGHT_VRAM_ALLOWED_WARN_TAGS: frozenset[str] = frozenset(
-    {"auto_embed_host", "spill_mode_gpu_fallback"}
+FORBIDDEN_ALWAYS_WARN_TAGS: frozenset[str] = memory_growth.FORBIDDEN_ALWAYS_WARN_TAGS
+M6_MIN_FITTED_CTX_TOKENS: int = 900_000
+_CASE_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
+    "M1_auto_ctx_near_max_admit": (
+        "fitted_ctx_tokens",
+        "rejected_exact_max_tokens",
+        "decode_graph",
+        "decode_graph_off_count",
+        "perf_warns",
+    ),
+    "M4_soak_smoke": (
+        "soak",
+        "vram_leak_mb",
+        "fd_leak",
+        "decode_graph",
+        "perf_warns",
+    ),
+    "M5_vram_budget_ladder": (
+        "ladder_rungs",
+        "decode_graph",
+        "perf_warns",
+    ),
+    "M6_1m_grow_shrink_direct_recovery": (
+        "near_1m_http_200",
+        "fitted_ctx_tokens",
+        "baseline_live_slots",
+        "post_live_slots",
+        "baseline_direct_experts",
+        "post_direct_experts",
+        "baseline_decode_tok_s",
+        "post_decode_tok_s",
+        "baseline_vram_mib",
+        "post_vram_mib",
+        "vram_leak_mb",
+        "live_graph_inst_count",
+        "decode_graph",
+        "perf_warns",
+    ),
+    "M7_mixed_soak_vision_abort_diskfull": (
+        "soak",
+        "admin_control_cycles",
+        "disk_tmp_files_remaining",
+        "vram_leak_mb",
+        "fd_leak",
+        "orphans",
+        "decode_graph",
+        "perf_warns",
+    ),
+    "M8_wddm_wsl2_native_parity": (
+        "is_wddm",
+        "vmm_ram_parking",
+        "host_pin_limit_bytes",
+        "host_ram_total_bytes",
+        "os_reserve_bytes",
+        "dedicated_vram_used_bytes",
+        "physical_vram_bytes",
+        "tdr_or_304_crashes",
+        "decode_graph",
+        "perf_warns",
+    ),
+    "M9_multigpu_isolation": (
+        "soak_gpu0",
+        "soak_gpu1",
+        "cross_gpu_exhausted_count",
+        "bit_exact_parity",
+        "decode_graph",
+        "perf_warns",
+    ),
+}
+_TDR_OR_304_RE = re.compile(
+    r"(?i:"
+    r"\bcudaErrorOperatingSystem\b"
+    r"|\bcudaErrorLaunchTimeout\b"
+    r"|\bCUDA_ERROR_OPERATING_SYSTEM\b"
+    r"|\bCUDA_ERROR_LAUNCH_TIMEOUT\b"
+    r"|\bTDR\b"
+    r"|\btimeout\s+detection\s+and\s+recovery\b"
+    r"|\b(?:cuda|(?-i:cu[A-Z][A-Za-z0-9_]*)|err(?:or)?|status|code|rc|timeout|crash|failed)\b[^\n]{0,40}\b(?:304|702)\b"
+    r"|\b(?:304|702)\b[^\n]{0,40}\b(?:cuda|operating\s+system|launch\s+timeout|tdr)\b"
+    r")"
 )
-FORBIDDEN_BATCH_MTP_WARN_TAGS: frozenset[str] = frozenset(
-    {"mtp_q4_head_row_major", "mtp_slot_eager", "mtp_q4_head_oom", "dequant_fallback"}
+_LIVE_GRAPH_INST_VALUE_RE = re.compile(r"\blive_graph_inst\s*=\s*(\d+)\b")
+_LIVE_GRAPH_INST_MARKER_RE = re.compile(
+    r"(?i:\bcudaGraphInstantiate\w*\b|\bgraph_rebuild\w*\b|\bgraph_recapture\w*\b)"
 )
+
+
+def compute_wddm_pin_cap_bytes(
+    host_ram_bytes: int,
+    os_reserve_bytes: int = 2 * (1024 ** 3),
+) -> int:
+    """Compute WDDM/WSL2 host pin cap: 50% of host RAM minus OS reserve (clamped >= 0)."""
+    if host_ram_bytes <= 0 or os_reserve_bytes < 0:
+        return 0
+    return max(0, (host_ram_bytes // 2) - os_reserve_bytes)
+
+
+def count_tdr_or_304_crashes(log_path: Path | None) -> int:
+    """Scan server log for CUDA 304/702/OperatingSystem/LaunchTimeout/TDR crash markers (fail-closed if unreadable)."""
+    if log_path is None or not log_path.is_file():
+        raise RuntimeError(f"M8 server log missing or unreadable: {log_path}")
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise RuntimeError(f"M8 failed to read server log {log_path}: {exc}") from exc
+    return sum(1 for ln in text.splitlines() if _TDR_OR_304_RE.search(ln))
+
+
+def _extract_stats_graph_inst(stats: dict[str, Any]) -> int | None:
+    if not isinstance(stats, dict):
+        return None
+    for parent_key, field in (
+        ("perf_gates", "live_graph_inst_count"),
+        ("perf_gates", "graph_instantiations"),
+        ("graph", "live_instantiations"),
+        ("graph", "live_graph_inst_count"),
+    ):
+        sub = stats.get(parent_key)
+        if isinstance(sub, dict):
+            val = sub.get(field)
+            if type(val) is int and val >= 0:
+                return val
+    top = stats.get("live_graph_inst_count")
+    return top if type(top) is int and top >= 0 else None
+
+
+def _measure_live_graph_inst_count(
+    post_stats: dict[str, Any],
+    base_stats: dict[str, Any],
+    log_delta: str,
+    nsys_rep: dict[str, Any] | None = None,
+) -> int | None:
+    """Measure post-baseline live cudaGraphInstantiate count from nsys, /v1/stats, or server log."""
+    log_marker_hits = sum(1 for ln in log_delta.splitlines() if _LIVE_GRAPH_INST_MARKER_RE.search(ln))
+    log_explicit_vals = [int(m.group(1)) for m in _LIVE_GRAPH_INST_VALUE_RE.finditer(log_delta)]
+
+    note_hits = 0
+    gates = post_stats.get("perf_gates") if isinstance(post_stats, dict) else None
+    if isinstance(gates, dict):
+        for note in gates.get("fallback_notes") or []:
+            if not isinstance(note, dict):
+                continue
+            tag = str(note.get("tag") or "")
+            if _LIVE_GRAPH_INST_MARKER_RE.search(tag) or "graph_inst" in tag.lower():
+                cnt = note.get("count")
+                note_hits += cnt if type(cnt) is int and cnt > 0 else 1
+
+    if isinstance(nsys_rep, dict):
+        admit = nsys_rep.get("admit_graph_inst_check")
+        if isinstance(admit, dict) and type(admit.get("inst_count")) is int:
+            return max(int(admit["inst_count"]), log_marker_hits, note_hits)
+        api = nsys_rep.get("api")
+        if isinstance(api, dict) and type(api.get("live_graph_inst")) is int:
+            return max(int(api["live_graph_inst"]), log_marker_hits, note_hits)
+
+    post_cnt = _extract_stats_graph_inst(post_stats)
+    if post_cnt is not None:
+        base_cnt = _extract_stats_graph_inst(base_stats)
+        delta_cnt = max(0, post_cnt - base_cnt) if base_cnt is not None else post_cnt
+        return max(delta_cnt, log_marker_hits, note_hits)
+
+    if log_explicit_vals:
+        return max(sum(log_explicit_vals), log_marker_hits, note_hits)
+
+    if log_marker_hits > 0 or note_hits > 0:
+        return log_marker_hits + note_hits
+
+    return None
+
+
+def _count_orphan_processes(root_pid: int | None, known_start: dict[int, int]) -> int:
+    """Count surviving child/descendant processes for root_pid via profile_mem /proc scan."""
+    if root_pid is None or root_pid <= 0:
+        raise RuntimeError(f"M7 invalid root_pid={root_pid!r} for orphan process scan")
+    surviving, _ = profile_mem.discover_tree(root_pid, known_start, None)
+    return len(surviving)
+
+
+def _require_m8_field(
+    plan_doc: dict[str, Any],
+    stats_doc: dict[str, Any],
+    key: str,
+    expected_type: type,
+    nested_stats_path: tuple[str, ...] = (),
+) -> Any:
+    val = plan_doc.get(key)
+    if val is None and isinstance(stats_doc, dict):
+        val = stats_doc.get(key)
+        if val is None and nested_stats_path:
+            cur: Any = stats_doc
+            for part in nested_stats_path:
+                cur = cur.get(part) if isinstance(cur, dict) else None
+            val = cur
+    if type(val) is not expected_type:
+        raise RuntimeError(
+            f"M8 missing or invalid {key!r} in plan --json / /v1/stats (got {val!r}, expected {expected_type.__name__})"
+        )
+    return val
+TIGHT_VRAM_ALLOWED_WARN_TAGS: frozenset[str] = frozenset({"auto_embed_host"})
 CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
+    "A6_deepseek_golden": frozenset({"decode_graph_off_offload_tier"}),
     "B1_tight_20g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B2_tight_12g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B3_tight_12g_mistral5": TIGHT_VRAM_ALLOWED_WARN_TAGS,
+    "C1_batch3_kvgrow_identity": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "C2_batch_matrix_nemochonk": frozenset({"auto_embed_host"}),
+    "M1_auto_ctx_near_max_admit": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+    "M2_wsl2_sim_ple_verify": frozenset({"auto_embed_host", "ple_mmap_fallback"}),
+    "M4_soak_smoke": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+    "M5_vram_budget_ladder": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+    "M6_1m_grow_shrink_direct_recovery": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+    "M7_mixed_soak_vision_abort_diskfull": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+    "M8_wddm_wsl2_native_parity": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+    "M9_multigpu_isolation": frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+}
+M5_QUICK_BUDGETS_GB: tuple[float, ...] = (18.0, 22.0, 23.0)
+M5_RELEASE_BUDGETS_GB: tuple[float, ...] = (16.0, 18.0, 20.0, 21.0, 22.0, 22.5, 23.0, 23.5, 24.0)
+DEFAULT_BASELINE_DIR = Path("/mnt/stash4t/seppia-bench-ledger")
+BASELINE_VERSION_RE = re.compile(r"^v(\d+)(?:\.(\d+)(?:\.(\d+))?)?", re.IGNORECASE)
+
+CANONICAL_ARCH_FAMILIES: tuple[str, ...] = (
+    "inkling2",
+    "qwen35",
+    "qwen4",
+    "deepseek",
+    "nemochonk",
+    "muse_glimmer",
+)
+
+FAMILY_MANIFEST_SLOTS: dict[str, tuple[str, str]] = {
+    "inkling2": ("inkling2_q4km", "inkling2_logits_ref"),
+    "qwen35": ("qwen36_fp8_or_nvfp4", "qwen35_logits_ref"),
+    "qwen4": ("qwen4_iq4xs", "qwen4_logits_ref"),
+    "deepseek": ("deepseek_checkpoint", "deepseek_logits_ref"),
+    "nemochonk": ("mistral5_mxfp4", "nemochonk_logits_ref"),
+    "muse_glimmer": ("muse_glimmer_checkpoint", "muse_glimmer_logits_ref"),
 }
 
 CASE_SPECS: tuple[dict[str, Any], ...] = (
@@ -93,6 +334,26 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "tiers": ("release",),
         "required_slots": ("inkling2_q4km",),
         "description": "Inkling2-Mini kv=k8v4 & kv=tq4 32K 2-turn reuse",
+    },
+    {
+        "id": "A6_deepseek_golden",
+        "tiers": ("release",),
+        "required_slots": ("deepseek_checkpoint",),
+        "optional_slots": ("deepseek_logits_ref",),
+        "description": "DeepSeek real-weights golden logits & fast-path verification",
+    },
+    {
+        "id": "A7_muse_glimmer_golden",
+        "tiers": ("release",),
+        "required_slots": ("muse_glimmer_checkpoint",),
+        "optional_slots": ("muse_glimmer_logits_ref",),
+        "description": "MuseGlimmer real-weights golden logits & fast-path verification",
+    },
+    {
+        "id": "F1_tiny_fixtures_golden",
+        "tiers": ("quick", "release"),
+        "required_slots": (),
+        "description": "Pinned HF + local deterministic tiny 2L GGUF fixtures (all 6 canonical families) vs PyTorch FP32 goldens",
     },
     {
         "id": "B1_tight_20g_qwen4",
@@ -158,6 +419,68 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "optional_slots": ("qwen4_dflash2",),
         "description": "512K-700K kv-grow elastic shrink bound, spill hit floor, and full MoE regrow recovery",
     },
+    {
+        "id": "V1_vision_serve_matrix",
+        "tiers": ("release",),
+        "required_slots": ("qwen4_iq4xs",),
+        "optional_slots": ("qwen4_mmproj",),
+        "description": "Multimodal /v1/chat/completions vision serve matrix: 2-turn multi-image KV reuse + repeat determinism",
+    },
+    {
+        "id": "M1_auto_ctx_near_max_admit",
+        "tiers": ("quick", "release"),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "Tight-VRAM Qwen4 --ctx auto near-max_ctx admission proof (95% & exact max_tokens-1 HTTP 200, max_tokens HTTP 400)",
+    },
+    {
+        "id": "M2_wsl2_sim_ple_verify",
+        "tiers": ("release",),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "Qwen4 kv=seal3 + DFlash2 + --embed-host + --vision dynamic under SEPPIA_SIMULATE_WSL2=1 & 50% host pin cap",
+    },
+    {
+        "id": "M3_deepseek_paged_mla",
+        "tiers": ("release",),
+        "required_slots": ("deepseek_checkpoint",),
+        "description": "DeepSeek paged MLA C=4 batch identity, prefix reuse, L2/L3 park+restore & --kv-resident auto parity",
+    },
+    {
+        "id": "M4_soak_smoke",
+        "tiers": ("release",),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "Cycle-compressed continuous workload soak (25 cycles: Solo+C=4 identity, near-max_ctx VMM grow/shrink, SSE cancel storms)",
+    },
+    {
+        "id": "M5_vram_budget_ladder",
+        "tiers": ("quick", "release"),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "VRAM budget ladder: nvml_process_vram_bytes(B)<=B, strict monotonicity (ctx, live_moe_slots, decode>=0.95x, batch), 0 floor-collapse, 0 tier_host_disabled",
+    },
+    {
+        "id": "M6_1m_grow_shrink_direct_recovery",
+        "tiers": ("release",),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "Near-1M auto_max_ctx -> 16K -> short prompt: exact live_slots & direct_experts recovery, post_decode>=0.97x, 0 MiB leak, 0 live cudaGraphInstantiate",
+    },
+    {
+        "id": "M7_mixed_soak_vision_abort_diskfull",
+        "tiers": ("release",),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "Mixed C=4 soak with vision fixture, tight disk LRU/ENOSPC (0 .kv.tmp.*, 0 zombies), and real /admin/cache/{flush,park} + /admin/models/{sleep,wake}",
+    },
+    {
+        "id": "M8_wddm_wsl2_native_parity",
+        "tiers": ("release",),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "description": "Win11/WSL2 + Linux sim parity: is_wddm==true, vmm_ram_parking==false, host_pin_limit<=50%-OS_reserve, dedicated_vram<=physical_vram, 0 TDR/304 crashes",
+    },
+    {
+        "id": "M9_multigpu_isolation",
+        "tiers": ("release",),
+        "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
+        "min_gpus": 2,
+        "description": "Multi-GPU isolation (gpu_count>=2): concurrent --device 0 + --device 1 --vram-budget 20gb soak (10 cycles), 0 cross-GPU Exhausted, bit-exact parity",
+    },
 )
 
 ZERO_FLAG_FORBIDDEN_ARGS: frozenset[str] = frozenset(
@@ -183,13 +506,12 @@ ZERO_FLAG_FORBIDDEN_ARGS: frozenset[str] = frozenset(
     }
 )
 
-PERF_KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
+PERF_KV_RE = re.compile(r"([A-Za-z0-9_]+)=(OFF\([^()=]*\)(?=\s|$)|\S+)")
 MOE_CACHE_RE = re.compile(r"moe-cache\s+(\d+)/(\d+)\s+slots")
 DFLASH2_WS_RE = re.compile(
     r"draft_ws=([0-9.]+)\s*MiB(?:,\s*commit_ws=([0-9.]+)\s*MiB)?(?:,\s*scratch=([0-9.]+)\s*MiB)?(?:,\s*heap=([0-9.]+)\s*MiB)?"
 )
-LOGIT_KL_RE = re.compile(r"max_kl[=:\s]+([0-9.eE+-]+)")
-TRUETOK_SCORE_RE = re.compile(r"(?:score|overall|core)[=:\s]+([0-9.]+)")
+QUALITY_TRACKS = ("agentic_swe", "humanevalplus", "bfcl_v3", "ruler", "reasoning", "everyday")
 WARN_TAG_RE = re.compile(r"^([A-Za-z0-9_]+)\(")
 LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
 VISION_PREFIX_SEGMENTS: frozenset[str] = frozenset(
@@ -246,8 +568,8 @@ def parse_perf_lines(stderr_text: str) -> dict[str, Any]:
         accept = _strip_suffix_float(fields.get("accept", ""), "/rnd")
         prefill_tok_s = round(prefilled / prefill_s, 2) if prefill_s > 0.0 and prefilled > 0 else 0.0
         decode_tok_s = (
-            round(max(1, generated - 1) / decode_s, 2)
-            if decode_s > 0.0 and generated > 0
+            round((generated - 1) / decode_s, 2)
+            if decode_s > 0.0 and generated > 1
             else 0.0
         )
         rec: dict[str, Any] = {
@@ -285,14 +607,27 @@ def parse_perf_lines(stderr_text: str) -> dict[str, Any]:
     return {"records": records, "perf_warns": warns}
 
 
+POOL_FIELDS = ("pool_slots", "checkpoint_slots", "verify_rows", "neural_slots", "suffix_slots")
+POOL_PATTERN = re.compile(
+    r"engine: batch pool slots=(\d+) ckpt=(\d+) verify_rows=(\d+) "
+    r"neural=(\d+) suffix=(\d+)(?=\s|$)"
+)
+
+
 def parse_engine_telemetry(stderr_text: str) -> dict[str, Any]:
     """Extract MoE cache resident slots and dflash2 workspace sizes from engine logs."""
     out: dict[str, Any] = {}
+    pools = POOL_PATTERN.findall(stderr_text)
+    if len(pools) == 1:
+        out.update(zip(POOL_FIELDS, map(int, pools[0])))
     moe_matches = MOE_CACHE_RE.findall(stderr_text)
     if moe_matches:
-        res_s, tot_s = moe_matches[0]
+        res_s, tot_s = moe_matches[-1]
         out["moe_resident_slots"] = int(res_s)
         out["moe_total_experts"] = int(tot_s)
+    backing = re.search(r"\bbacking=(file_mmap|pinned_ram)\b", stderr_text)
+    if backing:
+        out["expert_backing"] = backing.group(1)
     ws_matches = DFLASH2_WS_RE.findall(stderr_text)
     if ws_matches:
         d_ws, c_ws, sc_ws, hp_ws = ws_matches[-1]
@@ -316,6 +651,28 @@ def parse_server_stats(stats: dict[str, Any] | None) -> dict[str, Any]:
     spill = stats.get("spill") if isinstance(stats.get("spill"), dict) else {}
     moe_cache = stats.get("moe_cache") if isinstance(stats.get("moe_cache"), dict) else {}
     kv = stats.get("kv") if isinstance(stats.get("kv"), dict) else {}
+    head = stats.get("head") if isinstance(stats.get("head"), dict) else {}
+    parking = stats.get("parking") if isinstance(stats.get("parking"), dict) else {}
+    parking_host = parking.get("host") if isinstance(parking.get("host"), dict) else {}
+    kv_tier = stats.get("kv_tier") if isinstance(stats.get("kv_tier"), dict) else {}
+    kv_tier_host = kv_tier.get("host") if isinstance(kv_tier.get("host"), dict) else {}
+
+    pruned_active: bool | None = None
+    for candidate in (
+        gates.get("pruned_unembed_active"),
+        head.get("pruned_unembed_active"),
+        stats.get("pruned_unembed_active"),
+    ):
+        if isinstance(candidate, bool):
+            pruned_active = candidate
+            break
+
+    host_kv_budget: int | None = None
+    for cand_b in (parking_host.get("budget_bytes"), kv_tier_host.get("capacity_bytes")):
+        if isinstance(cand_b, int) and not isinstance(cand_b, bool):
+            host_kv_budget = cand_b
+            break
+
     warns: list[str] = []
     for n in gates.get("fallback_notes") or []:
         if isinstance(n, dict):
@@ -335,6 +692,8 @@ def parse_server_stats(stats: dict[str, Any] | None) -> dict[str, Any]:
         "decode_graph": str(gates.get("decode_graph") or "N/A"),
         "spec_graph": str(gates.get("spec_graph") or "N/A"),
         "l2_hints": str(gates.get("l2_hints") or "N/A"),
+        "pruned_unembed_active": pruned_active,
+        "host_kv_budget_bytes": host_kv_budget,
         "kv_format": str(kv.get("format") or ""),
         "kv_mapped_pages": int(kv.get("mapped_pages") or 0),
         "kv_reserved_pages": int(kv.get("reserved_pages") or 0),
@@ -365,6 +724,483 @@ def parse_server_stats(stats: dict[str, Any] | None) -> dict[str, Any]:
         "perf_warns": warns,
     }
     return out
+
+
+REQUIRED_VALIDATE_JSON_KEYS: tuple[str, ...] = (
+    "pass",
+    "max_kl",
+    "mean_kl",
+    "top1_rate",
+    "non_finite_stages",
+    "prompt_ids_match",
+    "reference_oracle",
+    "stages",
+)
+
+
+def parse_validate_json_doc(doc: Any) -> dict[str, Any]:
+    """Fail-closed parser for `seppia validate --compare-logits ... --json <OUT>`."""
+    if not isinstance(doc, dict):
+        raise RuntimeError("validate JSON output must be a JSON object")
+    missing = [k for k in REQUIRED_VALIDATE_JSON_KEYS if k not in doc]
+    if missing:
+        raise RuntimeError(f"validate JSON missing required key(s): {', '.join(missing)}")
+    passed = doc["pass"]
+    if not isinstance(passed, bool):
+        raise RuntimeError(f"validate JSON 'pass' must be boolean, got {passed!r}")
+    max_kl = _finite_num(doc["max_kl"])
+    mean_kl = _finite_num(doc["mean_kl"])
+    top1_rate = _finite_num(doc["top1_rate"])
+    non_finite = doc["non_finite_stages"]
+    prompt_match = doc["prompt_ids_match"]
+    stages = doc["stages"]
+    if not isinstance(non_finite, int) or isinstance(non_finite, bool) or non_finite < 0:
+        raise RuntimeError(f"validate JSON 'non_finite_stages' invalid: {non_finite!r}")
+    if not isinstance(prompt_match, bool):
+        raise RuntimeError(f"validate JSON 'prompt_ids_match' must be boolean: {prompt_match!r}")
+    if not isinstance(stages, int) or isinstance(stages, bool) or stages <= 0:
+        raise RuntimeError(f"validate JSON 'stages' must be > 0, got {stages!r}")
+    if max_kl is None:
+        raise RuntimeError("validate JSON 'max_kl' is null or non-finite")
+    if mean_kl is None:
+        raise RuntimeError("validate JSON 'mean_kl' is null or non-finite")
+    if top1_rate is None:
+        raise RuntimeError("validate JSON 'top1_rate' is null or non-finite")
+    if non_finite > 0:
+        raise RuntimeError(f"validate JSON reported non_finite_stages={non_finite}")
+    if not prompt_match:
+        raise RuntimeError("validate JSON reported prompt_ids_match=false")
+    if not passed:
+        raise RuntimeError(
+            f"validate JSON reported pass=false (max_kl={max_kl:.6g}, top1_rate={top1_rate:.4f})"
+        )
+    return {
+        "pass": passed,
+        "max_kl": max_kl,
+        "mean_kl": mean_kl,
+        "top1_rate": top1_rate,
+        "non_finite_stages": non_finite,
+        "prompt_ids_match": prompt_match,
+        "reference_oracle": str(doc["reference_oracle"]),
+        "stages": stages,
+    }
+
+
+def run_validate_logits_json(
+    seppia_bin: Path,
+    model_path: Path,
+    golden_path: Path,
+    *,
+    extra_args: list[str] | None = None,
+) -> dict[str, Any]:
+    """Run `seppia validate --compare-logits <golden> --json <tmp>` and fail closed on any error."""
+    if not golden_path.is_file():
+        raise RuntimeError(f"golden logits file not found: {golden_path}")
+    with tempfile.TemporaryDirectory(prefix="seppia_val_json_") as td:
+        out_json = Path(td) / "val.json"
+        cmd = [
+            str(seppia_bin),
+            "validate",
+            str(model_path),
+            "--compare-logits",
+            str(golden_path),
+            "--json",
+            str(out_json),
+            *(extra_args or []),
+        ]
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+        if not out_json.is_file():
+            raise RuntimeError(
+                f"seppia validate did not emit --json output (rc={proc.returncode}): {proc.stderr[-400:]}"
+            )
+        try:
+            raw_doc = json.loads(out_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"invalid validate --json output: {exc}") from exc
+        parsed = parse_validate_json_doc(raw_doc)
+        parsed["perf_warns"] = parse_perf_lines(proc.stderr)["perf_warns"]
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"seppia validate exited {proc.returncode} despite JSON output: {proc.stderr[-400:]}"
+            )
+        return parsed
+
+
+def _is_tiny_fixture_name(name: str) -> bool:
+    return name.strip().lower().startswith("tiny_")
+
+
+def _is_tiny_golden_doc(golden_path: Path, doc: dict[str, Any] | None) -> bool:
+    if _is_tiny_fixture_name(golden_path.name):
+        return True
+    if isinstance(doc, dict):
+        ckpt_id = str(doc.get("checkpoint_id") or "")
+        if _is_tiny_fixture_name(ckpt_id):
+            return True
+    return False
+
+
+def _read_gguf_header_dims(gguf_path: Path) -> tuple[int | None, int | None]:
+    """Read (vocab_size, block_count) from a GGUF header without loading tensor payloads."""
+    scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    try:
+        with gguf_path.open("rb") as f:
+            hdr = f.read(24)
+            if len(hdr) < 24 or hdr[:4] != b"GGUF":
+                return (None, None)
+            _ver, _n_tensors, n_kv = struct.unpack("<IQQ", hdr[4:24])
+            if n_kv > 8192:
+                return (None, None)
+            vocab_size: int | None = None
+            block_count: int | None = None
+
+            def _read_str() -> str:
+                raw_n = f.read(8)
+                if len(raw_n) < 8:
+                    raise EOFError
+                n = struct.unpack("<Q", raw_n)[0]
+                if n > 16 * 1024 * 1024:
+                    raise ValueError("gguf string too large")
+                data = f.read(n)
+                if len(data) < n:
+                    raise EOFError
+                return data.decode("utf-8", errors="replace")
+
+            def _skip_val(vtype: int) -> Any:
+                if vtype == 8:
+                    return _read_str()
+                if vtype == 9:
+                    arr_hdr = f.read(12)
+                    if len(arr_hdr) < 12:
+                        raise EOFError
+                    et, n = struct.unpack("<IQ", arr_hdr)
+                    if et in scalar_sizes:
+                        f.seek(scalar_sizes[et] * n, os.SEEK_CUR)
+                    elif et == 8:
+                        for _ in range(n):
+                            ln_raw = f.read(8)
+                            if len(ln_raw) < 8:
+                                raise EOFError
+                            ln = struct.unpack("<Q", ln_raw)[0]
+                            f.seek(ln, os.SEEK_CUR)
+                    else:
+                        raise ValueError("nested gguf array")
+                    return ("array", n)
+                if vtype in scalar_sizes:
+                    sz = scalar_sizes[vtype]
+                    raw = f.read(sz)
+                    if len(raw) < sz:
+                        raise EOFError
+                    if vtype == 4:
+                        return struct.unpack("<I", raw)[0]
+                    if vtype == 5:
+                        return struct.unpack("<i", raw)[0]
+                    if vtype == 10:
+                        return struct.unpack("<Q", raw)[0]
+                    if vtype == 11:
+                        return struct.unpack("<q", raw)[0]
+                    return None
+                raise ValueError(f"unknown gguf type {vtype}")
+
+            for _ in range(n_kv):
+                key = _read_str()
+                vt_raw = f.read(4)
+                if len(vt_raw) < 4:
+                    break
+                vt = struct.unpack("<I", vt_raw)[0]
+                val = _skip_val(vt)
+                if key == "tokenizer.ggml.tokens" and isinstance(val, tuple) and val[0] == "array":
+                    vocab_size = int(val[1])
+                elif key.endswith(".block_count") and isinstance(val, int) and val > 0:
+                    block_count = int(val)
+                if vocab_size is not None and block_count is not None:
+                    break
+            return (vocab_size, block_count)
+    except (OSError, EOFError, ValueError, struct.error):
+        return (None, None)
+
+
+def _read_checkpoint_dims(model_path: Path | None) -> dict[str, Any]:
+    """Extract lightweight checkpoint metadata (tiny flag, stem, vocab_size, num_layers)."""
+    if model_path is None:
+        return {"is_tiny": False, "stem": "", "vocab_size": None, "num_layers": None}
+    name_l = model_path.name.lower()
+    stem_l = model_path.stem.lower()
+    out: dict[str, Any] = {
+        "is_tiny": _is_tiny_fixture_name(name_l),
+        "stem": stem_l,
+        "vocab_size": None,
+        "num_layers": None,
+    }
+    if model_path.is_dir():
+        for cfg_name in ("config.json", "params.json"):
+            cfg_p = model_path / cfg_name
+            if not cfg_p.is_file():
+                continue
+            try:
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(cfg, dict):
+                continue
+            tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+            for src in (cfg, tc):
+                if out["vocab_size"] is None:
+                    vs = src.get("vocab_size")
+                    if isinstance(vs, int) and not isinstance(vs, bool) and vs > 0:
+                        out["vocab_size"] = vs
+                if out["num_layers"] is None:
+                    for lk in ("num_hidden_layers", "n_layers", "num_layers"):
+                        nl = src.get(lk)
+                        if isinstance(nl, int) and not isinstance(nl, bool) and nl > 0:
+                            out["num_layers"] = nl
+                            break
+    elif model_path.is_file() and name_l.endswith(".gguf"):
+        vs, nl = _read_gguf_header_dims(model_path)
+        out["vocab_size"] = vs
+        out["num_layers"] = nl
+    return out
+
+
+def _golden_max_token_id(doc: dict[str, Any]) -> int | None:
+    max_tid = -1
+    cases = doc.get("cases")
+    if not isinstance(cases, list):
+        return None
+    for c in cases:
+        if not isinstance(c, dict):
+            continue
+        for tid in c.get("prompt_ids") or []:
+            if isinstance(tid, int) and not isinstance(tid, bool):
+                max_tid = max(max_tid, tid)
+        pf = c.get("prefill")
+        if isinstance(pf, dict):
+            for tid in pf.get("top_ids") or []:
+                if isinstance(tid, int) and not isinstance(tid, bool):
+                    max_tid = max(max_tid, tid)
+        for st in c.get("decode") or []:
+            if isinstance(st, dict):
+                inp = st.get("input_token")
+                if isinstance(inp, int) and not isinstance(inp, bool):
+                    max_tid = max(max_tid, inp)
+                for tid in st.get("top_ids") or []:
+                    if isinstance(tid, int) and not isinstance(tid, bool):
+                        max_tid = max(max_tid, tid)
+    return max_tid if max_tid >= 0 else None
+
+
+def _check_golden_compatibility(
+    golden_path: Path,
+    family: str,
+    model_path: Path | None,
+    *,
+    strict: bool,
+) -> bool:
+    """Verify a golden JSON is compatible with `family` and `model_path` (never tiny for real weights)."""
+    try:
+        doc = json.loads(golden_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        if strict:
+            raise RuntimeError(f"invalid golden logits JSON {golden_path}: {exc}") from exc
+        return False
+    if not isinstance(doc, dict):
+        if strict:
+            raise RuntimeError(f"golden logits JSON {golden_path} must be a JSON object")
+        return False
+
+    ckpt = _read_checkpoint_dims(model_path)
+    if not ckpt["is_tiny"] and _is_tiny_golden_doc(golden_path, doc):
+        if strict:
+            raise RuntimeError(
+                f"refusing tiny fixture golden {golden_path.name} "
+                f"(checkpoint_id={doc.get('checkpoint_id')!r}) for real-weight checkpoint {model_path}"
+            )
+        return False
+
+    doc_fam = doc.get("family")
+    if isinstance(doc_fam, str) and doc_fam and doc_fam != family:
+        if strict:
+            raise RuntimeError(
+                f"golden logits {golden_path} family={doc_fam!r} does not match expected family={family!r}"
+            )
+        return False
+
+    ckpt_vocab = ckpt["vocab_size"]
+    if ckpt_vocab is not None:
+        doc_vocab = doc.get("vocab_size")
+        if isinstance(doc_vocab, int) and not isinstance(doc_vocab, bool) and doc_vocab != ckpt_vocab:
+            if strict:
+                raise RuntimeError(
+                    f"golden logits {golden_path} vocab_size={doc_vocab} != checkpoint vocab_size={ckpt_vocab}"
+                )
+            return False
+        max_tid = _golden_max_token_id(doc)
+        if max_tid is not None and max_tid >= ckpt_vocab:
+            if strict:
+                raise RuntimeError(
+                    f"golden logits {golden_path} token_id={max_tid} >= checkpoint vocab_size={ckpt_vocab}"
+                )
+            return False
+
+    ckpt_layers = ckpt["num_layers"]
+    if ckpt_layers is not None:
+        for lk in ("num_hidden_layers", "block_count", "num_layers"):
+            doc_layers = doc.get(lk)
+            if isinstance(doc_layers, int) and not isinstance(doc_layers, bool) and doc_layers != ckpt_layers:
+                if strict:
+                    raise RuntimeError(
+                        f"golden logits {golden_path} {lk}={doc_layers} != checkpoint layers={ckpt_layers}"
+                    )
+                return False
+
+    return True
+
+
+def resolve_family_golden_path(
+    family: str,
+    manifest: dict[str, Path],
+    model_path: Path | None = None,
+) -> Path | None:
+    """Resolve explicit manifest logits_ref or compatible non-tiny golden under tests/golden/logits/<family>/."""
+    if family in FAMILY_MANIFEST_SLOTS:
+        ref_slot = FAMILY_MANIFEST_SLOTS[family][1]
+        explicit = manifest.get(ref_slot)
+        if explicit is not None:
+            if not explicit.is_file():
+                raise RuntimeError(f"explicit manifest {ref_slot} not found: {explicit}")
+            _check_golden_compatibility(explicit, family, model_path, strict=True)
+            return explicit
+    fam_dir = ROOT / "tests" / "golden" / "logits" / family
+    if fam_dir.is_dir():
+        cands = [
+            p
+            for p in sorted(fam_dir.glob("*.json"))
+            if p.name != "prompts.json"
+            and not _is_tiny_fixture_name(p.name)
+            and _check_golden_compatibility(p, family, model_path, strict=False)
+        ]
+        if cands:
+            if model_path is not None:
+                stem_l = model_path.stem.lower()
+                for p in cands:
+                    if stem_l and (stem_l in p.stem.lower() or p.stem.lower() in stem_l):
+                        return p
+            return cands[0]
+    return None
+
+
+def run_self_validate_checkpoint(
+    seppia_bin: Path,
+    model_path: Path,
+    *,
+    prompts_path: Path | None = None,
+    gen_tokens: int = 16,
+) -> dict[str, Any]:
+    """Run real-weight self-validation (`--gen-tokens` + `--verify-path`) when no external golden ref exists."""
+    prompts_p = prompts_path if prompts_path is not None else (ROOT / "tests" / "golden" / "logits" / "prompts.json")
+    if not prompts_p.is_file():
+        raise RuntimeError(f"self-validate prompts file not found: {prompts_p}")
+    with tempfile.TemporaryDirectory(prefix="seppia_self_val_") as td:
+        gen_json = Path(td) / "gen.json"
+        verify_json = Path(td) / "verify.json"
+
+        gen_cmd = [
+            str(seppia_bin),
+            "validate",
+            str(model_path),
+            "--gen-tokens",
+            str(gen_tokens),
+            "--prompts",
+            str(prompts_p),
+            "--temperature",
+            "0",
+            "--drafter",
+            "none",
+            "--json",
+            str(gen_json),
+        ]
+        gen_proc = subprocess.run(gen_cmd, cwd=ROOT, capture_output=True, text=True)
+        if gen_proc.returncode != 0 or not gen_json.is_file():
+            raise RuntimeError(
+                f"seppia validate --gen-tokens failed (rc={gen_proc.returncode}): {gen_proc.stderr[-400:]}"
+            )
+        try:
+            gen_doc = json.loads(gen_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"invalid validate --gen-tokens JSON: {exc}") from exc
+        items = gen_doc.get("items") if isinstance(gen_doc, dict) else gen_doc
+        if not isinstance(items, list) or not items:
+            raise RuntimeError("validate --gen-tokens emitted empty prompt list")
+
+        perf_gen = parse_perf_lines(gen_proc.stderr)
+        records = perf_gen["records"]
+        if not records:
+            decode_graph = "OFF(missing_perf_telemetry)"
+            spec_graph = "N/A"
+        else:
+            decode_graph = records[-1]["decode_graph"]
+            spec_graph = records[-1]["spec_graph"]
+            for rec in records:
+                if not _is_graph_ok(rec["decode_graph"], required=True):
+                    decode_graph = rec["decode_graph"]
+                    break
+
+        ver_cmd = [
+            str(seppia_bin),
+            "validate",
+            str(model_path),
+            "--verify-path",
+            str(gen_json),
+            "--tie-margin",
+            "0.0",
+            "--drafter",
+            "none",
+            "--json",
+            str(verify_json),
+        ]
+        ver_proc = subprocess.run(ver_cmd, cwd=ROOT, capture_output=True, text=True)
+        if ver_proc.returncode != 0 or not verify_json.is_file():
+            raise RuntimeError(
+                f"seppia validate --verify-path failed (rc={ver_proc.returncode}): {ver_proc.stderr[-400:]}"
+            )
+        try:
+            ver_doc = json.loads(verify_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"invalid validate --verify-path JSON: {exc}") from exc
+        if not isinstance(ver_doc, dict):
+            raise RuntimeError("validate --verify-path JSON must be an object")
+
+        perf_ver = parse_perf_lines(ver_proc.stderr)
+        all_warns = [*perf_gen["perf_warns"], *perf_ver["perf_warns"]]
+
+        tokens = int(ver_doc.get("tokens") or 0)
+        non_argmax = int(ver_doc.get("non_argmax") or 0)
+        over_margin = int(ver_doc.get("over_margin") or 0)
+        max_gap = _finite_num(ver_doc.get("max_gap"))
+        non_finite = int(ver_doc.get("non_finite_stages") or 0)
+        ver_pass = bool(ver_doc.get("pass", False))
+        det_ok = bool(
+            ver_pass
+            and tokens > 0
+            and non_argmax == 0
+            and over_margin == 0
+            and max_gap is not None
+            and max_gap <= 0.0
+            and non_finite == 0
+        )
+        return {
+            "logit_oracle_mode": "self_validate_no_external_ref",
+            "reference_oracle": "self_validate_no_external_ref",
+            "logit_validate_pass": det_ok,
+            "logit_non_finite_stages": non_finite,
+            "self_validate_determinism_ok": det_ok,
+            "self_validate_tokens": tokens,
+            "self_validate_non_argmax": non_argmax,
+            "self_validate_max_gap": max_gap,
+            "decode_graph": decode_graph,
+            "spec_graph": spec_graph,
+            "perf_warns": all_warns,
+        }
 
 
 def assert_zero_tuning_flags(argv: list[str]) -> list[str]:
@@ -433,6 +1269,9 @@ def validate_plan_vs_stats_parity(
             )
 
     plan_elastic: int | None = None
+    total_layers: int | None = None
+    if isinstance(plan_doc.get("total_layers"), int) and plan_doc["total_layers"] > 0:
+        total_layers = int(plan_doc["total_layers"])
     if isinstance(plan_doc.get("elastic_layers"), int):
         plan_elastic = int(plan_doc["elastic_layers"])
     elif isinstance(plan_doc.get("expert_layers"), list):
@@ -443,11 +1282,67 @@ def validate_plan_vs_stats_parity(
         ]
         if el_layers:
             plan_elastic = sum(1 for layer in el_layers if layer["is_elastic"])
+            if total_layers is None:
+                total_layers = len(el_layers)
     stats_elastic = spill.get("elastic_layers")
+    plan_host_kv = plan_doc.get("host_kv_budget_bytes")
+    sstats = parse_server_stats(stats_doc)
+    live_host_kv = sstats.get("host_kv_budget_bytes")
+
+    elastic_jitter_ok = False
     if plan_elastic is not None and isinstance(stats_elastic, int) and plan_elastic != stats_elastic:
-        mismatches.append(
-            f"spill.elastic_layers mismatch: plan={plan_elastic} vs stats={stats_elastic}"
+        delta_layers = plan_elastic - stats_elastic
+        plan_expert_ram = plan_doc.get("expert_ram_bytes")
+        partial_elastic_jitter = (
+            abs(delta_layers) == 1
+            and total_layers is not None
+            and 0 < plan_elastic < total_layers
+            and 0 < stats_elastic < total_layers
+            and isinstance(plan_expert_ram, int)
+            and plan_expert_ram > 0
+            and isinstance(plan_host_kv, int)
+            and not isinstance(plan_host_kv, bool)
+            and plan_host_kv > 0
+            and live_host_kv is not None
+            and live_host_kv > 0
         )
+        if partial_elastic_jitter:
+            per_layer_ram = plan_expert_ram // plan_elastic
+            plan_total_ram = plan_expert_ram + plan_host_kv
+            live_total_ram = stats_elastic * per_layer_ram + live_host_kv
+            delta_total = live_total_ram - plan_total_ram
+            total_tol = min(per_layer_ram, max(int(0.05 * plan_total_ram), 64 * 1024 * 1024))
+            dir_ok = (
+                (delta_layers > 0 and -total_tol <= delta_total <= 0 and live_host_kv >= plan_host_kv)
+                or (delta_layers < 0 and 0 <= delta_total <= total_tol and live_host_kv <= plan_host_kv)
+            )
+            if dir_ok:
+                elastic_jitter_ok = True
+            else:
+                mismatches.append(
+                    f"spill.elastic_layers mismatch: plan={plan_elastic} vs stats={stats_elastic}"
+                )
+        else:
+            mismatches.append(
+                f"spill.elastic_layers mismatch: plan={plan_elastic} vs stats={stats_elastic}"
+            )
+
+    if isinstance(plan_host_kv, int) and not isinstance(plan_host_kv, bool):
+        disable_reason = str(plan_doc.get("host_kv_disable_reason") or "").strip()
+        if plan_host_kv <= 0 and not disable_reason:
+            mismatches.append(
+                "plan.host_kv_budget_bytes == 0 without non-empty host_kv_disable_reason"
+            )
+        if plan_host_kv > 0 and live_host_kv is not None and not elastic_jitter_ok:
+            tol = max(int(0.05 * plan_host_kv), 64 * 1024 * 1024)
+            if live_host_kv <= 0:
+                mismatches.append(
+                    f"host_kv budget collapsed to 0 in live /v1/stats (plan={plan_host_kv})"
+                )
+            elif abs(live_host_kv - plan_host_kv) > tol:
+                mismatches.append(
+                    f"host_kv budget parity drift >5%: plan={plan_host_kv} vs stats={live_host_kv}"
+                )
 
     return mismatches
 
@@ -581,34 +1476,185 @@ def _check_graph_gate(name: str, val: Any, failures: list[str], case_id: str, re
         failures.append(f"{case_id}: {name}={s!r} dropped partially out of fast path")
 
 
+RATIO_METRICS = (
+    ("prefill_tok_s", "prefill (tok/s)", "min_prefill_ratio"),
+    ("decode_tok_s", "decode (tok/s)", "min_decode_ratio"),
+    ("verify_rounds_s", "verify (rounds/s)", "min_verify_ratio"),
+    ("fitted_ctx_tokens", "fitted context (tokens)", "min_ctx_ratio"),
+)
+WORKLOAD_KEYS = (
+    "model_id", "kv_format", "drafter_kind", "drafter_format", "expert_backing",
+    "requested_slots", "vram_budget_gb", "model_sha256", "drafter_sha256", "prompt_sha256",
+)
+PERFORMANCE_CASES = frozenset({
+    "A1_kv_8bit_reuse", "A2_kv_fp8_reuse", "A3_kv_seal2_1m", "A4_kv_seal4_seal42",
+    "A5_kv_k8v4_tq4", "B1_tight_20g_qwen4", "B2_tight_12g_qwen4",
+    "B3_tight_12g_mistral5", "L1_long_ctx_kv_grow", "Z1_zero_flag_defaults",
+    "V1_vision_serve_matrix", "M2_wsl2_sim_ple_verify",
+})
+_RATIO_POLICY_KEYS: frozenset[str] = frozenset(
+    {"min_prefill_ratio", "min_decode_ratio", "min_verify_ratio", "min_ctx_ratio", "min_hwm_ratio"}
+)
+_GPU_TOKEN_ALIASES: dict[str, frozenset[str]] = {
+    "3090": frozenset({"3090", "rtx3090", "sm86"}),
+    "4090": frozenset({"4090", "rtx4090", "sm89"}),
+    "5090": frozenset({"5090", "rtx5090", "sm120"}),
+    "pro6000": frozenset({"pro6000", "rtxpro6000", "rtx6000", "sm120a"}),
+}
+SERIES_PREFIX_RE = re.compile(r"^v(\d+)\.(\d+)(?:\.(?:\d+|x|\*))?", re.IGNORECASE)
+
+
+def merge_ratchet_policy(
+    baseline_policy: dict[str, Any] | None = None,
+    policy_override: dict[str, float] | None = None,
+    *,
+    extra_baseline_policies: tuple[dict[str, Any] | None, ...] = (),
+) -> dict[str, float]:
+    """Merge ratchet policies directionally so older baselines never relax DEFAULT_RATCHET_POLICY."""
+    def _validate_policy_item(k: Any, raw_v: Any) -> float:
+        if not isinstance(k, str) or not k.startswith(("min_", "max_")):
+            raise ValueError(f"unknown ratchet_policy key prefix: {k!r}")
+        val = _finite_num(raw_v)
+        if val is None:
+            raise ValueError(f"invalid numeric ratchet_policy for {k!r}")
+        if k in _RATIO_POLICY_KEYS and not (0.0 < val <= 1.0):
+            raise ValueError(f"invalid numeric ratchet_policy ratio for {k!r}")
+        return val
+
+    merged = {k: _validate_policy_item(k, v) for k, v in DEFAULT_RATCHET_POLICY.items()}
+    for src in (baseline_policy, *extra_baseline_policies):
+        if src is None:
+            continue
+        if not isinstance(src, dict):
+            raise ValueError("invalid baseline ratchet_policy")
+        for k, raw_v in src.items():
+            val = _validate_policy_item(k, raw_v)
+            if k not in merged:
+                merged[k] = val
+            elif k.startswith("min_"):
+                merged[k] = max(merged[k], val)
+            else:
+                merged[k] = min(merged[k], val)
+    if policy_override is not None:
+        if not isinstance(policy_override, dict):
+            raise ValueError("invalid policy_override ratchet_policy")
+        for k, raw_v in policy_override.items():
+            merged[k] = _validate_policy_item(k, raw_v)
+    return merged
+
+
+def _measurement_errors(cid: str, row: dict[str, Any], *, require_rates: bool) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(row, dict) or not row or row.get("status", "RUN") != "RUN":
+        return [f"{cid}: expected a measured case"]
+    if require_rates:
+        for key in ("model_id", "kv_format", "prefill_tok_s", "decode_tok_s"):
+            if key not in row:
+                errors.append(f"{cid}: missing {key}")
+    for key in WORKLOAD_KEYS:
+        if key in row and key not in ("requested_slots", "vram_budget_gb"):
+            if not isinstance(row[key], str) or not row[key].strip():
+                errors.append(f"{cid}: invalid {key}")
+    for key, _, _ in RATIO_METRICS:
+        if key in row and (_finite_num(row[key]) or 0) <= 0:
+            errors.append(f"{cid}: expected finite positive {key}")
+    for key in ("generated_tokens", "fitted_ctx_tokens", "requested_slots", "vram_budget_gb",
+                "actual_slots", "moe_slot_floor", "moe_resident_slots", "spec_rounds",
+                "server_batch_max", *POOL_FIELDS):
+        if key in row and (type(row[key]) is not int or not 0 <= row[key] <= sys.maxsize):
+            errors.append(f"{cid}: invalid integer {key}")
+    for key in ("accept_rate", "c2_accept_rate", "post_c4_c2_accept_rate", "reused_pct",
+                "min_spill_hit_pct", "truetok_core_score", "decode_s"):
+        if key in row and (_finite_num(row[key]) is None or row[key] < 0):
+            errors.append(f"{cid}: invalid {key}")
+    for key in ("spill_hit_pct", "dflash2_draft_ws_mib", "vram_leak_mb", "fd_leak", "orphans",
+                "logit_non_finite_stages"):
+        if row.get(key) is not None and _finite_num(row[key]) is None:
+            errors.append(f"{cid}: nonfinite {key}")
+    if not errors and "spec_rounds" in row:
+        duration = row.get("decode_s")
+        rounds = row["spec_rounds"]
+        generated = row.get("generated_tokens", 0)
+        if not duration or generated < 2 or row.get("decode_tok_s") != round((generated - 1) / duration, 2):
+            errors.append(f"{cid}: decode_tok_s inconsistent with generated_tokens and decode_s")
+        if not duration or (rounds and row.get("verify_rounds_s") != rounds / duration):
+            errors.append(f"{cid}: verify_rounds_s inconsistent with spec_rounds / decode_s")
+        if rounds == 0 and ("verify_rounds_s" in row or row.get("accept_rate", 0) > 0):
+            errors.append(f"{cid}: positive speculation metrics with zero spec_rounds")
+    return errors
+
+
 def evaluate_case_floors(
     case_id: str,
     metrics: dict[str, Any],
     policy: dict[str, float] | None = None,
 ) -> list[str]:
     """Evaluate hard non-negotiable release floors on a single case result."""
-    pol = {**DEFAULT_RATCHET_POLICY, **(policy or {})}
+    pol = merge_ratchet_policy(None, policy)
     failures: list[str] = []
 
     if metrics.get("status") == "ERROR":
         failures.append(f"{case_id}: execution error: {metrics.get('error', 'unknown')}")
         return failures
 
-    allowed_tags = CASE_ALLOWED_WARN_TAGS.get(case_id, frozenset()) - FORBIDDEN_BATCH_MTP_WARN_TAGS
+    req_keys = _CASE_REQUIRED_KEYS.get(case_id)
+    if req_keys:
+        missing_keys = [k for k in req_keys if k not in metrics or metrics[k] is None]
+        if missing_keys:
+            failures.append(f"{case_id}: missing required metrics: {missing_keys}")
+
+    errors = _measurement_errors(
+        case_id, metrics, require_rates=metrics.get("status") == "RUN" and case_id in PERFORMANCE_CASES,
+    )
+    if errors:
+        return errors
+    if "sub_cases" in metrics and "decode_tok_s" in metrics:
+        if not isinstance(metrics["sub_cases"], dict) or not metrics["sub_cases"]:
+            return [f"{case_id}: invalid sub_cases"]
+        for key, row in metrics["sub_cases"].items():
+            failures.extend(_measurement_errors(f"{case_id}/{key}", row, require_rates=True))
+
+    if case_id in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4"):
+        for key in (*POOL_FIELDS, "server_batch_max"):
+            if key not in metrics:
+                failures.append(f"{case_id}: missing {key} capacity")
+        slots = metrics.get("pool_slots", 0)
+        if slots == 0 or slots != metrics.get("server_batch_max"):
+            failures.append(f"{case_id}: startup pool_slots={slots} disagrees with live batch.max")
+        for key in ("neural_slots", "suffix_slots"):
+            if metrics.get(key, 0) > slots:
+                failures.append(f"{case_id}: {key} exceeds pool_slots")
+        if slots < 2 or metrics.get("checkpoint_slots", 0) < 1:
+            failures.append(f"{case_id}: lost multi-slot or checkpoint capacity")
+        if metrics.get("verify_rows", 0) < slots or metrics.get("neural_slots", 0) < 2:
+            failures.append(f"{case_id}: lost multi-slot verification capacity")
+
+    allowed_tags = CASE_ALLOWED_WARN_TAGS.get(case_id, frozenset()) - FORBIDDEN_ALWAYS_WARN_TAGS
     raw_warns = metrics.get("perf_warns") or []
     warns = filter_unexpected_perf_warns(raw_warns, allowed_tags)
     if warns:
         failures.append(f"{case_id}: non-zero perf warnings: {warns}")
 
-    if "decode_graph" in metrics:
-        spec_covers_decode = _is_graph_ok(metrics.get("spec_graph"), required=True)
-        _check_graph_gate(
-            "decode_graph",
-            metrics["decode_graph"],
-            failures,
-            case_id,
-            required=not spec_covers_decode,
+    if metrics.get("require_pruned_unembed") and not bool(metrics.get("pruned_unembed_active")):
+        failures.append(
+            f"{case_id}: pruned_unembed_active={metrics.get('pruned_unembed_active')!r} (expected True)"
         )
+
+    if "decode_graph" in metrics:
+        allow_nvme_offload_off = (
+            case_id == "A6_deepseek_golden"
+            and metrics.get("backing_tier") == "nvme_mmap"
+            and str(metrics["decode_graph"]) == "OFF(tier3_nvme_experts)"
+        )
+        if not allow_nvme_offload_off:
+            spec_covers_decode = _is_graph_ok(metrics.get("spec_graph"), required=True)
+            _check_graph_gate(
+                "decode_graph",
+                metrics["decode_graph"],
+                failures,
+                case_id,
+                required=not spec_covers_decode,
+            )
     if "spec_graph" in metrics:
         _check_graph_gate(
             "spec_graph",
@@ -619,6 +1665,11 @@ def evaluate_case_floors(
         )
     if metrics.get("require_l2_hints"):
         _check_graph_gate("l2_hints", metrics.get("l2_hints", "N/A"), failures, case_id, required=True)
+
+    if "vision_repeat_exact" in metrics and not bool(metrics["vision_repeat_exact"]):
+        failures.append(f"{case_id}: vision greedy repeat determinism mismatch")
+    if "vision_reuse_ok" in metrics and not bool(metrics["vision_reuse_ok"]):
+        failures.append(f"{case_id}: vision 2-turn multi-image KV reuse did not hit")
 
     if "zero_tuning_flags_ok" in metrics and not bool(metrics["zero_tuning_flags_ok"]):
         failures.append(
@@ -675,6 +1726,13 @@ def evaluate_case_floors(
             failures.append(f"{case_id}: actual_slots={act_s} != requested_slots={req_s}")
     if "serve_identity_pass" in metrics and not bool(metrics["serve_identity_pass"]):
         failures.append(f"{case_id}: check_serve_identity.py failed")
+    if "l0_multiarch_pass" in metrics and not bool(metrics["l0_multiarch_pass"]):
+        bad_arches = [
+            arch
+            for arch, info in (metrics.get("arches") or {}).items()
+            if isinstance(info, dict) and not info.get("passed", False)
+        ]
+        failures.append(f"{case_id}: multi-arch ctest -L l0 failed on arches={bad_arches}")
     if "c2_accept_rate" in metrics:
         c2_acc = float(metrics["c2_accept_rate"] or 0.0)
         if c2_acc <= 1.0:
@@ -709,10 +1767,359 @@ def evaluate_case_floors(
             failures.append(f"{case_id}: fd_leak={int(metrics['fd_leak'])} > {max_fd}")
     if "orphans" in metrics and metrics["orphans"] is not None and int(metrics["orphans"]) > 0:
         failures.append(f"{case_id}: orphans={int(metrics['orphans'])} > 0")
-    if "logit_kl_max" in metrics and metrics["logit_kl_max"] is not None:
-        kl = float(metrics["logit_kl_max"])
-        if kl > pol["max_logit_kl"]:
+    if "logit_validate_pass" in metrics and not bool(metrics["logit_validate_pass"]):
+        failures.append(f"{case_id}: logit_validate_pass is false")
+    if "self_validate_determinism_ok" in metrics and not bool(metrics["self_validate_determinism_ok"]):
+        failures.append(f"{case_id}: self_validate_determinism_ok is false")
+    if "logit_prompt_ids_match" in metrics and not bool(metrics["logit_prompt_ids_match"]):
+        failures.append(f"{case_id}: logit_prompt_ids_match is false")
+    if "logit_non_finite_stages" in metrics and int(metrics["logit_non_finite_stages"] or 0) > 0:
+        failures.append(
+            f"{case_id}: logit_non_finite_stages={int(metrics['logit_non_finite_stages'])} > 0"
+        )
+    if "logit_kl_max" in metrics:
+        kl = _finite_num(metrics["logit_kl_max"])
+        if kl is None:
+            failures.append(f"{case_id}: logit_kl_max is null or non-finite")
+        elif kl > pol["max_logit_kl"]:
             failures.append(f"{case_id}: logit_kl_max={kl:.6f} > max {pol['max_logit_kl']:.6f}")
+
+    if "soak" in metrics and metrics["soak"] is not None:
+        soak_doc = metrics["soak"]
+        if not isinstance(soak_doc, dict) or not bool(soak_doc.get("passed", False)):
+            soak_fails = soak_doc.get("failures") if isinstance(soak_doc, dict) else ["invalid soak receipt"]
+            failures.append(f"{case_id}: soak failed: {soak_fails}")
+
+    if "ladder_rungs" in metrics and metrics["ladder_rungs"] is not None:
+        failures.extend(evaluate_vram_budget_ladder(case_id, metrics["ladder_rungs"]))
+
+    if case_id == "M1_auto_ctx_near_max_admit":
+        m1_ctx = metrics.get("fitted_ctx_tokens")
+        if type(m1_ctx) is not int or m1_ctx <= 0:
+            failures.append(f"{case_id}: invalid fitted_ctx_tokens={m1_ctx!r}")
+        if metrics.get("rejected_exact_max_tokens") is not True:
+            failures.append(
+                f"{case_id}: rejected_exact_max_tokens={metrics.get('rejected_exact_max_tokens')!r} (expected True)"
+            )
+        m1_off = metrics.get("decode_graph_off_count")
+        if type(m1_off) is not int or m1_off != 0:
+            failures.append(f"{case_id}: decode_graph_off_count={m1_off!r} != 0")
+
+    if "near_1m_http_200" in metrics and not bool(metrics["near_1m_http_200"]):
+        failures.append(f"{case_id}: near-1M auto_max_ctx did not return HTTP 200")
+    if case_id == "M6_1m_grow_shrink_direct_recovery" or "min_fitted_ctx_tokens" in metrics:
+        min_ctx = int(metrics.get("min_fitted_ctx_tokens") or M6_MIN_FITTED_CTX_TOKENS)
+        got_ctx = metrics.get("fitted_ctx_tokens")
+        if type(got_ctx) is not int or got_ctx < min_ctx:
+            failures.append(
+                f"{case_id}: fitted_ctx_tokens={got_ctx!r} < near-1M floor {min_ctx}"
+            )
+    if "baseline_vram_mib" in metrics or "post_vram_mib" in metrics:
+        b_vram = _finite_num(metrics.get("baseline_vram_mib"))
+        p_vram = _finite_num(metrics.get("post_vram_mib"))
+        if b_vram is None or b_vram <= 0.0 or p_vram is None or p_vram <= 0.0:
+            failures.append(
+                f"{case_id}: invalid VRAM measurement (baseline_vram_mib={metrics.get('baseline_vram_mib')!r}, "
+                f"post_vram_mib={metrics.get('post_vram_mib')!r})"
+            )
+    if "baseline_live_slots" in metrics and "post_live_slots" in metrics:
+        b_slots = metrics["baseline_live_slots"]
+        p_slots = metrics["post_live_slots"]
+        if type(b_slots) is not int or b_slots <= 0 or type(p_slots) is not int:
+            failures.append(
+                f"{case_id}: invalid live_slots (baseline={b_slots!r}, post={p_slots!r}; expected > 0)"
+            )
+        elif p_slots != b_slots:
+            failures.append(
+                f"{case_id}: live_slots did not recover exactly ({b_slots} -> {p_slots})"
+            )
+    if "baseline_direct_experts" in metrics and "post_direct_experts" in metrics:
+        b_dir = metrics["baseline_direct_experts"]
+        p_dir = metrics["post_direct_experts"]
+        if type(b_dir) is not int or b_dir <= 0 or type(p_dir) is not int:
+            failures.append(
+                f"{case_id}: invalid direct_experts (baseline={b_dir!r}, post={p_dir!r}; expected > 0)"
+            )
+        elif p_dir != b_dir:
+            failures.append(
+                f"{case_id}: direct_experts did not recover exactly ({b_dir} -> {p_dir})"
+            )
+    if "baseline_decode_tok_s" in metrics and "post_decode_tok_s" in metrics:
+        b_dec = _finite_num(metrics["baseline_decode_tok_s"])
+        p_dec = _finite_num(metrics["post_decode_tok_s"])
+        if b_dec is None or b_dec <= 0.0 or p_dec is None or p_dec < b_dec * pol["min_decode_ratio"]:
+            failures.append(
+                f"{case_id}: post_decode_tok_s={p_dec} < {pol['min_decode_ratio']:.2f}x baseline ({b_dec})"
+            )
+    if "live_graph_inst_count" in metrics:
+        lgi = metrics["live_graph_inst_count"]
+        if type(lgi) is not int or lgi != 0:
+            failures.append(
+                f"{case_id}: live_graph_inst_count={lgi!r} != 0"
+            )
+
+    if "disk_tmp_files_remaining" in metrics and metrics["disk_tmp_files_remaining"] is not None:
+        if type(metrics["disk_tmp_files_remaining"]) is not int or metrics["disk_tmp_files_remaining"] > 0:
+            failures.append(
+                f"{case_id}: disk_tmp_files_remaining={metrics['disk_tmp_files_remaining']!r} > 0"
+            )
+    if "admin_control_cycles" in metrics and metrics["admin_control_cycles"] is not None:
+        if type(metrics["admin_control_cycles"]) is not int or metrics["admin_control_cycles"] <= 0:
+            failures.append(f"{case_id}: admin_control_cycles={metrics['admin_control_cycles']!r} <= 0")
+
+    if "is_wddm" in metrics and metrics["is_wddm"] is not True:
+        failures.append(f"{case_id}: is_wddm={metrics['is_wddm']!r} (expected True)")
+    if "vmm_ram_parking" in metrics and metrics["vmm_ram_parking"] is not False:
+        failures.append(f"{case_id}: vmm_ram_parking={metrics['vmm_ram_parking']!r} (expected False)")
+    if (
+        "host_pin_limit_bytes" in metrics
+        and "host_ram_total_bytes" in metrics
+        and metrics["host_pin_limit_bytes"] is not None
+        and metrics["host_ram_total_bytes"] is not None
+    ):
+        pin_lim = metrics["host_pin_limit_bytes"]
+        ram_tot = metrics["host_ram_total_bytes"]
+        os_res = metrics.get("os_reserve_bytes")
+        if type(pin_lim) is not int or type(ram_tot) is not int or (os_res is not None and type(os_res) is not int):
+            failures.append(
+                f"{case_id}: invalid host_pin_limit_bytes/host_ram_total_bytes types "
+                f"({pin_lim!r}, {ram_tot!r}, {os_res!r})"
+            )
+        else:
+            cap = compute_wddm_pin_cap_bytes(ram_tot, int(os_res or 0))
+            if ram_tot <= 0 or cap <= 0 or pin_lim <= 0 or pin_lim > cap:
+                failures.append(
+                    f"{case_id}: host_pin_limit_bytes={pin_lim} exceeds 50%-OS_reserve cap {cap}"
+                )
+    if (
+        "dedicated_vram_used_bytes" in metrics
+        and "physical_vram_bytes" in metrics
+        and metrics["dedicated_vram_used_bytes"] is not None
+        and metrics["physical_vram_bytes"] is not None
+    ):
+        ded = metrics["dedicated_vram_used_bytes"]
+        phys = metrics["physical_vram_bytes"]
+        if type(ded) is not int or type(phys) is not int or phys <= 0 or ded <= 0 or ded > phys:
+            failures.append(
+                f"{case_id}: dedicated_vram_used_bytes={ded!r} exceeds physical_vram_bytes={phys!r}"
+            )
+    if "tdr_or_304_crashes" in metrics and metrics["tdr_or_304_crashes"] is not None:
+        tdr = metrics["tdr_or_304_crashes"]
+        if type(tdr) is not int or tdr > 0:
+            failures.append(f"{case_id}: tdr_or_304_crashes={tdr!r} > 0")
+
+    if "soak_gpu0" in metrics or "soak_gpu1" in metrics:
+        for gkey in ("soak_gpu0", "soak_gpu1"):
+            sdoc = metrics.get(gkey)
+            if not isinstance(sdoc, dict) or not bool(sdoc.get("passed", False)):
+                failures.append(f"{case_id}: {gkey} failed: {sdoc.get('failures') if isinstance(sdoc, dict) else 'missing'}")
+    if "cross_gpu_exhausted_count" in metrics and metrics["cross_gpu_exhausted_count"] is not None:
+        exh = metrics["cross_gpu_exhausted_count"]
+        if type(exh) is not int or exh > 0:
+            failures.append(f"{case_id}: cross_gpu_exhausted_count={exh!r} > 0")
+    if "bit_exact_parity" in metrics and metrics["bit_exact_parity"] is not True:
+        failures.append(f"{case_id}: bit_exact_parity is False across GPU 0 and GPU 1")
+
+    return failures
+
+
+def evaluate_vram_budget_ladder(case_id: str, rungs: Any) -> list[str]:
+    """Verify M5 VRAM budget ladder: budget cap, strict monotonicity, 0 floor-collapse, 0 tier_host_disabled."""
+    if not isinstance(rungs, list) or len(rungs) < 2:
+        return [f"{case_id}: ladder_rungs requires >= 2 measured budgets"]
+    failures: list[str] = []
+    prev: dict[str, Any] | None = None
+    for rung in rungs:
+        if not isinstance(rung, dict):
+            failures.append(f"{case_id}: invalid ladder rung entry")
+            continue
+        b_gb = _finite_num(rung.get("budget_gb"))
+        if b_gb is None or b_gb <= 0.0:
+            failures.append(f"{case_id}: invalid rung budget_gb={rung.get('budget_gb')!r}")
+            continue
+        b_bytes = int(rung.get("budget_bytes") or round(b_gb * (1024 ** 3)))
+        nvml_b = rung.get("nvml_process_vram_bytes")
+        if type(nvml_b) is not int or nvml_b <= 0 or nvml_b > b_bytes:
+            failures.append(
+                f"{case_id}: budget {b_gb}GB nvml_process_vram_bytes={nvml_b} exceeds budget_bytes={b_bytes}"
+            )
+        ctx = rung.get("fitted_ctx_tokens")
+        slots = rung.get("live_moe_slots")
+        dec = _finite_num(rung.get("decode_tok_s"))
+        batch = rung.get("max_batch_slots")
+        if (
+            type(ctx) is not int or ctx <= 0
+            or type(slots) is not int or slots <= 0
+            or dec is None or dec <= 0.0
+            or type(batch) is not int or batch < 1
+            or bool(rung.get("floor_collapsed", False))
+        ):
+            failures.append(
+                f"{case_id}: budget {b_gb}GB floor-collapse or invalid capacity "
+                f"(ctx={ctx}, slots={slots}, dec={dec}, batch={batch})"
+            )
+            continue
+        r_warns = [str(w) for w in (rung.get("perf_warns") or [])]
+        if any("tier_host_disabled" in w for w in r_warns):
+            failures.append(f"{case_id}: budget {b_gb}GB emitted forbidden tier_host_disabled warning")
+        if prev is not None:
+            prev_gb = float(prev["budget_gb"])
+            if b_gb <= prev_gb:
+                failures.append(
+                    f"{case_id}: duplicate or non-strictly-increasing budget_gb ({prev_gb}GB -> {b_gb}GB)"
+                )
+            else:
+                if ctx < int(prev["fitted_ctx_tokens"]):
+                    failures.append(
+                        f"{case_id}: non-monotonic fitted_ctx_tokens ({prev['budget_gb']}GB={prev['fitted_ctx_tokens']} -> {b_gb}GB={ctx})"
+                    )
+                if slots < int(prev["live_moe_slots"]):
+                    failures.append(
+                        f"{case_id}: non-monotonic live_moe_slots ({prev['budget_gb']}GB={prev['live_moe_slots']} -> {b_gb}GB={slots})"
+                    )
+                if dec < float(prev["decode_tok_s"]) * 0.95:
+                    failures.append(
+                        f"{case_id}: non-monotonic decode_tok_s ({prev['budget_gb']}GB={prev['decode_tok_s']:.2f} -> {b_gb}GB={dec:.2f} < 0.95x)"
+                    )
+                if batch < int(prev["max_batch_slots"]):
+                    failures.append(
+                        f"{case_id}: non-monotonic max_batch_slots ({prev['budget_gb']}GB={prev['max_batch_slots']} -> {b_gb}GB={batch})"
+                    )
+        prev = rung
+    return failures
+
+
+def _baseline_errors(
+    baseline_doc: dict[str, Any], policy_override: dict[str, float] | None = None,
+) -> list[str]:
+    if not isinstance(baseline_doc, dict) or type(baseline_doc.get("schema_version")) is not int:
+        return ["invalid baseline schema_version"]
+    if baseline_doc["schema_version"] != SCHEMA_VERSION:
+        return [f"baseline schema_version={baseline_doc['schema_version']!r} != {SCHEMA_VERSION}"]
+    if baseline_doc.get("dry_run"):
+        return ["baseline JSON was produced by --dry-run (refusing non-measured baseline)"]
+    base_cases = baseline_doc.get("cases")
+    if not isinstance(base_cases, dict) or not base_cases:
+        return ["baseline JSON missing non-empty 'cases' object"]
+    if any(not isinstance(cid, str) or not cid.strip() for cid in base_cases):
+        return ["invalid baseline case ID"]
+    policy = baseline_doc.get("ratchet_policy", {})
+    if not isinstance(policy, dict):
+        return ["invalid baseline ratchet_policy"]
+    try:
+        merge_ratchet_policy(policy, policy_override)
+    except ValueError as exc:
+        return [str(exc)]
+
+    return []
+
+
+def _compare_hwm_row(
+    cid: str,
+    hwm_row: dict[str, Any],
+    cur: dict[str, Any],
+    pol: dict[str, float],
+    row_tags: dict[str, Any],
+    default_tag: str,
+) -> list[str]:
+    failures: list[str] = []
+    for key, _, _ in RATIO_METRICS:
+        if key not in hwm_row:
+            continue
+        hwm_v = _finite_num(hwm_row.get(key))
+        if hwm_v is None or hwm_v <= 0.0:
+            failures.append(f"{cid}: invalid HWM {key}={hwm_row.get(key)!r}")
+            continue
+        ratio = pol["min_ctx_ratio"] if key == "fitted_ctx_tokens" else pol["min_hwm_ratio"]
+        floor = hwm_v * ratio
+        cur_v = _finite_num(cur.get(key))
+        if cur_v is None or cur_v < floor:
+            win_tag = str(row_tags.get(key) or default_tag)
+            failures.append(
+                f"{cid}: {key}={cur.get(key)!r} below HWM({win_tag}) floor {floor:.4f}"
+            )
+    if isinstance(hwm_row.get("sub_cases"), dict) and isinstance(cur.get("sub_cases"), dict):
+        sub_tags = row_tags.get("sub_cases") if isinstance(row_tags.get("sub_cases"), dict) else {}
+        for sub_k, sub_h in hwm_row["sub_cases"].items():
+            sub_c = cur["sub_cases"].get(sub_k)
+            if isinstance(sub_h, dict) and isinstance(sub_c, dict):
+                failures.extend(
+                    _compare_hwm_row(
+                        f"{cid}/{sub_k}",
+                        sub_h,
+                        sub_c,
+                        pol,
+                        sub_tags.get(sub_k) if isinstance(sub_tags.get(sub_k), dict) else {},
+                        default_tag,
+                    )
+                )
+    return failures
+
+
+def compare_against_baselines(
+    current_cases: dict[str, dict[str, Any]],
+    prev_doc: dict[str, Any] | None,
+    hwm_doc: dict[str, Any] | None = None,
+    policy_override: dict[str, float] | None = None,
+    *,
+    allow_hwm_reset_reason: str | None = None,
+    require_all_baseline_cases: bool = True,
+) -> list[str]:
+    """Compare current run results against previous-tag and series HWM baselines (fail closed)."""
+    if allow_hwm_reset_reason is not None and not allow_hwm_reset_reason.strip():
+        return ["--allow-hwm-reset requires a non-empty reason"]
+    if prev_doc is not None:
+        errors = _baseline_errors(prev_doc, policy_override)
+        if errors:
+            return errors
+    hwm_active = hwm_doc is not None and not (allow_hwm_reset_reason and allow_hwm_reset_reason.strip())
+    if hwm_active:
+        if not isinstance(hwm_doc, dict) or not isinstance(hwm_doc.get("cases"), dict) or not hwm_doc["cases"]:
+            return ["invalid HWM baseline document"]
+    try:
+        pol = merge_ratchet_policy(
+            prev_doc.get("ratchet_policy") if isinstance(prev_doc, dict) else None,
+            policy_override,
+            extra_baseline_policies=(
+                hwm_doc.get("ratchet_policy") if isinstance(hwm_doc, dict) else None,
+            ),
+        )
+    except ValueError as exc:
+        return [str(exc)]
+
+    failures: list[str] = []
+    if prev_doc is not None:
+        base_cases = prev_doc["cases"]
+        compared = 0
+        for cid, b in base_cases.items():
+            if cid not in current_cases:
+                if require_all_baseline_cases:
+                    failures.append(f"{cid}: present in baseline but missing from current run")
+                continue
+            cur = current_cases[cid]
+            if isinstance(cur, dict) and cur.get("status") == "SKIPPED":
+                if require_all_baseline_cases:
+                    failures.append(f"{cid}: present in baseline but skipped in current run")
+                continue
+            compared += 1
+            failures.extend(_compare_row(cid, b, cur, pol, require_rates=cid in PERFORMANCE_CASES))
+        if not compared:
+            failures.append("baseline comparison matched 0 executed cases")
+
+    if hwm_active and hwm_doc is not None:
+        hwm_cases = hwm_doc["cases"]
+        hwm_tags = hwm_doc.get("hwm_tags") if isinstance(hwm_doc.get("hwm_tags"), dict) else {}
+        default_tag = str(hwm_doc.get("tag") or "hwm")
+        hwm_compared = 0
+        for cid, cur in current_cases.items():
+            h_row = hwm_cases.get(cid)
+            if not isinstance(h_row, dict) or not isinstance(cur, dict) or cur.get("status") == "SKIPPED":
+                continue
+            hwm_compared += 1
+            row_tags = hwm_tags.get(cid) if isinstance(hwm_tags.get(cid), dict) else {}
+            failures.extend(_compare_hwm_row(cid, h_row, cur, pol, row_tags, default_tag))
+        if hwm_compared == 0:
+            failures.append("HWM comparison matched 0 overlapping executed cases")
 
     return failures
 
@@ -721,80 +2128,400 @@ def compare_against_baseline(
     current_cases: dict[str, dict[str, Any]],
     baseline_doc: dict[str, Any],
     policy_override: dict[str, float] | None = None,
+    *,
+    require_all_baseline_cases: bool = True,
 ) -> list[str]:
     """Compare current run results against a previous-tag baseline JSON (fail closed)."""
-    if int(baseline_doc.get("schema_version") or 0) != SCHEMA_VERSION:
-        return [
-            f"baseline schema_version={baseline_doc.get('schema_version')!r} != {SCHEMA_VERSION}"
-        ]
-    if baseline_doc.get("dry_run"):
-        return ["baseline JSON was produced by --dry-run (refusing non-measured baseline)"]
-    base_cases = baseline_doc.get("cases")
-    if not isinstance(base_cases, dict) or not base_cases:
-        return ["baseline JSON missing non-empty 'cases' object"]
+    return compare_against_baselines(
+        current_cases,
+        baseline_doc,
+        None,
+        policy_override,
+        require_all_baseline_cases=require_all_baseline_cases,
+    )
 
-    pol = {
-        **DEFAULT_RATCHET_POLICY,
-        **(baseline_doc.get("ratchet_policy") or {}),
-        **(policy_override or {}),
+
+def _compare_row(
+    cid: str, b: dict[str, Any], cur: dict[str, Any], pol: dict[str, float], *, require_rates: bool,
+) -> list[str]:
+    failures = _measurement_errors(f"{cid} baseline", b, require_rates=require_rates)
+    failures.extend(_measurement_errors(cid, cur, require_rates=require_rates))
+    if failures:
+        return failures
+    for key in WORKLOAD_KEYS:
+        if key in b and cur.get(key) != b[key]:
+            failures.append(f"{cid}: {key}={cur.get(key)!r} differs from baseline {b[key]!r}")
+    floors = {
+        key: b[key] * pol[ratio_key] for key, _, ratio_key in RATIO_METRICS if key in b
     }
-    failures: list[str] = []
-
-    for cid, b in base_cases.items():
-        if cid not in current_cases:
-            failures.append(f"{cid}: present in baseline but missing from current run")
-            continue
-        cur = current_cases[cid]
-        if cur.get("status") == "SKIPPED":
-            failures.append(f"{cid}: present in baseline but skipped in current run")
-            continue
-
-        if "prefill_tok_s" in b and float(b["prefill_tok_s"]) > 0.0:
-            base_v = float(b["prefill_tok_s"])
-            cur_v = float(cur.get("prefill_tok_s") or 0.0)
-            min_v = base_v * pol["min_prefill_ratio"]
-            if cur_v < min_v:
-                failures.append(
-                    f"{cid}: prefill_tok_s={cur_v:.1f} < {pol['min_prefill_ratio']:.2f}x baseline ({base_v:.1f}, min={min_v:.1f})"
-                )
-
-        if "decode_tok_s" in b and float(b["decode_tok_s"]) > 0.0:
-            base_v = float(b["decode_tok_s"])
-            cur_v = float(cur.get("decode_tok_s") or 0.0)
-            min_v = base_v * pol["min_decode_ratio"]
-            if cur_v < min_v:
-                failures.append(
-                    f"{cid}: decode_tok_s={cur_v:.1f} < {pol['min_decode_ratio']:.2f}x baseline ({base_v:.1f}, min={min_v:.1f})"
-                )
-
-        if "accept_rate" in b and float(b["accept_rate"]) > 0.0:
-            base_v = float(b["accept_rate"])
-            cur_v = float(cur.get("accept_rate") or 0.0)
-            min_v = base_v + pol["min_accept_delta"]
-            if cur_v < min_v:
-                failures.append(
-                    f"{cid}: accept_rate={cur_v:.2f} < baseline {base_v:.2f} + delta {pol['min_accept_delta']:.2f} (min={min_v:.2f})"
-                )
-
-        if "truetok_core_score" in b and b["truetok_core_score"] is not None:
-            base_v = float(b["truetok_core_score"])
-            cur_v = cur.get("truetok_core_score")
-            if cur_v is None:
-                failures.append(f"{cid}: missing truetok_core_score required by baseline")
-            elif float(cur_v) < base_v - pol["max_truetok_drop"]:
-                failures.append(
-                    f"{cid}: truetok_core_score={float(cur_v):.4f} < baseline {base_v:.4f} - {pol['max_truetok_drop']:.4f}"
-                )
-
-        if "moe_slot_floor" in b:
-            b_floor = int(b["moe_slot_floor"])
-            cur_slots = cur.get("moe_resident_slots")
-            if cur_slots is None or int(cur_slots) < b_floor:
-                failures.append(
-                    f"{cid}: moe_resident_slots={cur_slots!r} < baseline floor {b_floor}"
-                )
-
+    if "accept_rate" in b:
+        floors["accept_rate"] = b["accept_rate"] + pol["min_accept_delta"]
+    if "truetok_core_score" in b:
+        floors["truetok_core_score"] = b["truetok_core_score"] - pol["max_truetok_drop"]
+    if "truetok_pass_rates" in b:
+        for key in ("truetok_manifest", "truetok_counts"):
+            if not b.get(key) or b[key] != cur.get(key):
+                failures.append(f"{cid}: different {key}")
+        for track in QUALITY_TRACKS:
+            old = b.get("truetok_pass_rates")
+            new = cur.get("truetok_pass_rates")
+            prev = _finite_num(old.get(track)) if isinstance(old, dict) else None
+            now = _finite_num(new.get(track)) if isinstance(new, dict) else None
+            if (prev is None or now is None or not 0 <= prev <= 1 or not 0 <= now <= 1 or
+                    now < prev - pol["max_truetok_drop"]):
+                failures.append(f"{cid}: invalid or regressed truetok {track} ({prev} -> {now})")
+    if "moe_slot_floor" in b:
+        floors["moe_resident_slots"] = b["moe_slot_floor"]
+    if cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4"):
+        floors.update({key: b[key] for key in POOL_FIELDS if key in b})
+    for key, floor in floors.items():
+        if key not in cur or cur[key] < floor:
+            failures.append(f"{cid}: {key}={cur.get(key)!r} below baseline floor {floor:.4f}")
+    if "decode_tok_s" in b and "sub_cases" in b:
+        subs = b["sub_cases"]
+        actual = cur.get("sub_cases")
+        if not isinstance(subs, dict) or not subs or not isinstance(actual, dict) or actual.keys() != subs.keys():
+            failures.append(f"{cid}: missing or mismatched sub_cases")
+        else:
+            for key, row in subs.items():
+                failures.extend(_compare_row(f"{cid}/{key}", row, actual[key], pol, require_rates=True))
     return failures
+
+
+def detect_gpu_tag(hardware: dict[str, Any] | None) -> str:
+    """Map hardware metadata (gpu_name / cc) to canonical release-gate baseline GPU tag."""
+    hw = hardware if isinstance(hardware, dict) else {}
+    name = str(hw.get("gpu_name") or "").lower()
+    cc = str(hw.get("cc") or "").lower().strip()
+    if "pro 6000" in name or "pro6000" in name or "rtx 6000" in name:
+        return "pro6000"
+    if "5090" in name:
+        return "5090"
+    if "4090" in name:
+        return "4090"
+    if "3090" in name:
+        return "3090"
+    cc_map = {
+        "sm_86": "3090",
+        "sm_89": "4090",
+        "sm_120": "5090",
+        "sm_120a": "pro6000",
+    }
+    if cc in cc_map:
+        return cc_map[cc]
+    return cc.replace("_", "") if cc and cc != "unknown" else "unknown"
+
+
+def _baseline_version_key(stem: str, doc: dict[str, Any]) -> tuple[int, int, int]:
+    tag = str(doc.get("tag") or "").strip()
+    for candidate in (tag, stem):
+        m = BASELINE_VERSION_RE.match(candidate)
+        if not m:
+            continue
+        if m.group(2) is not None:
+            return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+        digits = m.group(1)
+        if len(digits) == 3:
+            return (int(digits[0]), int(digits[1]), int(digits[2]))
+        if len(digits) == 2:
+            return (int(digits[0]), int(digits[1]), 0)
+        return (int(digits), 0, 0)
+    return (0, 0, 0)
+
+
+def discover_latest_baseline(
+    baseline_dir: Path,
+    hardware: dict[str, Any] | None,
+) -> Path | None:
+    """Auto-select the latest non-dry-run pinned v*_release_gate_<gpu_tag>_*.json in baseline_dir."""
+    if not baseline_dir.is_dir():
+        return None
+    gpu_tag = detect_gpu_tag(hardware)
+    if gpu_tag == "unknown":
+        return None
+    cc_raw = str((hardware or {}).get("cc") or "").lower().replace("_", "")
+    tokens = set(_accepted_gpu_tokens(gpu_tag))
+    if cc_raw and cc_raw != "unknown":
+        tokens.add(cc_raw)
+    patterns = [f"v*_release_gate_{tok}_*.json" for tok in sorted(tokens)]
+
+    candidates: list[tuple[tuple[int, int, int], str, float, str, Path]] = []
+    seen: set[Path] = set()
+    for pat in patterns:
+        for path in baseline_dir.glob(pat):
+            if not path.is_file() or path in seen:
+                continue
+            seen.add(path)
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(doc, dict) or doc.get("dry_run"):
+                continue
+            if type(doc.get("schema_version")) is not int or doc["schema_version"] != SCHEMA_VERSION:
+                continue
+            cases = doc.get("cases")
+            if not isinstance(cases, dict) or not cases:
+                continue
+            ver = _baseline_version_key(path.stem, doc)
+            rec_utc = str(doc.get("recorded_utc") or "")
+            mtime = path.stat().st_mtime
+            candidates.append((ver, rec_utc, mtime, path.name, path))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+    return candidates[0][4]
+
+
+def parse_series_prefix(series_prefix: str) -> tuple[int, int]:
+    raw = str(series_prefix or "").strip()
+    m = SERIES_PREFIX_RE.match(raw)
+    if m:
+        return (int(m.group(1)), int(m.group(2)))
+    m2 = BASELINE_VERSION_RE.match(raw)
+    if m2:
+        if m2.group(2) is not None:
+            return (int(m2.group(1)), int(m2.group(2)))
+        digits = m2.group(1)
+        if len(digits) >= 2:
+            return (int(digits[0]), int(digits[1]))
+    raise ValueError(f"invalid series_prefix: {series_prefix!r}")
+
+
+def extract_series_prefix(tag: str) -> str | None:
+    try:
+        maj, min_ = parse_series_prefix(tag)
+        return f"v{maj}.{min_}"
+    except ValueError:
+        return None
+
+
+def _canonical_gpu_tag(gpu_tag: str) -> str:
+    raw = str(gpu_tag or "").strip().lower()
+    if not raw or raw == "unknown":
+        return "unknown"
+    for canon, aliases in _GPU_TOKEN_ALIASES.items():
+        if raw in aliases:
+            return canon
+    detected = detect_gpu_tag({"gpu_name": raw, "cc": raw})
+    return detected if detected != "unknown" else raw
+
+
+def _accepted_gpu_tokens(gpu_tag: str) -> frozenset[str]:
+    raw = str(gpu_tag or "").strip().lower()
+    canon = _canonical_gpu_tag(raw)
+    return _GPU_TOKEN_ALIASES.get(canon, frozenset()) | {raw, canon}
+
+
+def _aggregate_hwm_row(
+    target_row: dict[str, Any],
+    target_tags: dict[str, Any],
+    src_row: dict[str, Any],
+    doc_tag: str,
+) -> None:
+    for key, _, _ in RATIO_METRICS:
+        v = _finite_num(src_row.get(key))
+        if v is None or v <= 0.0:
+            continue
+        cur_best = _finite_num(target_row.get(key))
+        if cur_best is None or v > cur_best:
+            target_row[key] = src_row[key]
+            target_tags[key] = doc_tag
+    if isinstance(src_row.get("sub_cases"), dict):
+        sub_out = target_row.setdefault("sub_cases", {})
+        sub_tags = target_tags.setdefault("sub_cases", {})
+        for sub_k, sub_v in src_row["sub_cases"].items():
+            if isinstance(sub_v, dict):
+                _aggregate_hwm_row(
+                    sub_out.setdefault(sub_k, {}),
+                    sub_tags.setdefault(sub_k, {}),
+                    sub_v,
+                    doc_tag,
+                )
+
+
+def discover_hwm_baseline(
+    baseline_dir: Path,
+    gpu_tag: str,
+    series_prefix: str,
+) -> dict[str, Any] | None:
+    """Scan baseline_dir for exact gpu_tag + v<major>.<minor>.* HWM; fail closed on corrupt JSON."""
+    target_series = parse_series_prefix(series_prefix)
+    raw_gpu = str(gpu_tag or "").strip().lower()
+    if not raw_gpu or raw_gpu == "unknown":
+        raise ValueError(f"invalid gpu_tag for HWM discovery: {gpu_tag!r}")
+    if not baseline_dir.is_dir():
+        return None
+
+    target_canon = _canonical_gpu_tag(raw_gpu)
+    accepted_tokens = _accepted_gpu_tokens(raw_gpu)
+    series_norm = f"v{target_series[0]}.{target_series[1]}"
+
+    matched_docs: list[tuple[tuple[int, int, int], str, str, Path, dict[str, Any]]] = []
+    for path in sorted(baseline_dir.glob("*.json")):
+        if not path.is_file():
+            continue
+        tokens = [t for t in re.split(r"[_-]+", path.stem.lower()) if t]
+        if not any(tok in accepted_tokens for tok in tokens):
+            continue
+        if BASELINE_VERSION_RE.match(path.stem):
+            stem_ver = _baseline_version_key(path.stem, {})
+            if stem_ver[:2] != target_series:
+                continue
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"corrupt baseline JSON {path}: {exc}") from exc
+        if not isinstance(doc, dict):
+            raise ValueError(f"corrupt baseline JSON {path}: expected JSON object")
+        if doc.get("dry_run"):
+            continue
+        if type(doc.get("schema_version")) is not int or doc["schema_version"] != SCHEMA_VERSION:
+            raise ValueError(f"invalid schema_version in baseline JSON {path}")
+        ver = _baseline_version_key(path.stem, doc)
+        if ver[:2] != target_series:
+            continue
+        hw = doc.get("hardware")
+        if isinstance(hw, dict):
+            doc_gpu = detect_gpu_tag(hw)
+            if doc_gpu != "unknown" and doc_gpu != target_canon:
+                continue
+        cases = doc.get("cases")
+        if not isinstance(cases, dict) or not cases:
+            raise ValueError(f"corrupt baseline JSON {path}: missing non-empty 'cases' object")
+        rec_utc = str(doc.get("recorded_utc") or "")
+        matched_docs.append((ver, rec_utc, path.name, path, doc))
+
+    if not matched_docs:
+        return None
+
+    matched_docs.sort(key=lambda item: (item[0], item[1], item[2]))
+    hwm_cases: dict[str, dict[str, Any]] = {}
+    hwm_tags: dict[str, dict[str, Any]] = {}
+    policy_sources: list[dict[str, Any] | None] = []
+    sources: list[str] = []
+    source_tags: list[str] = []
+
+    for _ver, _rec, _name, path, doc in matched_docs:
+        doc_tag = str(doc.get("tag") or path.stem)
+        sources.append(str(path))
+        source_tags.append(doc_tag)
+        policy_sources.append(doc.get("ratchet_policy") if isinstance(doc.get("ratchet_policy"), dict) else None)
+        for cid, row in doc["cases"].items():
+            if not isinstance(row, dict) or row.get("status") in ("SKIPPED", "PLANNED", "ERROR"):
+                continue
+            _aggregate_hwm_row(
+                hwm_cases.setdefault(cid, {}),
+                hwm_tags.setdefault(cid, {}),
+                row,
+                doc_tag,
+            )
+
+    hwm_cases = {cid: row for cid, row in hwm_cases.items() if row}
+    hwm_tags = {cid: hwm_tags[cid] for cid in hwm_cases}
+    merged_pol = merge_ratchet_policy(
+        policy_sources[0] if policy_sources else None,
+        None,
+        extra_baseline_policies=tuple(policy_sources[1:]),
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "tag": f"{series_norm}-hwm",
+        "series_prefix": series_norm,
+        "gpu_tag": raw_gpu,
+        "sources": sources,
+        "source_tags": source_tags,
+        "ratchet_policy": merged_pol,
+        "cases": hwm_cases,
+        "hwm_tags": hwm_tags,
+    }
+
+
+def format_baseline_comparison_table(
+    current_cases: dict[str, dict[str, Any]],
+    baseline_doc: dict[str, Any] | None,
+    policy_override: dict[str, float] | None = None,
+    *,
+    hwm_doc: dict[str, Any] | None = None,
+) -> str:
+    """Format a markdown comparison table against previous-tag and optional series HWM baselines."""
+    if baseline_doc is not None:
+        errors = _baseline_errors(baseline_doc, policy_override)
+        if errors:
+            return "\n".join(errors)
+    pol = merge_ratchet_policy(
+        baseline_doc.get("ratchet_policy") if isinstance(baseline_doc, dict) else None,
+        policy_override,
+        extra_baseline_policies=(
+            hwm_doc.get("ratchet_policy") if isinstance(hwm_doc, dict) else None,
+        ),
+    )
+
+    if hwm_doc is not None:
+        prev_cases = baseline_doc["cases"] if isinstance(baseline_doc, dict) else {}
+        prev_tag = str(baseline_doc.get("tag") or "prev") if isinstance(baseline_doc, dict) else "-"
+        hwm_cases = hwm_doc.get("cases") if isinstance(hwm_doc.get("cases"), dict) else {}
+        hwm_tags = hwm_doc.get("hwm_tags") if isinstance(hwm_doc.get("hwm_tags"), dict) else {}
+        hwm_default = str(hwm_doc.get("tag") or "hwm")
+        lines = [
+            "| Case | Metric | HWM (tag) | PREV (tag) | AFTER | vs PREV | vs HWM | Status |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |",
+        ]
+        for cid, cur in current_cases.items():
+            if not isinstance(cur, dict) or cur.get("status") == "SKIPPED":
+                continue
+            b = prev_cases.get(cid) if isinstance(prev_cases.get(cid), dict) else {}
+            h = hwm_cases.get(cid) if isinstance(hwm_cases.get(cid), dict) else {}
+            htags = hwm_tags.get(cid) if isinstance(hwm_tags.get(cid), dict) else {}
+            for key, label, ratio_key in RATIO_METRICS:
+                prev_v = _finite_num(b.get(key))
+                hwm_v = _finite_num(h.get(key))
+                if (prev_v is None or prev_v <= 0.0) and (hwm_v is None or hwm_v <= 0.0):
+                    continue
+                cur_v = _finite_num(cur.get(key)) or 0.0
+                hwm_cell = (
+                    f"{hwm_v:.1f} ({htags.get(key) or hwm_default})"
+                    if hwm_v is not None and hwm_v > 0.0
+                    else "-"
+                )
+                prev_cell = f"{prev_v:.1f} ({prev_tag})" if prev_v is not None and prev_v > 0.0 else "-"
+                vs_prev = f"{((cur_v - prev_v) / prev_v) * 100.0:+.1f}%" if prev_v and prev_v > 0.0 else "-"
+                vs_hwm = f"{((cur_v - hwm_v) / hwm_v) * 100.0:+.1f}%" if hwm_v and hwm_v > 0.0 else "-"
+                prev_ok = (prev_v is None or prev_v <= 0.0) or cur_v >= prev_v * pol[ratio_key]
+                hwm_ratio = pol["min_ctx_ratio"] if key == "fitted_ctx_tokens" else pol["min_hwm_ratio"]
+                hwm_ok = (hwm_v is None or hwm_v <= 0.0) or cur_v >= hwm_v * hwm_ratio
+                status = "PASS" if (prev_ok and hwm_ok) else "FAIL"
+                lines.append(
+                    f"| `{cid}` | {label} | {hwm_cell} | {prev_cell} | {cur_v:.1f} | {vs_prev} | {vs_hwm} | {status} |"
+                )
+        if len(lines) == 2:
+            lines.append("| (none) | - | - | - | - | - | - | - |")
+        return "\n".join(lines)
+
+    assert baseline_doc is not None
+    base_cases = baseline_doc["cases"]
+    base_tag = str(baseline_doc.get("tag") or "baseline")
+    lines = [
+        f"| Case | Metric | BEFORE ({base_tag}) | AFTER | Delta % | Status |",
+        "| :--- | :--- | ---: | ---: | ---: | :--- |",
+    ]
+    for cid, cur in current_cases.items():
+        b = base_cases.get(cid)
+        if not isinstance(b, dict) or not isinstance(cur, dict) or cur.get("status") == "SKIPPED":
+            continue
+        for key, label, ratio_key in RATIO_METRICS:
+            base_v = _finite_num(b.get(key))
+            if base_v is None or base_v <= 0.0:
+                continue
+            cur_v = _finite_num(cur.get(key)) or 0.0
+            delta_pct = ((cur_v - base_v) / base_v) * 100.0
+            status = "PASS" if cur_v >= base_v * pol[ratio_key] else "FAIL"
+            lines.append(
+                f"| `{cid}` | {label} | {base_v:.1f} | {cur_v:.1f} | {delta_pct:+.1f}% | {status} |"
+            )
+    if len(lines) == 2:
+        lines.append("| (none) | - | - | - | - | - |")
+    return "\n".join(lines)
 
 
 def load_and_resolve_manifest(manifest_path: Path) -> dict[str, Path]:
@@ -1167,7 +2894,9 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout_s: float
         return json.loads(raw)
 
 
-def _chat_completion(base_url: str, prompt: str, max_tokens: int = 64) -> str:
+def _chat_completion(
+    base_url: str, prompt: str, max_tokens: int = 64, timeout_s: float = 180.0
+) -> str:
     obj = _http_json(
         f"{base_url}/v1/chat/completions",
         {
@@ -1178,6 +2907,7 @@ def _chat_completion(base_url: str, prompt: str, max_tokens: int = 64) -> str:
             "max_tokens": max_tokens,
             "stream": False,
         },
+        timeout_s=timeout_s,
     )
     choices = obj.get("choices") or []
     if not choices:
@@ -1188,6 +2918,60 @@ def _chat_completion(base_url: str, prompt: str, max_tokens: int = 64) -> str:
     return f"<think>{reasoning}</think>{content}" if reasoning else content
 
 
+def _server_command(binary: Path, model: Path, flags: list[str], port: int) -> list[str]:
+    return [str(binary), "serve", str(model), "--host", "127.0.0.1", "--port", str(port), *flags]
+
+
+def _signal_children(leader: int, sig: int) -> bool:
+    found = False
+    for entry in Path("/proc").glob("[0-9]*"):
+        pid = int(entry.name)
+        with contextlib.suppress(ProcessLookupError):
+            if pid != leader and os.getsid(pid) == leader:
+                handle = os.pidfd_open(pid)
+                try:
+                    if os.getsid(pid) == leader:
+                        signal.pidfd_send_signal(handle, sig)
+                        found = True
+                finally:
+                    os.close(handle)
+    return found
+
+
+@contextlib.contextmanager
+def logged_process(
+    cmd: list[str],
+    log_path: Path,
+    *,
+    prefix: tuple[str, ...] = (),
+    env: dict[str, str] | None = None,
+) -> Any:
+    if prefix and not hasattr(os, "pidfd_open"):
+        raise ValueError("instrumented launch requires Linux pidfds and /proc")
+    with log_path.open("wb") as sink:
+        proc = subprocess.Popen(
+            [*prefix, *cmd],
+            stdout=sink,
+            stderr=subprocess.STDOUT,
+            start_new_session=bool(prefix),
+            env=env,
+        )
+        try:
+            yield proc
+        finally:
+            stopping = prefix and _signal_children(proc.pid, signal.SIGTERM)
+            if not stopping and proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=15.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            finally:
+                if prefix:
+                    _signal_children(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5.0)
+
+
 @contextlib.contextmanager
 def managed_server(
     seppia_bin: Path,
@@ -1195,66 +2979,167 @@ def managed_server(
     extra_args: list[str],
     port: int,
     startup_timeout_s: float = 180.0,
+    *,
+    prefix: tuple[str, ...] = (),
+    log_path: Path | None = None,
+    env: dict[str, str] | None = None,
+    pid_out: list[int] | None = None,
 ) -> Any:
-    log_file = tempfile.NamedTemporaryFile(prefix="seppia_gate_srv_", suffix=".log", delete=False)
-    log_path = Path(log_file.name)
-    log_file.close()
-    cmd = [
-        str(seppia_bin),
-        "serve",
-        str(model_path),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        *extra_args,
-    ]
+    temporary = log_path is None
+    if log_path is None:
+        with tempfile.NamedTemporaryFile(prefix="seppia_gate_srv_", suffix=".log", delete=False) as log_file:
+            log_path = Path(log_file.name)
+    cmd = _server_command(seppia_bin, model_path, extra_args, port)
     base_url = f"http://127.0.0.1:{port}"
-    with log_path.open("wb") as sink:
-        proc = subprocess.Popen(cmd, stdout=sink, stderr=subprocess.STDOUT)
-        try:
+    try:
+        with logged_process(cmd, log_path, prefix=prefix, env=env) as proc:
+            if pid_out is not None:
+                pid_out.append(proc.pid)
             deadline = time.monotonic() + startup_timeout_s
-            ready = False
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
                     raise RuntimeError(f"seppia serve exited early (rc={proc.returncode}): {log_tail}")
                 try:
                     _http_json(f"{base_url}/v1/models", None, timeout_s=2.0)
-                    ready = True
-                    break
                 except (urllib.error.URLError, OSError, ValueError):
                     time.sleep(0.3)
-            if not ready:
-                raise RuntimeError(f"seppia serve timed out after {startup_timeout_s}s")
-            yield base_url, log_path
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=15.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5.0)
+                    continue
+                yield base_url, log_path
+                if proc.poll() is not None:
+                    raise RuntimeError(f"seppia serve exited during the case (rc={proc.returncode})")
+                return
+            raise RuntimeError(f"seppia serve timed out after {startup_timeout_s}s")
+    finally:
+        if temporary:
             with contextlib.suppress(OSError):
                 log_path.unlink()
 
 
-def _run_two_turn_reuse(
+def _decode_measurements(
+    stats: dict[str, Any], turn: dict[str, Any], expected_kv: str | None = None,
+) -> dict[str, Any]:
+    kv = stats["kv"]
+    fmt = kv["format"]
+    if expected_kv and fmt != expected_kv:
+        raise ValueError(f"kv_format={fmt!r} differs from requested {expected_kv!r}")
+    if fmt != turn["kv_format"]:
+        raise ValueError(f"kv_format={fmt!r} differs from request log {turn['kv_format']!r}")
+    last = stats["last_request"]
+    generated = last["generated_tokens"]
+    rounds = last["spec_rounds"]
+    duration = _finite_num(last["decode_s"])
+    if type(generated) is not int or generated <= 1 or generated != turn["generated"]:
+        raise ValueError(f"invalid or stale last_request.generated_tokens={generated!r}")
+    if duration is None or duration <= 0 or not math.isclose(duration, turn["decode_s"], abs_tol=0.0005):
+        raise ValueError(f"invalid or stale last_request.decode_s={duration!r}")
+    if type(rounds) is not int or not 0 <= rounds <= sys.maxsize or (rounds == 0 and turn["accept_rate"] > 0):
+        raise ValueError(f"invalid last_request.spec_rounds={rounds!r}")
+    result = {
+        "kv_format": fmt,
+        "fitted_ctx_tokens": kv["max_tokens"],
+        "drafter_kind": stats["drafter"]["kind"],
+        "generated_tokens": generated,
+        "spec_rounds": rounds,
+        "decode_s": duration,
+        "decode_tok_s": round((generated - 1) / duration, 2),
+    }
+    if rounds:
+        result["verify_rounds_s"] = rounds / duration
+    return result
+
+
+def _tight_working_set(
+    startup: dict[str, Any],
+    snapshots: list[dict[str, Any]],
+    turns: list[dict[str, Any]],
+) -> dict[str, int]:
+    """Check the B1/B2 workload against observed capacity before and after each request."""
+    if len(snapshots) != 4 or len(turns) != 3:
+        raise ValueError("the tight working set requires readiness and three completed turns")
+    for field, minimum in zip(POOL_FIELDS, (2, 1, 48, 2, 2)):
+        if type(startup.get(field)) is not int or startup[field] < minimum:
+            raise ValueError(f"{field} below the protected minimum {minimum}")
+    initial = snapshots[0]["moe_cache"]["live_slots"]
+    for i, sample in enumerate(snapshots):
+        kv = sample["kv"]
+        if kv["format"] != "int8" or kv["max_tokens"] != 65536 or kv["reserved_pages"] != 4096:
+            raise ValueError(f"turn {i} changed KV format or capacity")
+        mapped = kv["mapped_pages"]
+        if type(mapped) is not int or not 512 <= mapped <= 4096 or (i == 0 and mapped != 512):
+            raise ValueError(f"turn {i} has {mapped} mapped pages")
+        if sample["prefill_chunk_tokens"] != 4096 or sample["batch"]["max"] != startup["pool_slots"]:
+            raise ValueError(f"turn {i} changed the protected chunk or batch capacity")
+        cache = sample["moe_cache"]
+        live = cache["live_slots"]
+        floor = sample["spill"]["min_layer_live_slots"]
+        if (type(live) is not int or type(floor) is not int or type(cache["max_slots"]) is not int
+                or not 0 < initial <= live <= cache["max_slots"] or live != floor):
+            raise ValueError(f"turn {i} lost expert slots or reported stale residency")
+        if not i:
+            continue
+        turn = turns[i - 1]
+        measured = _decode_measurements(sample, turn, "int8")
+        last = sample["last_request"]
+        if measured["spec_rounds"] == 0 or measured["drafter_kind"] not in ("dflash2", "hybrid"):
+            raise ValueError(f"turn {i} did not verify speculative tokens")
+        if (last["reused_tokens"] != turn["reused"] or last["reuse"] != turn["reuse_mode"]
+                or last["prompt_tokens"] != turn["reused"] + turn["prefilled"]
+                or (turn["reused"] > 0) != (i > 1) or (turn["reuse_mode"] == "none") != (i == 1)):
+            raise ValueError(f"turn {i} has inconsistent or missing prefix reuse")
+    return {
+        "moe_resident_slots": initial,
+        "prefill_chunk_tokens": snapshots[0]["prefill_chunk_tokens"],
+        "kv_initial_pages": snapshots[0]["kv"]["mapped_pages"],
+        "kv_reserved_pages": snapshots[0]["kv"]["reserved_pages"],
+        "repeat_reused_tokens": turns[2]["reused"],
+    }
+
+
+def _run_reuse(
     seppia_bin: Path,
     model_path: Path,
     extra_args: list[str],
     port: int,
-    kv_format: str,
+    kv_format: str | None,
     model_id: str,
     moe_slot_floor: int | None = None,
+    tight_plan: dict[str, Any] | None = None,
+    check_growth: bool = False,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     prompt = make_reuse_prompt(2048)
-    with managed_server(seppia_bin, model_path, extra_args, port) as (url, log_path):
+    followup = prompt + "\nConfirm again concisely."
+    growth: dict[str, Any] = {}
+    server_ctx = (
+        managed_server(seppia_bin, model_path, extra_args, port, env=env)
+        if env is not None
+        else managed_server(seppia_bin, model_path, extra_args, port)
+    )
+    with server_ctx as (url, log_path):
+        def stats() -> dict[str, Any]:
+            return _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+
+        snapshots = [stats()] if tight_plan is not None else []
         _chat_completion(url, prompt, max_tokens=64)
-        _chat_completion(url, prompt + "\nConfirm again concisely.", max_tokens=64)
-        stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+        if tight_plan is not None:
+            snapshots.append(stats())
+        answer = _chat_completion(url, followup, max_tokens=64)
+        stats_raw = stats()
+        if tight_plan is not None:
+            repeat = _chat_completion(url, followup, max_tokens=64)
+            if not answer or repeat != answer:
+                raise ValueError("repeated greedy continuation changed")
+            snapshots.extend((stats_raw, stats()))
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        if check_growth:
+            growth = memory_growth.exercise(
+                url,
+                snapshots[0],
+                _http_json,
+                log_path=log_path,
+                log_offset=len(log_text),
+            )
 
     perf = parse_perf_lines(log_text)
     tel = parse_engine_telemetry(log_text)
@@ -1262,27 +3147,31 @@ def _run_two_turn_reuse(
     recs = perf["records"]
     if len(recs) < 2:
         raise RuntimeError(f"expected >=2 [seppia:perf] lines, got {len(recs)}")
-    turn1, turn2 = recs[-2], recs[-1]
+    turn1, turn2 = recs[:2] if tight_plan is not None else recs[-2:]
     res: dict[str, Any] = {
         "model_id": model_id,
-        "kv_format": kv_format,
+        **_decode_measurements(stats_raw, turn2, kv_format),
         "reuse_mode": turn2["reuse_mode"],
         "reused_pct": turn2["reused_pct"],
         "prefill_tok_s": turn1["prefill_tok_s"],
-        "decode_tok_s": turn2["decode_tok_s"],
         "ttft_ms": turn2["ttft_ms"],
         "accept_rate": turn2["accept_rate"],
         "decode_graph": turn2["decode_graph"],
         "spec_graph": turn2["spec_graph"],
         "perf_warns": sorted(set(perf["perf_warns"] + sstats["perf_warns"])),
     }
-    if "moe_resident_slots" in tel:
-        res["moe_resident_slots"] = tel["moe_resident_slots"]
-        res["moe_total_experts"] = tel["moe_total_experts"]
+    res.update(tel)
     if moe_slot_floor is not None:
         res["moe_slot_floor"] = moe_slot_floor
-    if "dflash2_draft_ws_mib" in tel:
-        res["dflash2_draft_ws_mib"] = tel["dflash2_draft_ws_mib"]
+    if sstats.get("pruned_unembed_active") is not None:
+        res["pruned_unembed_active"] = sstats["pruned_unembed_active"]
+    if sstats.get("host_kv_budget_bytes") is not None:
+        res["host_kv_budget_bytes"] = sstats["host_kv_budget_bytes"]
+    if tight_plan is not None:
+        res.update(_tight_working_set(tel, snapshots, recs))
+        res.update(growth)
+        res["server_batch_max"] = stats_raw["batch"]["max"]
+        res["plan_stats_parity_errors"] = validate_plan_vs_stats_parity(tight_plan, stats_raw)
     return res
 
 
@@ -1342,12 +3231,21 @@ def _min_total_tokens_per_round(records: list[dict[str, Any]]) -> float:
     return round(min(1.0 + float(r.get("accept_rate") or 0.0) for r in records), 3)
 
 
+def _allow_fallback_note_args(case_id: str) -> list[str]:
+    allowed = sorted(CASE_ALLOWED_WARN_TAGS.get(case_id, frozenset()) - FORBIDDEN_ALWAYS_WARN_TAGS)
+    args: list[str] = []
+    for tag in allowed:
+        args.extend(["--allow-fallback-note", tag])
+    return args
+
+
 def _run_batch_matrix_case(
     seppia_bin: Path,
     model_path: Path,
     extra_args: list[str],
     port: int,
     model_id: str,
+    case_id: str = "",
 ) -> dict[str, Any]:
     c2_prompts_before = (
         "Write a concise deterministic checklist of 8 numbered steps for verifying a CUDA graph capture.",
@@ -1364,15 +3262,17 @@ def _run_batch_matrix_case(
         after_c2_perf = parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))
         c2_recs = after_c2_perf["records"][before_offset:]
 
+        id_cmd = [
+            sys.executable,
+            str(ROOT / "scripts" / "check_serve_identity.py"),
+            "--url", url,
+            "--concurrency", "4",
+            "--long-prompt",
+            "--strict-perf",
+            *_allow_fallback_note_args(case_id),
+        ]
         id_rc = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "scripts" / "check_serve_identity.py"),
-                "--url", url,
-                "--concurrency", "4",
-                "--long-prompt",
-                "--strict-perf",
-            ],
+            id_cmd,
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -1404,6 +3304,65 @@ def _run_batch_matrix_case(
     }
 
 
+def _quality_metrics(receipt: dict[str, Any], model: str, revision: str) -> dict[str, Any]:
+    engine = receipt["engine"]
+    target = receipt["model"]
+    if (engine["name"], engine["version"], engine["drafter"]) != ("seppia", revision, "dflash2"):
+        raise ValueError("truetok measured a different engine, revision or drafter")
+    if (target["name"], target["quant"], target["kv_dtype"]) != (model, "IQ4_XS", "int8"):
+        raise ValueError("truetok model or precision mismatch")
+    tracks = receipt["tracks"]
+    scores = {}
+    counts = {}
+    for key in QUALITY_TRACKS:
+        row = tracks[key]
+        total = row["total"]
+        solved = row["solved" if key == "agentic_swe" else "passed"]
+        if (row["status"] != "completed" or row["tier"] != "core" or
+                type(total) is not int or type(solved) is not int or
+                total <= 0 or not 0 <= solved <= total or
+                _finite_num(row["pass_pct"]) != round(100.0 * solved / total, 2)):
+            raise ValueError(f"truetok incomplete or inconsistent {key} results")
+        scores[key] = solved / total
+        counts[key] = total
+    perf = tracks["multithread"]
+    if perf["status"] != "completed" or any(
+            (_finite_num(perf[k]) or 0) <= 0 for k in ("c1_agg_tps", "c4_agg_tps")):
+        raise ValueError("truetok missing multithread results")
+    return {
+        "truetok_pass_rates": scores,
+        "truetok_counts": counts,
+        "truetok_manifest": receipt["eval_manifest_sha256"],
+        "truetok_receipt_sha256": receipt["receipt_sha256"],
+    }
+
+
+def _run_quality(binary: Path, manifest: dict[str, Path], port: int,
+                 revision: str, output: Path) -> dict[str, Any]:
+    model_path = manifest["qwen4_iq4xs"]
+    flags = ["--drafter", "dflash2", "--drafter-path", str(manifest["qwen4_dflash2"]),
+             "--quant", "kv=int8,draft=int8", "--ctx", "65536", "--max-batch", "auto"]
+    launch = _server_command(binary, model_path, flags, port)
+    with managed_server(binary, model_path, flags, port) as (url, _):
+        stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+        model = stats["model"]
+        draft = stats["drafter"]
+        if (not model or stats["kv"]["format"] != "int8" or
+                draft["kind"] not in ("dflash2", "hybrid") or
+                "dflash2" not in draft["label"].lower() or "int8" not in draft["label"].lower()):
+            raise ValueError("truetok server configuration does not match the quality case")
+        subprocess.run(
+            ["truetok", "eval", "--url", f"{url}/v1", "--model", model, "--engine", "seppia",
+             "--engine-version", revision, "--engine-repo", "https://github.com/sfumato-ai/seppia",
+             "--launch-cmd", shlex.join(launch), "--drafter", "dflash2", "--quant", "IQ4_XS",
+             "--kv-dtype", "int8", "--tier", "core", "--contexts", "32768",
+             "--concurrencies", "1,4", "--out", str(output)],
+            cwd=ROOT, check=True,
+        )
+    subprocess.run(["truetok", "verify", str(output)], cwd=ROOT, check=True)
+    return _quality_metrics(json.loads(output.read_text(encoding="utf-8")), model, revision)
+
+
 def _run_case(
     spec: dict[str, Any],
     *,
@@ -1412,11 +3371,15 @@ def _run_case(
     port: int,
     with_nsys: bool,
     with_truetok: bool,
+    build_sha: str = "unknown",
+    quality_out: Path | None = None,
+    check_growth: bool = False,
+    tier: str = "release",
 ) -> dict[str, Any]:
     cid = spec["id"]
 
     if cid == "A1_kv_8bit_reuse":
-        return _run_two_turn_reuse(
+        return _run_reuse(
             seppia_bin,
             manifest["qwen4_iq4xs"],
             ["--drafter", "dflash2", "--drafter-path", str(manifest["qwen4_dflash2"]), "--quant", "kv=int8", "--ctx", "65536", "--strict-fastpath"],
@@ -1426,7 +3389,7 @@ def _run_case(
         )
 
     if cid == "A2_kv_fp8_reuse":
-        return _run_two_turn_reuse(
+        return _run_reuse(
             seppia_bin,
             manifest["qwen36_fp8_or_nvfp4"],
             build_a2_args(manifest),
@@ -1436,7 +3399,7 @@ def _run_case(
         )
 
     if cid == "A3_kv_seal2_1m":
-        return _run_two_turn_reuse(
+        return _run_reuse(
             seppia_bin,
             manifest["qwen4_iq4xs"],
             ["--drafter", "dflash2", "--drafter-path", str(manifest["qwen4_dflash2"]), "--quant", "kv=seal2", "--ctx", "1048576", "--kv-grow", "on", "--strict-fastpath"],
@@ -1447,65 +3410,213 @@ def _run_case(
         )
 
     if cid == "A4_kv_seal4_seal42":
-        r4 = _run_two_turn_reuse(
+        r4 = _run_reuse(
             seppia_bin, manifest["qwen4_iq4xs"], ["--quant", "kv=seal4", "--ctx", "65536", "--strict-fastpath"], port, "seal4", "qwen4_iq4xs"
         )
-        r42 = _run_two_turn_reuse(
+        r42 = _run_reuse(
             seppia_bin, manifest["qwen4_iq4xs"], ["--quant", "kv=seal42", "--ctx", "65536", "--strict-fastpath"], port, "seal42", "qwen4_iq4xs"
         )
         return _merge_two_turn_pair("qwen4_iq4xs", "seal4+seal42", "seal4", r4, "seal42", r42)
 
     if cid == "A5_kv_k8v4_tq4":
-        rk = _run_two_turn_reuse(
+        rk = _run_reuse(
             seppia_bin, manifest["inkling2_q4km"], ["--quant", "kv=k8v4", "--ctx", "32768", "--strict-fastpath"], port, "k8v4", "inkling2_q4km"
         )
-        rt = _run_two_turn_reuse(
+        rt = _run_reuse(
             seppia_bin, manifest["inkling2_q4km"], ["--quant", "kv=tq4", "--ctx", "32768", "--strict-fastpath"], port, "tq4", "inkling2_q4km"
         )
         return _merge_two_turn_pair("inkling2_q4km", "k8v4+tq4", "k8v4", rk, "tq4", rt)
 
+    if cid in ("A6_deepseek_golden", "A7_muse_glimmer_golden"):
+        family = "deepseek" if cid == "A6_deepseek_golden" else "muse_glimmer"
+        slot_name = FAMILY_MANIFEST_SLOTS[family][0]
+        model_path = manifest[slot_name]
+        golden_path = resolve_family_golden_path(family, manifest, model_path=model_path)
+        if golden_path is not None:
+            val = run_validate_logits_json(seppia_bin, model_path, golden_path)
+            return {
+                "model_id": slot_name,
+                "logit_oracle_mode": "external_golden_ref",
+                "golden_ref_path": str(golden_path),
+                "logit_validate_pass": val["pass"],
+                "logit_kl_max": val["max_kl"],
+                "logit_mean_kl": val["mean_kl"],
+                "logit_top1_rate": val["top1_rate"],
+                "logit_non_finite_stages": val["non_finite_stages"],
+                "logit_prompt_ids_match": val["prompt_ids_match"],
+                "reference_oracle": val["reference_oracle"],
+                "perf_warns": val.get("perf_warns", []),
+            }
+        sv = run_self_validate_checkpoint(seppia_bin, model_path)
+        return {
+            "model_id": slot_name,
+            **sv,
+        }
+
+    if cid == "F1_tiny_fixtures_golden":
+        import fetch_hf_fixtures as fh
+        import gen_golden_logits as ggl
+
+        hf_manifest_path = ROOT / "tests" / "golden" / "hf_fixtures.json"
+        hf_manifest = fh.load_manifest(hf_manifest_path)
+        family_by_id = {entry["id"]: entry["family"] for entry in hf_manifest["files"]}
+        resolved = fh.fetch_fixtures(hf_manifest_path)
+        sub_results: dict[str, Any] = {}
+        worst_kl = 0.0
+        all_warns: list[str] = []
+
+        for fid, model_path in sorted(resolved.items()):
+            fam = family_by_id[fid]
+            golden_path = ROOT / "tests" / "golden" / "logits" / fam / f"{fid}.json"
+            if not golden_path.is_file():
+                raise RuntimeError(f"F1: missing PyTorch golden JSON {golden_path}")
+            val = run_validate_logits_json(
+                seppia_bin,
+                model_path,
+                golden_path,
+                extra_args=["--quant", "dense=bf16,kv=bf16", "--drafter", "none"],
+            )
+            sub_results[fid] = val
+            worst_kl = max(worst_kl, float(val["max_kl"]))
+            all_warns.extend(val.get("perf_warns", []))
+
+        with tempfile.TemporaryDirectory(prefix="seppia_local_tiny_") as td:
+            td_p = Path(td)
+            for fam in ggl.DYNAMIC_DIM_RUNTIME_FAMILIES:
+                fid = f"tiny_{fam}_2l"
+                if fid in sub_results:
+                    continue
+                golden_path = ROOT / "tests" / "golden" / "logits" / fam / f"{fid}.json"
+                if not golden_path.is_file():
+                    raise RuntimeError(f"F1: missing PyTorch golden JSON {golden_path}")
+                gdoc = json.loads(golden_path.read_text(encoding="utf-8"))
+                ggl.validate_golden_doc(gdoc)
+                if gdoc.get("reference_oracle") != "pytorch_fp32":
+                    raise RuntimeError(
+                        f"F1: expected reference_oracle='pytorch_fp32' in {golden_path}, got {gdoc.get('reference_oracle')!r}"
+                    )
+                local_gguf = ggl.build_tiny_gguf(fam, td_p / f"{fid}.gguf")
+                val = run_validate_logits_json(
+                    seppia_bin,
+                    local_gguf,
+                    golden_path,
+                    extra_args=["--quant", "dense=bf16,kv=bf16", "--drafter", "none"],
+                )
+                sub_results[fid] = val
+                worst_kl = max(worst_kl, float(val["max_kl"]))
+                all_warns.extend(val.get("perf_warns", []))
+
+        fixed_dim_schema_only: dict[str, str] = {}
+        for fam in ggl.CANONICAL_FAMILIES:
+            if fam in ggl.DYNAMIC_DIM_RUNTIME_FAMILIES:
+                continue
+            fid = f"tiny_{fam}_2l"
+            golden_path = ROOT / "tests" / "golden" / "logits" / fam / f"{fid}.json"
+            if not golden_path.is_file():
+                raise RuntimeError(f"F1: missing PyTorch golden JSON {golden_path}")
+            gdoc = json.loads(golden_path.read_text(encoding="utf-8"))
+            ggl.validate_golden_doc(gdoc)
+            if gdoc.get("reference_oracle") != "pytorch_fp32":
+                raise RuntimeError(
+                    f"F1: expected reference_oracle='pytorch_fp32' in {golden_path}, got {gdoc.get('reference_oracle')!r}"
+                )
+            fixed_dim_schema_only[fam] = "verified_schema_only_fixed_dim_runtime"
+
+        return {
+            "model_id": "tiny_fixtures_all6",
+            "logit_validate_pass": all(v["pass"] for v in sub_results.values()),
+            "logit_kl_max": worst_kl,
+            "logit_non_finite_stages": sum(int(v["non_finite_stages"]) for v in sub_results.values()),
+            "logit_prompt_ids_match": all(v["prompt_ids_match"] for v in sub_results.values()),
+            "sub_cases": sub_results,
+            "fixed_dim_schema_only_families": fixed_dim_schema_only,
+            "perf_warns": all_warns,
+        }
+
     if cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4"):
         budget_gb = 20 if cid == "B1_tight_20g_qwen4" else 12
         slot_floor = 200 if cid == "B1_tight_20g_qwen4" else 100
-        res = _run_two_turn_reuse(
+        model_path = manifest["qwen4_iq4xs"]
+        extra_args = [
+            "--drafter", "dflash2",
+            "--drafter-path", str(manifest["qwen4_dflash2"]),
+            "--vram-budget", f"{budget_gb}gb",
+            "--max-batch", "auto",
+            "--quant", "kv=int8",
+            "--ctx", "65536",
+            "--kv-grow", "on",
+        ]
+        plan_proc = subprocess.run(
+            [str(seppia_bin), "plan", str(model_path), *extra_args, "--json"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if plan_proc.returncode != 0 or not plan_proc.stdout.strip():
+            raise RuntimeError(
+                f"{cid}: seppia plan --json failed (rc={plan_proc.returncode}): {plan_proc.stderr[-400:]}"
+            )
+        plan_doc = json.loads(plan_proc.stdout)
+        res = _run_reuse(
             seppia_bin,
-            manifest["qwen4_iq4xs"],
-            [
-                "--drafter", "dflash2",
-                "--drafter-path", str(manifest["qwen4_dflash2"]),
-                "--vram-budget", f"{budget_gb}gb",
-                "--quant", "kv=int8",
-                "--ctx", "65536",
-                "--kv-grow", "on",
-            ],
+            model_path,
+            extra_args,
             port,
             "int8",
             "qwen4_iq4xs",
             moe_slot_floor=slot_floor,
+            tight_plan=plan_doc,
+            check_growth=check_growth,
         )
+        if res.get("pruned_unembed_active") is not None:
+            res["require_pruned_unembed"] = True
+        balloon_bin = seppia_bin.parent / "vram_balloon"
+        if cid == "B1_tight_20g_qwen4" and balloon_bin.is_file():
+            hw = collect_hardware_metadata()
+            if float(hw.get("vram_gib") or 0.0) >= 22.0:
+                bcmd = build_vram_balloon_profile_cmd(
+                    [
+                        str(seppia_bin),
+                        "bench",
+                        str(model_path),
+                        "--drafter", "dflash2",
+                        "--drafter-path", str(manifest["qwen4_dflash2"]),
+                        "--max-batch", "auto",
+                        "--suite", "smoke",
+                        "--limit", "1",
+                        "--runs", "1",
+                    ],
+                    leave_mib=19456,
+                    balloon_bin=balloon_bin,
+                )
+                bp = subprocess.run(bcmd, cwd=ROOT, capture_output=True, text=True)
+                if bp.returncode != 0:
+                    raise RuntimeError(f"B1 vram_balloon 19 GiB stress failed (rc={bp.returncode}): {bp.stderr[-400:]}")
+                res["vram_balloon_leave_mib"] = 19456
         res["vram_budget_gb"] = budget_gb
         return res
 
     if cid == "B3_tight_12g_mistral5":
         b3_args = build_b3_subcase_args()
-        r_mx = _run_two_turn_reuse(
+        r_mx = _run_reuse(
             seppia_bin,
             manifest["mistral5_mxfp4"],
             b3_args["mxfp4_24g"],
             port,
-            "fp8",
+            None,
             "mistral5_mxfp4",
         )
-        r_q4 = _run_two_turn_reuse(
+        r_q4 = _run_reuse(
             seppia_bin,
             manifest["mistral5_q4kxl"],
             b3_args["q4kxl_12g"],
             port,
-            "fp8",
+            None,
             "mistral5_q4kxl",
         )
         return _merge_two_turn_pair(
-            "mistral5_mxfp4+q4kxl", "fp8", "mxfp4_24g", r_mx, "q4kxl_12g", r_q4
+            "mistral5_mxfp4+q4kxl", "+".join(dict.fromkeys((r_mx["kv_format"], r_q4["kv_format"]))),
+            "mxfp4_24g", r_mx, "q4kxl_12g", r_q4
         )
 
     if cid == "C1_batch3_kvgrow_identity":
@@ -1526,6 +3637,7 @@ def _run_case(
                     "--concurrency", "3",
                     "--long-prompt",
                     "--strict-perf",
+                    *_allow_fallback_note_args(cid),
                 ],
                 cwd=ROOT,
                 capture_output=True,
@@ -1549,6 +3661,7 @@ def _run_case(
             ["--vision", "off", "--ctx", "32768"],
             port,
             "mistral5_mxfp4",
+            cid,
         )
 
     if cid == "C3_batch_matrix_qwen":
@@ -1558,6 +3671,7 @@ def _run_case(
             ["--ctx", "32768"],
             port,
             "qwen4_iq4xs",
+            cid,
         )
 
     if cid == "D1_quant_lora_ctrlvec":
@@ -1650,35 +3764,29 @@ def _run_case(
                 "orphans": orphans,
                 "perf_warns": [],
             }
-            if "qwen4_logits_ref" in manifest and manifest["qwen4_logits_ref"].exists():
-                val_p = subprocess.run(
-                    [
-                        str(seppia_bin),
-                        "validate",
-                        str(manifest["qwen4_iq4xs"]),
-                        "--compare-logits",
-                        str(manifest["qwen4_logits_ref"]),
-                    ],
-                    cwd=ROOT,
-                    capture_output=True,
-                    text=True,
+            q4_ref = resolve_family_golden_path(
+                "qwen4", manifest, model_path=manifest["qwen4_iq4xs"]
+            )
+            if q4_ref is not None:
+                val = run_validate_logits_json(
+                    seppia_bin,
+                    manifest["qwen4_iq4xs"],
+                    q4_ref,
                 )
-                if val_p.returncode != 0:
-                    raise RuntimeError(f"validate --compare-logits failed: {val_p.stderr[-400:]}")
-                m_kl = LOGIT_KL_RE.search(val_p.stdout + "\n" + val_p.stderr)
-                out["logit_kl_max"] = float(m_kl.group(1)) if m_kl else 0.0
-            if with_truetok and shutil.which("truetok"):
-                tt = subprocess.run(
-                    ["truetok", "--tier", "core", "--model", str(manifest["qwen4_iq4xs"])],
-                    cwd=ROOT,
-                    capture_output=True,
-                    text=True,
-                )
-                if tt.returncode != 0:
-                    raise RuntimeError(f"truetok failed (rc={tt.returncode})")
-                m_tt = TRUETOK_SCORE_RE.search(tt.stdout)
-                if m_tt:
-                    out["truetok_core_score"] = float(m_tt.group(1))
+                out["logit_validate_pass"] = val["pass"]
+                out["logit_kl_max"] = val["max_kl"]
+                out["logit_mean_kl"] = val["mean_kl"]
+                out["logit_top1_rate"] = val["top1_rate"]
+                out["logit_non_finite_stages"] = val["non_finite_stages"]
+                out["logit_prompt_ids_match"] = val["prompt_ids_match"]
+                out["reference_oracle"] = val["reference_oracle"]
+                out["perf_warns"].extend(val.get("perf_warns", []))
+            if with_truetok:
+                path = Path(tmp_s) / "truetok-core.json"
+                out.update(_run_quality(seppia_bin, manifest, port, build_sha, path))
+                if quality_out:
+                    quality_out.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(path, quality_out)
             if with_nsys:
                 trace_prefix = Path(tmp_s) / "e1_nsys"
                 nsys_env = dict(os.environ)
@@ -1695,7 +3803,7 @@ def _run_case(
                         str(manifest["qwen4_iq4xs"]),
                         "--drafter", "dflash2",
                         "--drafter-path", str(manifest["qwen4_dflash2"]),
-                        "--suite", "chat",
+                        "--suite", "smoke",
                         "--limit", "1",
                         "--runs", "1",
                     ],
@@ -1751,18 +3859,19 @@ def _run_case(
         parity_errors = validate_plan_vs_stats_parity(plan_doc, stats_raw)
         return {
             "model_id": "qwen4_iq4xs",
-            "kv_format": sstats["kv_format"] or turn2["kv_format"],
+            **_decode_measurements(stats_raw, turn2),
             "zero_tuning_flags_ok": len(forbidden) == 0,
             "forbidden_tuning_flags": forbidden,
             "plan_stats_parity_errors": parity_errors,
             "require_l2_hints": True,
             "l2_hints": sstats["l2_hints"] if sstats["l2_hints"] != "N/A" else turn2["l2_hints"],
+            "pruned_unembed_active": sstats.get("pruned_unembed_active"),
+            "host_kv_budget_bytes": sstats.get("host_kv_budget_bytes"),
             "decode_graph": turn2["decode_graph"],
             "spec_graph": turn2["spec_graph"],
             "reuse_mode": turn2["reuse_mode"],
             "reused_pct": turn2["reused_pct"],
             "prefill_tok_s": turn1["prefill_tok_s"],
-            "decode_tok_s": turn2["decode_tok_s"],
             "accept_rate": turn2["accept_rate"],
             "perf_warns": sorted(set(perf["perf_warns"] + sstats["perf_warns"])),
         }
@@ -1775,7 +3884,7 @@ def _run_case(
         with managed_server(seppia_bin, model_path, extra_args, port, startup_timeout_s=240.0) as (url, log_path):
             _chat_completion(url, short_prompt, max_tokens=32)
             stats_before = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-            _chat_completion(url, long_prompt, max_tokens=32)
+            _chat_completion(url, long_prompt, max_tokens=32, timeout_s=600.0)
             stats_peak = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
             _chat_completion(url, short_prompt + " Again.", max_tokens=32)
             stats_after = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
@@ -1792,11 +3901,10 @@ def _run_case(
             regrow_ok = s_after["min_layer_live_slots"] >= s_after["max_layer_slots"]
         return {
             "model_id": "qwen4_iq4xs",
-            "kv_format": s_peak["kv_format"] or "fp8",
+            **_decode_measurements(stats_after, recs[-1], "fp8"),
             "decode_graph": recs[-1]["decode_graph"],
             "spec_graph": recs[-1]["spec_graph"],
             "prefill_tok_s": recs[-2]["prefill_tok_s"],
-            "decode_tok_s": recs[-1]["decode_tok_s"],
             "kv_mapped_pages_before": s_before["kv_mapped_pages"],
             "kv_mapped_pages_peak": s_peak["kv_mapped_pages"],
             "kv_mapped_pages_after": s_after["kv_mapped_pages"],
@@ -1809,6 +3917,607 @@ def _run_case(
             "perf_warns": sorted(set(perf["perf_warns"] + s_after["perf_warns"])),
         }
 
+    if cid == "V1_vision_serve_matrix":
+        import base64
+
+        model_path = manifest["qwen4_iq4xs"]
+        extra_args = ["--vision", "dynamic", "--ctx", "8192", "--kv-grow"]
+        if manifest.get("qwen4_mmproj"):
+            extra_args.extend(["--vision-path", manifest["qwen4_mmproj"]])
+        fixture_path = ROOT / "tests" / "golden" / "vision" / "fixtures" / "solid_red_40x40.png"
+        if not fixture_path.exists():
+            raise RuntimeError(f"V1 missing vision fixture: {fixture_path}")
+        img_uri = "data:image/png;base64," + base64.b64encode(fixture_path.read_bytes()).decode("ascii")
+        turn1_messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a concise visual inspection assistant evaluating solid color test "
+                    "patches for automated multimodal prefix cache verification. Always inspect "
+                    "the attached image carefully, identify the single dominant color name in "
+                    "plain English, and reply with only that color word and a trailing period "
+                    "without any extra explanation or commentary."
+                ),
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": img_uri}},
+                    {"type": "text", "text": "Name the dominant color of this image in one word."},
+                ],
+            },
+        ]
+        turn2_messages = turn1_messages + [
+            {"role": "assistant", "content": "Red."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": img_uri}},
+                    {"type": "text", "text": "Confirm the color of the second image in one word."},
+                ],
+            },
+        ]
+
+        def _vision_chat(url: str, messages: list[dict[str, Any]]) -> str:
+            payload = {
+                "model": "seppia",
+                "messages": messages,
+                "max_tokens": 16,
+                "temperature": 0.0,
+                "seed": 42,
+            }
+            resp = _http_json(f"{url}/v1/chat/completions", payload, timeout_s=180.0)
+            choices = resp.get("choices") or []
+            if not choices:
+                return ""
+            return str((choices[0].get("message") or {}).get("content") or "")
+
+        with managed_server(seppia_bin, model_path, extra_args, port, startup_timeout_s=180.0) as (
+            url,
+            log_path,
+        ):
+            r1a = _vision_chat(url, turn1_messages)
+            r1b = _vision_chat(url, turn1_messages)
+            _vision_chat(url, turn2_messages)
+            stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        perf = parse_perf_lines(log_text)
+        recs = perf["records"]
+        if len(recs) < 3:
+            raise RuntimeError(f"V1 expected >=3 [seppia:perf] lines, got {len(recs)}")
+        return {
+            "model_id": "qwen4_iq4xs",
+            "decode_graph": recs[-1]["decode_graph"],
+            "vision_repeat_exact": r1a == r1b and len(r1a) > 0,
+            "vision_reuse_ok": (
+                recs[-1]["reuse_mode"] in ("extend", "checkpoint", "parked")
+                and float(recs[-1]["reused_pct"]) > 0.0
+            ),
+            "reuse_mode": recs[-1]["reuse_mode"],
+            "turn2_reused_pct": recs[-1]["reused_pct"],
+            "prefill_tok_s": recs[-3]["prefill_tok_s"],
+            **_decode_measurements(stats_raw, recs[-1]),
+            "perf_warns": sorted(set(perf["perf_warns"])),
+        }
+
+    if cid == "M1_auto_ctx_near_max_admit":
+        extra_args = [
+            "--drafter", "dflash2",
+            "--drafter-path", str(manifest["qwen4_dflash2"]),
+            "--ctx", "auto",
+            "--vram-budget", "20gb",
+            "--quant", "kv=seal3",
+            "--embed-host",
+            "--vision", "dynamic",
+        ]
+        with managed_server(seppia_bin, manifest["qwen4_iq4xs"], extra_args, port) as (url, log_path):
+            initial_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            log_offset = len(log_path.read_text(encoding="utf-8", errors="replace"))
+            probe = memory_growth.exercise_auto_max_ctx(
+                url,
+                initial_stats,
+                _http_json,
+                log_path=log_path,
+                log_offset=log_offset,
+            )
+            stats_final = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+        sstats = parse_server_stats(stats_final)
+        return {
+            "model_id": "qwen4_iq4xs",
+            "kv_format": str((stats_final.get("kv") or {}).get("format") or "seal3"),
+            "vram_budget_gb": 20,
+            **probe,
+            "decode_graph": probe.get("decode_graph") or sstats["decode_graph"],
+            "spec_graph": probe.get("spec_graph") or sstats["spec_graph"],
+            "perf_warns": sorted(set([*(probe.get("perf_warns") or []), *sstats["perf_warns"]])),
+        }
+
+    if cid == "M2_wsl2_sim_ple_verify":
+        hw = collect_hardware_metadata()
+        host_ram_gib = float(hw.get("host_ram_gib") or 0.0)
+        half_ram_mib = max(4096, int((host_ram_gib * 1024.0) // 2)) if host_ram_gib > 0.0 else 16384
+        wsl2_env = dict(os.environ)
+        wsl2_env["SEPPIA_SIMULATE_WSL2"] = "1"
+        wsl2_env["SEPPIA_HOST_PIN_LIMIT_MB"] = str(half_ram_mib)
+        extra_args = [
+            "--drafter", "dflash2",
+            "--drafter-path", str(manifest["qwen4_dflash2"]),
+            "--quant", "kv=seal3",
+            "--ctx", "auto",
+            "--embed-host",
+            "--vision", "dynamic",
+        ]
+        res = _run_reuse(
+            seppia_bin,
+            manifest["qwen4_iq4xs"],
+            extra_args,
+            port,
+            "seal3",
+            "qwen4_iq4xs",
+            env=wsl2_env,
+        )
+        res["wsl2_simulated"] = True
+        res["host_pin_limit_mb"] = half_ram_mib
+        res["require_spec_graph"] = True
+        return res
+
+    if cid == "M3_deepseek_paged_mla":
+        extra_args = [
+            "--max-batch", "4",
+            "--kv-grow", "on",
+            "--kv-resident", "auto",
+            "--ctx", "32768",
+        ]
+        prompt = make_reuse_prompt(2048)
+        followup = prompt + "\nConfirm again concisely."
+        with managed_server(seppia_bin, manifest["deepseek_checkpoint"], extra_args, port) as (url, log_path):
+            id_rc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "check_serve_identity.py"),
+                    "--url", url,
+                    "--concurrency", "4",
+                    "--long-prompt",
+                    "--strict-perf",
+                    *_allow_fallback_note_args(cid),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            _chat_completion(url, prompt, max_tokens=64)
+            _chat_completion(url, followup, max_tokens=64)
+            stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        perf = parse_perf_lines(log_text)
+        sstats = parse_server_stats(stats_raw)
+        recs = perf["records"]
+        if len(recs) < 2:
+            raise RuntimeError(f"M3 expected >=2 [seppia:perf] lines, got {len(recs)}")
+        turn1, turn2 = recs[-2], recs[-1]
+        return {
+            "model_id": "deepseek_checkpoint",
+            "requested_slots": 4,
+            "actual_slots": sstats["actual_slots"],
+            "serve_identity_pass": id_rc.returncode == 0,
+            **_decode_measurements(stats_raw, turn2),
+            "reuse_mode": turn2["reuse_mode"],
+            "reused_pct": turn2["reused_pct"],
+            "prefill_tok_s": turn1["prefill_tok_s"],
+            "decode_graph": turn2["decode_graph"],
+            "spec_graph": turn2["spec_graph"],
+            "perf_warns": sorted(set(perf["perf_warns"] + sstats["perf_warns"])),
+        }
+
+    if cid == "M4_soak_smoke":
+        extra_args = [
+            "--drafter", "dflash2",
+            "--drafter-path", str(manifest["qwen4_dflash2"]),
+            "--ctx", "auto",
+            "--vram-budget", "20gb",
+            "--quant", "kv=seal3",
+            "--embed-host",
+            "--vision", "dynamic",
+        ]
+        pid_box: list[int] = []
+        with managed_server(
+            seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, pid_out=pid_box
+        ) as (url, log_path):
+            soak_res = soak_test.run_soak(
+                url,
+                server_pid=pid_box[0] if pid_box else None,
+                log_path=log_path,
+                max_cycles=25,
+                allowed_warn_tags=CASE_ALLOWED_WARN_TAGS["M4_soak_smoke"],
+                forbidden_warn_tags=FORBIDDEN_ALWAYS_WARN_TAGS,
+            )
+        return {
+            "model_id": "qwen4_iq4xs",
+            "kv_format": "seal3",
+            "vram_budget_gb": 20,
+            "soak": soak_res,
+            "vram_leak_mb": max(0.0, float(soak_res.get("vram_delta_mib") or 0.0)),
+            "fd_leak": max(0, int(soak_res.get("fd_delta") or 0)),
+            "decode_graph": (
+                "OFF(soak)" if int(soak_res.get("decode_graph_off_count") or 0) > 0 else "ON(soak)"
+            ),
+            "perf_warns": list(soak_res.get("forbidden_warns") or []),
+        }
+
+    if cid == "M5_vram_budget_ladder":
+        budgets = M5_QUICK_BUDGETS_GB if tier == "quick" else M5_RELEASE_BUDGETS_GB
+        model_path = manifest["qwen4_iq4xs"]
+        prompt = make_reuse_prompt(2048)
+        followup = prompt + "\nConfirm again concisely."
+        rungs: list[dict[str, Any]] = []
+        all_warns: list[str] = []
+        gpu_mon = profile_mem.GpuMonitor(None)
+        try:
+            for b_gb in budgets:
+                b_str = f"{int(b_gb)}" if float(b_gb).is_integer() else f"{b_gb:.1f}"
+                extra_args = [
+                    "--drafter", "dflash2",
+                    "--drafter-path", str(manifest["qwen4_dflash2"]),
+                    "--vram-budget", f"{b_str}gb",
+                    "--ctx", "auto",
+                    "--kv-grow", "on",
+                    "--max-batch", "auto",
+                ]
+                pid_box: list[int] = []
+                with managed_server(
+                    seppia_bin, model_path, extra_args, port, pid_out=pid_box
+                ) as (url, log_path):
+                    _chat_completion(url, prompt, max_tokens=64)
+                    _chat_completion(url, followup, max_tokens=64)
+                    stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+                    _tot, procs = gpu_mon.sample()
+                    pid = pid_box[0] if pid_box else -1
+                    nvml_bytes = int(round(procs.get(pid, 0.0) * 1024.0 * 1024.0))
+                    if nvml_bytes <= 0:
+                        nvml_bytes = int((stats_raw.get("gpu") or {}).get("vram_used_bytes") or 0)
+                    log_text = log_path.read_text(encoding="utf-8", errors="replace")
+                perf = parse_perf_lines(log_text)
+                sstats = parse_server_stats(stats_raw)
+                recs = perf["records"]
+                if not recs:
+                    raise RuntimeError(f"M5 budget {b_str}gb emitted 0 [seppia:perf] lines")
+                last_rec = recs[-1]
+                kv_d = stats_raw.get("kv") or {}
+                live_slots = sstats.get("min_layer_live_slots") or int(
+                    (stats_raw.get("moe_cache") or {}).get("live_slots") or 0
+                )
+                warns = sorted(set(perf["perf_warns"] + sstats["perf_warns"]))
+                all_warns.extend(warns)
+                rungs.append({
+                    "budget_gb": float(b_gb),
+                    "budget_bytes": int(round(b_gb * (1024 ** 3))),
+                    "nvml_process_vram_bytes": nvml_bytes,
+                    "fitted_ctx_tokens": int(kv_d.get("max_tokens") or 0),
+                    "live_moe_slots": int(live_slots),
+                    "decode_tok_s": float(last_rec["decode_tok_s"]),
+                    "max_batch_slots": int(sstats["actual_slots"] or 1),
+                    "floor_collapsed": False,
+                    "perf_warns": warns,
+                })
+        finally:
+            gpu_mon.close()
+        return {
+            "model_id": "qwen4_iq4xs",
+            "ladder_rungs": rungs,
+            "decode_graph": "ON(ladder)",
+            "perf_warns": sorted(set(all_warns)),
+        }
+
+    if cid == "M6_1m_grow_shrink_direct_recovery":
+        extra_args = [
+            "--drafter", "dflash2",
+            "--drafter-path", str(manifest["qwen4_dflash2"]),
+            "--ctx", "auto",
+            "--kv-grow", "on",
+            "--quant", "kv=seal2",
+        ]
+        short_prompt = "State 23 * 29 as a single integer."
+        mid_prompt = make_reuse_prompt(16384)
+        pid_box: list[int] = []
+        gpu_mon = profile_mem.GpuMonitor(None)
+        nsys_rep: dict[str, Any] | None = None
+        try:
+            with tempfile.TemporaryDirectory(prefix="seppia_m6_nsys_") as nsys_td:
+                nsys_prefix = Path(nsys_td) / "m6_trace"
+                nsys_cmd_prefix: tuple[str, ...] = ()
+                if with_nsys:
+                    nsys_exe = shutil.which("nsys") or "/usr/local/cuda/bin/nsys"
+                    nsys_cmd_prefix = (
+                        nsys_exe,
+                        "profile",
+                        "--trace=cuda,nvtx",
+                        "--cuda-graph-trace=node",
+                        "--force-overwrite=true",
+                        "--export=sqlite",
+                        "-o",
+                        str(nsys_prefix),
+                    )
+                srv_kwargs: dict[str, Any] = {"startup_timeout_s": 240.0, "pid_out": pid_box}
+                if nsys_cmd_prefix:
+                    srv_kwargs["prefix"] = nsys_cmd_prefix
+                with managed_server(
+                    seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, **srv_kwargs
+                ) as (url, log_path):
+                    pid = pid_box[0] if pid_box else -1
+                    _chat_completion(url, short_prompt, max_tokens=64)
+                    base_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+                    base_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
+                    if base_vram_mib <= 0.0:
+                        base_vram_mib = float((base_stats.get("gpu") or {}).get("vram_used_bytes") or 0) / (
+                            1024.0 * 1024.0
+                        )
+                    base_log = log_path.read_text(encoding="utf-8", errors="replace")
+                    base_recs = parse_perf_lines(base_log)["records"]
+                    base_dec = float(base_recs[-1]["decode_tok_s"]) if base_recs else 0.0
+
+                    probe = memory_growth.exercise_auto_max_ctx(
+                        url, base_stats, _http_json, log_path=log_path, log_offset=len(base_log)
+                    )
+                    _chat_completion(url, mid_prompt, max_tokens=32, timeout_s=300.0)
+                    _chat_completion(url, short_prompt + " Repeat.", max_tokens=64)
+                    post_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+                    post_vram_mib = float(gpu_mon.sample()[1].get(pid, 0.0))
+                    if post_vram_mib <= 0.0:
+                        post_vram_mib = float((post_stats.get("gpu") or {}).get("vram_used_bytes") or 0) / (
+                            1024.0 * 1024.0
+                        )
+                    full_log = log_path.read_text(encoding="utf-8", errors="replace")
+                if with_nsys:
+                    sqlite_path = Path(f"{nsys_prefix}.sqlite")
+                    if not sqlite_path.is_file():
+                        raise RuntimeError(f"M6 --with-nsys did not produce SQLite trace: {sqlite_path}")
+                    nsys_rep = check_nsys_budget.analyze_sqlite(
+                        sqlite_path, forbid_live_graph_inst_on_admit=True
+                    )
+        finally:
+            gpu_mon.close()
+        if base_vram_mib <= 0.0 or post_vram_mib <= 0.0:
+            raise RuntimeError(
+                f"M6 VRAM measurement failed closed: base_vram_mib={base_vram_mib}, post_vram_mib={post_vram_mib}"
+            )
+        perf = parse_perf_lines(full_log)
+        s_base = parse_server_stats(base_stats)
+        s_post = parse_server_stats(post_stats)
+        post_dec = float(perf["records"][-1]["decode_tok_s"]) if perf["records"] else 0.0
+        base_live = int(s_base.get("min_layer_live_slots") or (base_stats.get("moe_cache") or {}).get("live_slots") or 0)
+        post_live = int(s_post.get("min_layer_live_slots") or (post_stats.get("moe_cache") or {}).get("live_slots") or 0)
+        base_direct_raw = (base_stats.get("moe_cache") or {}).get("direct_experts")
+        if base_direct_raw is None:
+            base_direct_raw = (base_stats.get("spill") or {}).get("direct_experts")
+        post_direct_raw = (post_stats.get("moe_cache") or {}).get("direct_experts")
+        if post_direct_raw is None:
+            post_direct_raw = (post_stats.get("spill") or {}).get("direct_experts")
+        if type(base_direct_raw) is not int or type(post_direct_raw) is not int:
+            raise RuntimeError(
+                "M6 /v1/stats missing direct_experts telemetry (refusing to alias live_slots): "
+                f"base={base_direct_raw!r}, post={post_direct_raw!r}"
+            )
+        log_delta = full_log[len(base_log):]
+        live_graph_inst = _measure_live_graph_inst_count(post_stats, base_stats, log_delta, nsys_rep=nsys_rep)
+        if live_graph_inst is None:
+            raise RuntimeError(
+                "M6 live_graph_inst_count unmeasured (enable --with-nsys or expose "
+                "perf_gates.live_graph_inst_count / live_graph_inst= telemetry)"
+            )
+        fitted_ctx = int(probe.get("fitted_ctx_tokens") or 0)
+        return {
+            "model_id": "qwen4_iq4xs",
+            "kv_format": "seal2",
+            "near_1m_http_200": bool(probe.get("rejected_exact_max_tokens", False))
+            and fitted_ctx >= M6_MIN_FITTED_CTX_TOKENS,
+            "fitted_ctx_tokens": fitted_ctx,
+            "min_fitted_ctx_tokens": M6_MIN_FITTED_CTX_TOKENS,
+            "baseline_live_slots": base_live,
+            "post_live_slots": post_live,
+            "baseline_direct_experts": base_direct_raw,
+            "post_direct_experts": post_direct_raw,
+            "baseline_decode_tok_s": base_dec,
+            "post_decode_tok_s": post_dec,
+            "baseline_vram_mib": round(base_vram_mib, 3),
+            "post_vram_mib": round(post_vram_mib, 3),
+            "vram_leak_mb": max(0.0, round(post_vram_mib - base_vram_mib, 3)),
+            "live_graph_inst_count": live_graph_inst,
+            "decode_graph": perf["records"][-1]["decode_graph"] if perf["records"] else "N/A",
+            "perf_warns": sorted(set(perf["perf_warns"] + s_post["perf_warns"])),
+        }
+
+    if cid == "M7_mixed_soak_vision_abort_diskfull":
+        admin_port = port + 1
+        fixture_path = ROOT / "tests" / "golden" / "vision" / "fixtures" / "solid_red_40x40.png"
+        if not fixture_path.is_file():
+            raise RuntimeError(f"M7 required vision fixture not found: {fixture_path}")
+        with tempfile.TemporaryDirectory(prefix="seppia_m7_disk_") as td:
+            disk_dir = Path(td) / "kv_disk"
+            disk_dir.mkdir(parents=True, exist_ok=True)
+            extra_args = [
+                "--drafter", "dflash2",
+                "--drafter-path", str(manifest["qwen4_dflash2"]),
+                "--ctx", "auto",
+                "--kv-grow", "on",
+                "--max-batch", "4",
+                "--vision", "dynamic",
+                "--admin-port", str(admin_port),
+                "--kv-disk", str(disk_dir),
+                "--kv-disk-budget", "256mb",
+            ]
+            pid_box: list[int] = []
+            known_start: dict[int, int] = {}
+            with managed_server(
+                seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, pid_out=pid_box
+            ) as (url, log_path):
+                server_pid = pid_box[0] if pid_box else None
+                if server_pid is not None:
+                    profile_mem.discover_tree(server_pid, known_start, None)
+                soak_res = soak_test.run_soak(
+                    url,
+                    server_pid=server_pid,
+                    log_path=log_path,
+                    max_cycles=10,
+                    concurrency=4,
+                    admin_url=f"http://127.0.0.1:{admin_port}",
+                    exercise_admin_controls=True,
+                    vision_fixture=fixture_path,
+                    disk_dir=disk_dir,
+                    disk_quota_mib=256,
+                    allowed_warn_tags=CASE_ALLOWED_WARN_TAGS["M7_mixed_soak_vision_abort_diskfull"],
+                    forbidden_warn_tags=FORBIDDEN_ALWAYS_WARN_TAGS,
+                )
+                if server_pid is not None:
+                    profile_mem.discover_tree(server_pid, known_start, None)
+            orphans = _count_orphan_processes(pid_box[0] if pid_box else None, known_start)
+        return {
+            "model_id": "qwen4_iq4xs",
+            "soak": soak_res,
+            "admin_control_cycles": int(soak_res.get("admin_control_cycles") or 0),
+            "disk_tmp_files_remaining": int(soak_res.get("disk_tmp_files_remaining") or 0),
+            "vram_leak_mb": max(0.0, float(soak_res.get("vram_delta_mib") or 0.0)),
+            "fd_leak": max(0, int(soak_res.get("fd_delta") or 0)),
+            "orphans": orphans,
+            "decode_graph": (
+                "OFF(soak)" if int(soak_res.get("decode_graph_off_count") or 0) > 0 else "ON(soak)"
+            ),
+            "perf_warns": list(soak_res.get("forbidden_warns") or []),
+        }
+
+    if cid == "M8_wddm_wsl2_native_parity":
+        hw = collect_hardware_metadata()
+        host_ram_gib = float(hw.get("host_ram_gib") or 0.0)
+        if host_ram_gib <= 0.0:
+            raise RuntimeError(f"M8 unable to detect positive host_ram_gib (got {host_ram_gib!r})")
+        host_ram_bytes = int(round(host_ram_gib * (1024 ** 3)))
+        os_reserve_bytes = 2 * (1024 ** 3)
+        pin_cap_bytes = compute_wddm_pin_cap_bytes(host_ram_bytes, os_reserve_bytes)
+        if pin_cap_bytes <= 0:
+            raise RuntimeError(
+                f"M8 host_ram_bytes={host_ram_bytes} yields non-positive pin_cap_bytes={pin_cap_bytes}"
+            )
+        is_native_win_wsl = platform.system() == "Windows" or "microsoft" in platform.release().lower()
+        run_env = dict(os.environ)
+        if not is_native_win_wsl:
+            run_env["SEPPIA_SIMULATE_WSL2"] = "1"
+            run_env["SEPPIA_HOST_PIN_LIMIT_MB"] = str(pin_cap_bytes // (1024 * 1024))
+        extra_args = [
+            "--drafter", "dflash2",
+            "--drafter-path", str(manifest["qwen4_dflash2"]),
+            "--ctx", "auto",
+            "--kv-grow", "on",
+            "--spill-mode", "auto",
+        ]
+        plan_proc = subprocess.run(
+            [str(seppia_bin), "plan", str(manifest["qwen4_iq4xs"]), *extra_args, "--json"],
+            cwd=ROOT,
+            env=run_env,
+            capture_output=True,
+            text=True,
+        )
+        if plan_proc.returncode != 0 or not plan_proc.stdout.strip():
+            raise RuntimeError(f"M8 seppia plan --json failed (rc={plan_proc.returncode}): {plan_proc.stderr[-300:]}")
+        plan_doc = json.loads(plan_proc.stdout)
+        with managed_server(
+            seppia_bin, manifest["qwen4_iq4xs"], extra_args, port, env=run_env
+        ) as (url, log_path):
+            initial_stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            probe = memory_growth.exercise_auto_max_ctx(
+                url,
+                initial_stats,
+                _http_json,
+                log_path=log_path,
+                log_offset=len(log_path.read_text(encoding="utf-8", errors="replace")),
+            )
+            stats_final = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            tdr_crashes = count_tdr_or_304_crashes(log_path)
+        is_wddm = _require_m8_field(plan_doc, stats_final, "is_wddm", bool, ("gpu", "is_wddm"))
+        vmm_ram_parking = _require_m8_field(
+            plan_doc, stats_final, "vmm_ram_parking", bool, ("kv", "vmm_ram_parking")
+        )
+        host_pin_limit_bytes = _require_m8_field(
+            plan_doc, stats_final, "host_pin_limit_bytes", int, ("host", "pin_limit_bytes")
+        )
+        sstats = parse_server_stats(stats_final)
+        gpu_s = stats_final.get("gpu") or {}
+        phys_vram = int(gpu_s.get("vram_total_bytes") or round(float(hw.get("vram_gib") or 0.0) * (1024 ** 3)))
+        ded_vram = int(gpu_s.get("vram_used_bytes") or 0)
+        return {
+            "model_id": "qwen4_iq4xs",
+            "is_wddm": is_wddm,
+            "vmm_ram_parking": vmm_ram_parking,
+            "host_pin_limit_bytes": host_pin_limit_bytes,
+            "host_ram_total_bytes": host_ram_bytes,
+            "os_reserve_bytes": os_reserve_bytes,
+            "dedicated_vram_used_bytes": ded_vram,
+            "physical_vram_bytes": phys_vram,
+            "tdr_or_304_crashes": tdr_crashes,
+            "fitted_ctx_tokens": int(probe.get("fitted_ctx_tokens") or 0),
+            "decode_graph": probe.get("decode_graph") or sstats["decode_graph"],
+            "perf_warns": sorted(set([*(probe.get("perf_warns") or []), *sstats["perf_warns"]])),
+        }
+
+    if cid == "M9_multigpu_isolation":
+        base_flags = [
+            "--drafter", "dflash2",
+            "--drafter-path", str(manifest["qwen4_dflash2"]),
+            "--vram-budget", "20gb",
+            "--ctx", "auto",
+            "--kv-grow", "on",
+        ]
+        pid0: list[int] = []
+        pid1: list[int] = []
+        parity_prompt = "State 31 * 37 as a single integer and nothing else."
+        with (
+            managed_server(
+                seppia_bin, manifest["qwen4_iq4xs"], ["--device", "0", *base_flags], port, pid_out=pid0
+            ) as (url0, log0),
+            managed_server(
+                seppia_bin, manifest["qwen4_iq4xs"], ["--device", "1", *base_flags], port + 2, pid_out=pid1
+            ) as (url1, log1),
+        ):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f0 = pool.submit(
+                    soak_test.run_soak,
+                    url0,
+                    server_pid=pid0[0] if pid0 else None,
+                    log_path=log0,
+                    gpu_index=0,
+                    max_cycles=10,
+                    allowed_warn_tags=CASE_ALLOWED_WARN_TAGS["M9_multigpu_isolation"],
+                    forbidden_warn_tags=FORBIDDEN_ALWAYS_WARN_TAGS,
+                )
+                f1 = pool.submit(
+                    soak_test.run_soak,
+                    url1,
+                    server_pid=pid1[0] if pid1 else None,
+                    log_path=log1,
+                    gpu_index=1,
+                    max_cycles=10,
+                    allowed_warn_tags=CASE_ALLOWED_WARN_TAGS["M9_multigpu_isolation"],
+                    forbidden_warn_tags=FORBIDDEN_ALWAYS_WARN_TAGS,
+                )
+                soak0 = f0.result()
+                soak1 = f1.result()
+            out0 = _chat_completion(url0, parity_prompt, max_tokens=32)
+            out1 = _chat_completion(url1, parity_prompt, max_tokens=32)
+            txt0 = log0.read_text(encoding="utf-8", errors="replace")
+            txt1 = log1.read_text(encoding="utf-8", errors="replace")
+        exhausted_cnt = txt0.count("Exhausted") + txt1.count("Exhausted")
+        return {
+            "model_id": "qwen4_iq4xs",
+            "soak_gpu0": soak0,
+            "soak_gpu1": soak1,
+            "cross_gpu_exhausted_count": exhausted_cnt,
+            "bit_exact_parity": bool(out0.strip()) and out0 == out1,
+            "decode_graph": (
+                "OFF(soak)"
+                if (int(soak0.get("decode_graph_off_count") or 0) + int(soak1.get("decode_graph_off_count") or 0)) > 0
+                else "ON(soak)"
+            ),
+            "perf_warns": sorted(set([*(soak0.get("forbidden_warns") or []), *(soak1.get("forbidden_warns") or [])])),
+        }
+
     raise ValueError(f"unknown case id: {cid}")
 
 
@@ -1817,6 +4526,7 @@ def collect_hardware_metadata() -> dict[str, Any]:
         "gpu_name": "unknown",
         "cc": "unknown",
         "vram_gib": 0.0,
+        "gpu_count": 0,
         "cuda_toolkit": "unknown",
         "driver": "unknown",
         "host_ram_gib": 0.0,
@@ -1834,7 +4544,9 @@ def collect_hardware_metadata() -> dict[str, Any]:
                 timeout=5.0,
             )
             if r.returncode == 0 and r.stdout.strip():
-                parts = [p.strip() for p in r.stdout.strip().splitlines()[0].split(",")]
+                lines = [ln.strip() for ln in r.stdout.strip().splitlines() if ln.strip()]
+                hw["gpu_count"] = len(lines)
+                parts = [p.strip() for p in lines[0].split(",")]
                 if len(parts) >= 4:
                     hw["gpu_name"] = parts[0]
                     hw["cc"] = "sm_" + parts[1].replace(".", "")
@@ -1848,6 +4560,28 @@ def collect_hardware_metadata() -> dict[str, Any]:
     except OSError:
         pass
     return hw
+
+
+def _build_hardware(binary: Path) -> dict[str, Any]:
+    hw = collect_hardware_metadata()
+    hw["os"] = "WSL" if "microsoft" in platform.release().lower() else platform.system()
+    versions = set()
+    for path in (binary.resolve().parent / "CMakeFiles").glob("*/CMakeCUDACompiler.cmake"):
+        text = _read_optional_text(path)
+        match = re.search(r'set\(CMAKE_CUDA_COMPILER_VERSION "(\d+\.\d+)', text or "")
+        if match:
+            versions.add(match[1])
+    if len(versions) == 1:
+        hw["cuda_toolkit"] = versions.pop()
+    return hw
+
+
+def binary_digest(binary: Path) -> str:
+    digest = hashlib.sha256()
+    with binary.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def current_git_sha() -> str:
@@ -2153,7 +4887,10 @@ def detect_manifest_backing(
 def _finite_num(val: Any) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    f = float(val)
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
     return f if math.isfinite(f) else None
 
 
@@ -2245,10 +4982,12 @@ def build_receipt(
     policy: dict[str, float] | None = None,
     backing_tier: str | None = None,
     slot_backing: dict[str, dict[str, Any]] | None = None,
+    hardware: dict[str, Any] | None = None,
+    hwm_reset_reason: str | None = None,
 ) -> dict[str, Any]:
-    hw = collect_hardware_metadata()
+    hw = dict(hardware) if hardware is not None else collect_hardware_metadata()
     hw["backing_tier"] = backing_tier or "unknown"
-    return {
+    receipt: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "tag": tag,
         "tier": tier,
@@ -2257,10 +4996,107 @@ def build_receipt(
         "recorded_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "hardware": hw,
         "backing": slot_backing or {},
-        "ratchet_policy": {**DEFAULT_RATCHET_POLICY, **(policy or {})},
+        "ratchet_policy": merge_ratchet_policy(None, policy),
         "cases": cases,
         "failures": failures,
         "passed": len(failures) == 0,
+    }
+    if hwm_reset_reason is not None:
+        receipt["hwm_reset_reason"] = hwm_reset_reason
+    return receipt
+
+
+def parse_l0_build_spec(spec: str) -> tuple[str | None, str]:
+    raw = spec.strip()
+    if ":" in raw and not (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
+        host, _, path = raw.partition(":")
+        if host and path:
+            return host, path
+    return None, raw
+
+
+def build_multiarch_l0_plan(
+    arch_specs: dict[str, str],
+    *,
+    require_base: bool = False,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    errors: list[str] = []
+    if require_base:
+        for req in ("sm_89", "sm_86"):
+            if not str(arch_specs.get(req) or "").strip():
+                errors.append(f"multi-arch L0 gate requires --l0-build-{req.replace('_', '')}")
+    if errors:
+        return [], errors
+
+    ordered = ("sm_89", "sm_86", "sm_120")
+    plan: list[dict[str, Any]] = []
+    for arch in ordered:
+        raw = str(arch_specs.get(arch) or "").strip()
+        if not raw:
+            continue
+        host, build_path = parse_l0_build_spec(raw)
+        ctest_args = [
+            "ctest",
+            "--test-dir",
+            build_path,
+            "-L",
+            "l0",
+            "--no-tests=error",
+            "--output-on-failure",
+        ]
+        if host:
+            cmd = ["ssh", host, shlex.join(ctest_args)]
+        else:
+            cmd = ctest_args
+        plan.append({"arch": arch, "host": host, "build_dir": build_path, "cmd": cmd})
+    return plan, []
+
+
+def run_multiarch_l0_suite(
+    plan: list[dict[str, Any]],
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    arches: dict[str, dict[str, Any]] = {}
+    all_ok = True
+    for item in plan:
+        arch = item["arch"]
+        if dry_run:
+            arches[arch] = {
+                "status": "PLANNED",
+                "host": item["host"],
+                "build_dir": item["build_dir"],
+                "cmd": item["cmd"],
+                "passed": True,
+            }
+            continue
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            item["cmd"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        dt = round(time.monotonic() - t0, 2)
+        ok = proc.returncode == 0
+        all_ok = all_ok and ok
+        tail = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-20:]
+        arches[arch] = {
+            "status": "PASS" if ok else "FAIL",
+            "host": item["host"],
+            "build_dir": item["build_dir"],
+            "returncode": proc.returncode,
+            "duration_s": dt,
+            "passed": ok,
+            "output_tail": tail,
+        }
+    return {
+        "status": "PLANNED" if dry_run else "RUN",
+        "l0_multiarch_pass": all_ok,
+        "arches": arches,
+        "perf_warns": [],
     }
 
 
@@ -2275,9 +5111,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow missing checkpoints (permitted in --tier quick and --tier pr only)",
     )
     ap.add_argument("--dry-run", action="store_true", help="Validate manifest/baseline and print plan without running GPU jobs")
+    ap.add_argument("--build-sha", help="Source commit of a separately built artifact or source archive")
     ap.add_argument("--tag", default="dev", help="Release tag label recorded in baseline/receipt JSON")
     ap.add_argument("--record-baseline", default=None, help="Write baseline JSON to PATH")
     ap.add_argument("--compare-baseline", default=None, help="Compare current run against baseline JSON at PATH")
+    ap.add_argument(
+        "--baseline-dir",
+        default=None,
+        help="Directory holding pinned v*_release_gate_<gpu_tag>_*.json baselines (default: $SEPPIA_BASELINE_DIR or /mnt/stash4t/seppia-bench-ledger)",
+    )
+    ap.add_argument(
+        "--allow-no-baseline",
+        action="store_true",
+        help="Explicit opt-in to proceed without a previous-release baseline when bootstrapping a brand-new GPU",
+    )
+    ap.add_argument(
+        "--allow-hwm-reset",
+        default=None,
+        metavar="REASON",
+        help="Non-empty audit reason required to waive series HWM ratchet failures and persist in receipt JSON",
+    )
     ap.add_argument("--out", default=None, help="Write full receipt JSON to PATH")
     ap.add_argument("--port", type=int, default=18080, help="Loopback port for seppia serve cases")
     ap.add_argument("--cases", default=None, help="Optional comma-separated subset of case IDs")
@@ -2294,12 +5147,39 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Append standardized markdown bench ledger row(s) to PATH (creates header if new)",
     )
+    ap.add_argument(
+        "--l0-build-sm89",
+        default=None,
+        help="Build dir (or host:dir) for full ctest -L l0 execution on sm_89",
+    )
+    ap.add_argument(
+        "--l0-build-sm86",
+        default=None,
+        help="Build dir (or host:dir) for full ctest -L l0 execution on sm_86",
+    )
+    ap.add_argument(
+        "--l0-build-sm120",
+        default=None,
+        help="Optional build dir (or host:dir) for full ctest -L l0 execution on sm_120",
+    )
+    ap.add_argument(
+        "--require-l0-multiarch",
+        action="store_true",
+        help="Require both sm_89 and sm_86 ctest -L l0 build dirs and include L0_multiarch_ctest in gate",
+    )
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
+
+    hwm_reset_reason: str | None = None
+    if args.allow_hwm_reset is not None:
+        hwm_reset_reason = args.allow_hwm_reset.strip()
+        if not hwm_reset_reason:
+            print("ERROR: --allow-hwm-reset requires a non-empty reason", file=sys.stderr)
+            return 2
 
     seppia_bin = Path(args.bin)
     manifest_path = Path(args.manifest)
@@ -2309,6 +5189,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run and not seppia_bin.is_file():
         print(f"ERROR: seppia binary not found: {seppia_bin}", file=sys.stderr)
         return 2
+    if args.build_sha and not re.fullmatch(r"[a-fA-F0-9]{7,40}", args.build_sha):
+        print("ERROR: invalid --build-sha", file=sys.stderr)
+        return 2
+    runner_sha = current_git_sha()
+    build_sha = args.build_sha or runner_sha
+    before_digest = binary_digest(seppia_bin) if not args.dry_run else None
     if args.require_truetok and not args.dry_run and not shutil.which("truetok"):
         print("ERROR: --require-truetok set but 'truetok' is not in PATH", file=sys.stderr)
         return 2
@@ -2316,17 +5202,82 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --with-nsys set but 'nsys' is not installed", file=sys.stderr)
         return 2
 
+    hw_meta = _build_hardware(seppia_bin)
     baseline_doc: dict[str, Any] | None = None
+    baseline_path: Path | None = None
+    hwm_doc: dict[str, Any] | None = None
+    base_dir_str = args.baseline_dir or os.environ.get("SEPPIA_BASELINE_DIR") or str(DEFAULT_BASELINE_DIR)
+    base_dir = Path(os.path.expanduser(os.path.expandvars(base_dir_str)))
     if args.compare_baseline:
-        bp = Path(args.compare_baseline)
-        if not bp.is_file():
-            print(f"ERROR: baseline file not found: {bp}", file=sys.stderr)
+        baseline_path = Path(args.compare_baseline)
+        if not baseline_path.is_file():
+            print(f"ERROR: baseline file not found: {baseline_path}", file=sys.stderr)
             return 2
+    elif not args.dry_run and args.tier in ("quick", "release"):
+        baseline_path = discover_latest_baseline(base_dir, hw_meta)
+        if baseline_path is None:
+            if not args.allow_no_baseline:
+                gpu_tag = detect_gpu_tag(hw_meta)
+                print(
+                    f"ERROR: no previous-release baseline found for gpu_tag={gpu_tag!r} in {base_dir} "
+                    f"(expected v*_release_gate_{gpu_tag}_*.json); pass --compare-baseline PATH or "
+                    "--allow-no-baseline to bootstrap a new GPU",
+                    file=sys.stderr,
+                )
+                return 2
+            print(f"NOTE: no baseline found in {base_dir}; proceeding under --allow-no-baseline", file=sys.stderr)
+        else:
+            print(f"==> Auto-selected previous-release baseline: {baseline_path}", flush=True)
+
+    if baseline_path is not None:
         try:
-            baseline_doc = json.loads(bp.read_text(encoding="utf-8"))
+            baseline_doc = json.loads(baseline_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            print(f"ERROR: invalid baseline JSON ({bp}): {exc}", file=sys.stderr)
+            print(f"ERROR: invalid baseline JSON ({baseline_path}): {exc}", file=sys.stderr)
             return 2
+
+        errors = _baseline_errors(baseline_doc)
+        if errors:
+            print(f"ERROR: {errors[0]}", file=sys.stderr)
+            return 2
+        expected = baseline_doc.get("hardware")
+        if not isinstance(expected, dict) or detect_gpu_tag(expected) == "unknown":
+            print("ERROR: missing baseline GPU identity", file=sys.stderr)
+            return 2
+        if detect_gpu_tag(expected) != detect_gpu_tag(hw_meta):
+            print("ERROR: baseline GPU mismatch", file=sys.stderr)
+            return 2
+        for key in ("os", "cuda_toolkit", "cc"):
+            if expected.get(key) in (None, "unknown"):
+                print(f"NOTE: baseline missing {key}, unverified", file=sys.stderr)
+            elif expected[key] != hw_meta.get(key):
+                print(f"ERROR: baseline {key} mismatch", file=sys.stderr)
+                return 2
+
+    if not args.dry_run and not args.allow_no_baseline and (
+        args.baseline_dir is not None or args.tier in ("quick", "release")
+    ):
+        gpu_tag = detect_gpu_tag(hw_meta)
+        series_prefix = extract_series_prefix(args.tag) or (
+            extract_series_prefix(str(baseline_doc.get("tag") or ""))
+            if isinstance(baseline_doc, dict)
+            else None
+        )
+        hwm_dir = base_dir
+        if not args.baseline_dir and baseline_path is not None and not os.environ.get("SEPPIA_BASELINE_DIR"):
+            hwm_dir = baseline_path.parent
+        if gpu_tag != "unknown" and series_prefix is not None and hwm_dir.is_dir():
+            try:
+                hwm_doc = discover_hwm_baseline(hwm_dir, gpu_tag, series_prefix)
+            except ValueError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                return 2
+            if hwm_doc is None and hwm_dir != base_dir and base_dir.is_dir():
+                try:
+                    hwm_doc = discover_hwm_baseline(base_dir, gpu_tag, series_prefix)
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    return 2
 
     try:
         manifest = load_and_resolve_manifest(manifest_path)
@@ -2340,6 +5291,14 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: 0 cases selected", file=sys.stderr)
         return 2
 
+    if not args.dry_run and (args.with_truetok or args.require_truetok):
+        if not any(spec["id"] == "E1_mem_leak_and_quality" for spec in selected):
+            print("ERROR: truetok requires selection of E1_mem_leak_and_quality", file=sys.stderr)
+            return 2
+        if not shutil.which("truetok"):
+            print("ERROR: truetok is not on PATH", file=sys.stderr)
+            return 2
+
     runnable, skipped, config_errors = validate_manifest_for_cases(
         manifest,
         selected,
@@ -2351,6 +5310,20 @@ def main(argv: list[str] | None = None) -> int:
         for err in config_errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 2
+
+    l0_specs = {
+        "sm_89": args.l0_build_sm89 or "",
+        "sm_86": args.l0_build_sm86 or "",
+        "sm_120": args.l0_build_sm120 or "",
+    }
+    l0_enabled = args.require_l0_multiarch or any(l0_specs.values())
+    l0_plan: list[dict[str, Any]] = []
+    if l0_enabled:
+        l0_plan, l0_errs = build_multiarch_l0_plan(l0_specs, require_base=args.require_l0_multiarch)
+        if l0_errs:
+            for err in l0_errs:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 2
 
     overall_backing, slot_backing = detect_manifest_backing(manifest, runnable)
 
@@ -2371,14 +5344,18 @@ def main(argv: list[str] | None = None) -> int:
                 "required_slots": list(spec["required_slots"]),
                 "backing_tier": _case_backing(spec),
             }
+        if l0_plan:
+            cases_out["L0_multiarch_ctest"] = run_multiarch_l0_suite(l0_plan, dry_run=True)
         receipt = build_receipt(
             tag=args.tag,
+            hardware=hw_meta,
             tier=args.tier,
             dry_run=True,
             cases=cases_out,
             failures=[],
             backing_tier=overall_backing,
             slot_backing=slot_backing,
+            hwm_reset_reason=hwm_reset_reason,
         )
         if args.out:
             p = Path(args.out)
@@ -2391,8 +5368,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    executed_count = 0
     for spec in runnable:
         cid = spec["id"]
+        min_gpus = int(spec.get("min_gpus", 1))
+        detected_gpus = int(hw_meta.get("gpu_count") or 1)
+        if min_gpus > detected_gpus:
+            reason = f"requires >= {min_gpus} GPUs (detected {detected_gpus})"
+            print(f"==> [{cid}] SKIPPED ({reason})", flush=True)
+            cases_out[cid] = {"status": "SKIPPED", "reason": reason}
+            continue
+        executed_count += 1
         print(f"==> [{cid}] {spec['description']} (backing={_case_backing(spec)})", flush=True)
         try:
             res = _run_case(
@@ -2402,6 +5388,11 @@ def main(argv: list[str] | None = None) -> int:
                 port=args.port,
                 with_nsys=args.with_nsys,
                 with_truetok=args.with_truetok or args.require_truetok,
+                check_growth=args.tier == "release",
+                build_sha=build_sha,
+                quality_out=(Path(args.out or args.record_baseline).resolve().with_suffix(".truetok.json")
+                             if args.out or args.record_baseline else None),
+                tier=args.tier,
             )
             res["status"] = "RUN"
         except Exception as exc:  # noqa: BLE001
@@ -2412,18 +5403,67 @@ def main(argv: list[str] | None = None) -> int:
         failures.extend(case_fails)
         print(f"    -> {'PASS' if not case_fails else 'FAIL'} ({len(case_fails)} floor issues)", flush=True)
 
-    if baseline_doc is not None:
-        failures.extend(compare_against_baseline(cases_out, baseline_doc))
+    if case_filter is not None and executed_count == 0:
+        failures.append(
+            f"explicit --cases ({args.cases}) executed 0 cases (all selected cases were skipped)"
+        )
+
+    if l0_plan:
+        print(
+            f"==> [L0_multiarch_ctest] ctest -L l0 across {[p['arch'] for p in l0_plan]}",
+            flush=True,
+        )
+        l0_res = run_multiarch_l0_suite(l0_plan, dry_run=False)
+        cases_out["L0_multiarch_ctest"] = l0_res
+        l0_fails = evaluate_case_floors("L0_multiarch_ctest", l0_res)
+        failures.extend(l0_fails)
+        print(f"    -> {'PASS' if not l0_fails else 'FAIL'} ({len(l0_fails)} floor issues)", flush=True)
+
+    if baseline_doc is not None or hwm_doc is not None:
+        if baseline_doc is not None:
+            for cid, row in cases_out.items():
+                prior = baseline_doc["cases"].get(cid)
+                if not isinstance(prior, dict) or row.get("status") != "RUN":
+                    continue
+                if prior.get("backing_tier") != row.get("backing_tier"):
+                    print(f"NOTE: {cid} backing tier estimate changed "
+                          f"{prior.get('backing_tier')} -> {row.get('backing_tier')}", file=sys.stderr)
+                for key in ("verify_rounds_s", "fitted_ctx_tokens"):
+                    if key in row and key not in prior:
+                        print(f"NOTE: {cid} baseline lacks {key}, unverified", file=sys.stderr)
+        print("\n" + format_baseline_comparison_table(cases_out, baseline_doc, hwm_doc=hwm_doc), flush=True)
+        require_all = (args.tier == "release" and case_filter is None)
+        failures.extend(
+            compare_against_baselines(
+                cases_out,
+                baseline_doc,
+                hwm_doc,
+                allow_hwm_reset_reason=hwm_reset_reason,
+                require_all_baseline_cases=require_all,
+            )
+        )
+
+    if not seppia_bin.is_file() or binary_digest(seppia_bin) != before_digest:
+        failures.append("release binary changed during measurement")
+    if not args.build_sha and current_git_sha() != runner_sha:
+        failures.append("source revision changed during measurement")
+    if (args.with_truetok or args.require_truetok) and not cases_out.get(
+            "E1_mem_leak_and_quality", {}).get("truetok_pass_rates"):
+        failures.append("missing verified truetok results")
 
     receipt = build_receipt(
         tag=args.tag,
+        hardware=hw_meta,
         tier=args.tier,
         dry_run=False,
         cases=cases_out,
         failures=failures,
         backing_tier=overall_backing,
         slot_backing=slot_backing,
+        hwm_reset_reason=hwm_reset_reason,
     )
+    receipt.update(git_sha=build_sha, runner_sha=runner_sha, binary_sha256=before_digest,
+                   revision_source="declared" if args.build_sha else "checkout")
     for out_p in (args.out, args.record_baseline):
         if out_p:
             p = Path(out_p)

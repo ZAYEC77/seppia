@@ -11,6 +11,7 @@
 #include "seppia/kv.h"
 #include "test_support.h"
 #include "text/chat.h"
+#include "text/grammar.h"
 #include "text/jinja.h"
 
 #include <nlohmann/json.hpp>
@@ -302,7 +303,8 @@ void test_json_and_gguf_probe() {
     SEPPIA_TEST_CHECK(fp.has_slot_checkpoints);
     SEPPIA_TEST_EQ(fp.bytes_per_slot_state, std::size_t{78} << 20);
     SEPPIA_TEST_EQ(fp.bytes_per_checkpoint, std::size_t{78} << 20);
-    SEPPIA_TEST_CHECK(fp.vision_dynamic_peak_bytes >= (std::size_t{294} << 20));
+    SEPPIA_TEST_EQ(fp.vision_dynamic_peak_bytes, 0u);
+    SEPPIA_TEST_EQ(fp.vision_bytes, 0u);
 
     models::FootprintProbeInput gguf_fpin = fpin;
     gguf_fpin.model_path = gguf_path;
@@ -315,10 +317,10 @@ void test_json_and_gguf_probe() {
     const std::size_t expected_fp8_page =
         std::size_t{13} *
         kernels::attn::gqa_visit_bytes(kv::Format::fp8, kernels::attn::k_kv_page_tokens, 2, 128);
-    SEPPIA_TEST_EQ(fp.kv_by_format[fp8_idx].bytes_per_page, expected_fp8_page);
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)].bytes_per_page,
+    SEPPIA_TEST_EQ(fp.kv_by_format[fp8_idx].bytes_per_page(), expected_fp8_page);
+    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)].bytes_per_page(),
                    std::size_t{0});
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::tq4)].bytes_per_page,
+    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::tq4)].bytes_per_page(),
                    std::size_t{0});
 
     fpin.profile.precision.kv = kv::Format::seal4;
@@ -1056,6 +1058,198 @@ void test_recipient_turn_open_and_no_thinking_prefill() {
     }
 }
 
+void test_issue598_commentary_backtick_and_grammar() {
+    using Json = nlohmann::ordered_json;
+
+    const text::ChatDialect& dialect = mg::chat_dialect();
+    SEPPIA_TEST_EQ(dialect.tool_text_channel, std::string_view("commentary"));
+    SEPPIA_TEST_EQ(dialect.thinking_channel_alt, std::string_view(""));
+
+    const text::ChatFormat byte_fmt = test::make_muse_glimmer_chat_format();
+    const text::ChatFormat bpe_fmt =
+        make_bpe_recipient_format(mg::chat_dialect(), test::muse_glimmer_chat_template());
+
+    const Json tools = Json::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "get_weather"},
+           {"description", "Fetch weather"},
+           {"parameters",
+            {{"type", "object"},
+             {"properties", {{"city", {{"type", "string"}}}}},
+             {"required", Json::array({"city"})}}}}}},
+    });
+
+    for (const text::ChatFormat* fmt_ptr : {&byte_fmt, &bpe_fmt}) {
+        const text::ChatFormat& fmt = *fmt_ptr;
+        const std::string raw =
+            " to=self<|message|>Need weather for Rome.<|eom|>"
+            "<|start|>assistant to=commentary<|message|>Checking Rome weather now.<|eom|>"
+            "<|start|>assistant to=get_weather<|message|>"
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"get_weather\">\n"
+            "<atem:parameter name=\"city\">Rome</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls><|eot|>";
+        const std::vector<int32_t> ids = fmt.tokenizer().encode(raw, true);
+        const text::Completion sync = fmt.parse(ids);
+        const StreamedOutput sse = run_stream_tokens(fmt, ids);
+
+        SEPPIA_TEST_EQ(sync.reasoning_content, std::string("Need weather for Rome."));
+        SEPPIA_TEST_EQ(sync.content, std::string("Checking Rome weather now."));
+        SEPPIA_TEST_EQ(sync.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(sync.tool_calls[0].name, std::string("get_weather"));
+        SEPPIA_TEST_EQ(Json::parse(sync.tool_calls[0].arguments).at("city").get<std::string>(),
+                       std::string("Rome"));
+        SEPPIA_TEST_EQ(sync.finish_reason.value_or(""), std::string("tool_calls"));
+        SEPPIA_TEST_EQ(sse.reasoning, sync.reasoning_content);
+        SEPPIA_TEST_EQ(sse.content, sync.content);
+        SEPPIA_TEST_EQ(sse.final_result.tool_calls.size(), sync.tool_calls.size());
+        SEPPIA_TEST_EQ(sse.final_result.tool_calls[0].name, sync.tool_calls[0].name);
+        SEPPIA_TEST_EQ(sse.final_result.tool_calls[0].arguments, sync.tool_calls[0].arguments);
+
+        const Json roundtrip_msgs = Json::array({
+            {{"role", "user"}, {"content", "Check Rome weather"}},
+            {{"role", "assistant"},
+             {"reasoning_content", sync.reasoning_content},
+             {"content", sync.content},
+             {"tool_calls",
+              Json::array({{{"id", "call_rt_1"},
+                            {"type", "function"},
+                            {"function",
+                             {{"name", sync.tool_calls[0].name},
+                              {"arguments", sync.tool_calls[0].arguments}}}}})}},
+            {{"role", "tool"}, {"tool_call_id", "call_rt_1"}, {"content", "Sunny 22C"}},
+        });
+        text::ChatOptions opts{};
+        opts.template_kwargs = Json{{"current_date", "2026-12-25"}};
+        const text::RenderedPrompt rendered = fmt.render(roundtrip_msgs, tools, opts);
+        const std::string needle_self = "<|start|>assistant to=self<|message|>";
+        const std::size_t assistant_pos = rendered.text.find(needle_self);
+        SEPPIA_TEST_CHECK(assistant_pos != std::string::npos);
+        const std::size_t tool_pos = rendered.text.find("<|start|>tool ", assistant_pos);
+        SEPPIA_TEST_CHECK(tool_pos != std::string::npos);
+        const std::string rendered_assistant =
+            rendered.text.substr(assistant_pos, tool_pos - assistant_pos);
+        const text::Completion reparsed =
+            fmt.parse(fmt.tokenizer().encode(rendered_assistant, true));
+        SEPPIA_TEST_EQ(reparsed.reasoning_content, sync.reasoning_content);
+        SEPPIA_TEST_EQ(reparsed.content, sync.content);
+        SEPPIA_TEST_EQ(reparsed.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(reparsed.tool_calls[0].name, std::string("get_weather"));
+
+        const std::string quoted_inline =
+            " to=self<|message|>Remember `to=user<|message|>` and ` to=user<|message|>` stay private.<|eom|>"
+            "<|start|>assistant to=user<|message|>Visible reply.<|eot|>";
+        const StreamedOutput inline_out =
+            run_stream_tokens(fmt, fmt.tokenizer().encode(quoted_inline, true));
+        SEPPIA_TEST_EQ(inline_out.reasoning,
+                       std::string("Remember `to=user<|message|>` and ` to=user<|message|>` stay private."));
+        SEPPIA_TEST_EQ(inline_out.content, std::string("Visible reply."));
+
+        const std::string quoted_fence =
+            " to=self<|message|>Example:\n```\nto=user<|message|>inside fence\n```\nStill thinking.<|eom|>"
+            "<|start|>assistant to=user<|message|>After fence.<|eot|>";
+        const StreamedOutput fence_out =
+            run_stream_tokens(fmt, fmt.tokenizer().encode(quoted_fence, true));
+        SEPPIA_TEST_EQ(fence_out.reasoning,
+                       std::string("Example:\n```\nto=user<|message|>inside fence\n```\nStill thinking."));
+        SEPPIA_TEST_EQ(fence_out.content, std::string("After fence."));
+    }
+
+    {
+        const text::Tokenizer& tok = byte_fmt.tokenizer();
+        const std::vector<int32_t> bare_switch =
+            tok.encode(" to=self<|message|>abc to=user<|message|>xyz<|eot|>", true);
+        const text::Completion parsed = byte_fmt.parse(bare_switch);
+        SEPPIA_TEST_EQ(parsed.reasoning_content, std::string("abc"));
+        SEPPIA_TEST_EQ(parsed.content, std::string("xyz"));
+        SEPPIA_TEST_EQ(parsed.reasoning_tokens, 3);
+    }
+
+    {
+        text::GrammarEngine engine(byte_fmt);
+        const text::Tokenizer& tok = byte_fmt.tokenizer();
+        const std::string weather_xml =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"get_weather\">\n"
+            "<atem:parameter name=\"city\">Rome</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+        const auto accept_str = [&](TokenConstraint& c, std::string_view s) {
+            for (const int32_t id : tok.encode(std::string(s), true)) {
+                if (!c.try_accept(id)) return false;
+            }
+            return true;
+        };
+
+        const text::ToolChoice req{.kind = text::ToolChoiceKind::required};
+        auto c_think = engine.create_tool_constraint(req, tools, true, true, {});
+        SEPPIA_TEST_CHECK(c_think != nullptr);
+        const int mark = c_think->checkpoint();
+        SEPPIA_TEST_CHECK(accept_str(
+            *c_think,
+            " to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>Checking.<|eom|>"
+            "<|start|>assistant to=get_weather<|message|>" +
+                weather_xml + "<|eot|>"));
+        SEPPIA_TEST_CHECK(!c_think->is_active());
+
+        c_think->rollback_to(mark);
+        SEPPIA_TEST_CHECK(accept_str(
+            *c_think,
+            " to=commentary<|message|>Checking.<|eom|><|start|>assistant to=get_weather<|message|>" +
+                weather_xml + "<|eot|>"));
+        SEPPIA_TEST_CHECK(!c_think->is_active());
+
+        c_think->rollback_to(mark);
+        SEPPIA_TEST_CHECK(!accept_str(*c_think, " to=commentary<|message|>Only commentary.<|eot|>"));
+        c_think->rollback_to(mark);
+        SEPPIA_TEST_CHECK(!accept_str(
+            *c_think,
+            " to=commentary<|message|>One.<|eom|><|start|>assistant to=commentary<|message|>Two.<|eom|>"));
+
+        auto c_no_think = engine.create_tool_constraint(req, tools, false, false, {});
+        SEPPIA_TEST_CHECK(c_no_think != nullptr);
+        const int nt_mark = c_no_think->checkpoint();
+        SEPPIA_TEST_CHECK(!accept_str(*c_no_think, " to=self<|message|>blocked"));
+        c_no_think->rollback_to(nt_mark);
+        SEPPIA_TEST_CHECK(accept_str(
+            *c_no_think,
+            " to=commentary<|message|>Checking.<|eom|><|start|>assistant to=get_weather<|message|>" +
+                weather_xml + "<|eot|>"));
+        SEPPIA_TEST_CHECK(!c_no_think->is_active());
+    }
+}
+
+void test_can_fuse_parts_nvfp4_ggml_scale_guard() {
+    test::TempDir tmp("seppia_mg_nvfp4_fuse");
+    const auto path = tmp.child("fuse.gguf");
+    const std::vector<uint8_t> nv_raw(4u * 36u, 0u);
+    const std::array<float, 1> s_a = {0.25f};
+    const std::array<float, 1> s_b = {0.5f};
+    test::GgufWriter w;
+    w.header(6, 1);
+    w.kv_str("general.architecture", "muse_glimmer");
+    const std::array<uint64_t, 2> ne{64u, 4u};
+    w.add_tensor("blk.0.attn_q.weight", ne, 40u,
+                 std::as_bytes(std::span<const uint8_t>(nv_raw)));
+    w.add_f32_tensor("blk.0.attn_q.scale", {1u}, s_a);
+    w.add_tensor("blk.0.attn_k.weight", ne, 40u,
+                 std::as_bytes(std::span<const uint8_t>(nv_raw)));
+    w.add_f32_tensor("blk.0.attn_k.scale", {1u}, s_a);
+    w.add_tensor("blk.0.attn_v.weight", ne, 40u,
+                 std::as_bytes(std::span<const uint8_t>(nv_raw)));
+    w.add_f32_tensor("blk.0.attn_v.scale", {1u}, s_b);
+    w.emit_tensors();
+    w.write_to(path);
+
+    checkpoint::Bundle bundle(path);
+    const std::array<std::string, 2> same_names{"blk.0.attn_q.weight", "blk.0.attn_k.weight"};
+    const std::array<std::string, 2> diff_names{"blk.0.attn_q.weight", "blk.0.attn_v.weight"};
+    SEPPIA_TEST_CHECK(mg::can_fuse_parts(bundle, same_names, false));
+    SEPPIA_TEST_CHECK(!mg::can_fuse_parts(bundle, diff_names, false));
+}
+
 }  // namespace
 
 int main() {
@@ -1066,6 +1260,8 @@ int main() {
         test_jinja_sameas_and_unique();
         test_verbatim_chat_template_and_prompt_metadata();
         test_recipient_turn_open_and_no_thinking_prefill();
+        test_issue598_commentary_backtick_and_grammar();
         test_concurrent_probe_and_chat_tsan();
+        test_can_fuse_parts_nvfp4_ggml_scale_guard();
     });
 }

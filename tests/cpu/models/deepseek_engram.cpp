@@ -1,4 +1,5 @@
 #include "core/os.h"
+#include "core/safetensors.h"
 #include "gguf_writer.h"
 #include "models/common/host_table.h"
 #include "models/deepseek/engram_host.h"
@@ -295,6 +296,72 @@ void test_engram_corrupt_bundle_and_noexcept_guards() {
         const checkpoint::Bundle bundle(p);
         const EngramParams ok = EngramParams::from_bundle(cfg, bundle);
         SEPPIA_TEST_EQ(ok.total_rows, uint64_t{44});
+    }
+
+    SEPPIA_TEST_THROWS((void)engram_storage_row_bytes(weights::Storage::q5_k, 128),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)engram_storage_row_bytes(weights::Storage::q6_k, 128),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)engram_storage_row_bytes(weights::Storage::q5_k, 384),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)engram_storage_row_bytes(weights::Storage::q6_k, 384),
+                       std::invalid_argument);
+    SEPPIA_TEST_EQ(engram_storage_row_bytes(weights::Storage::q5_k, 256), std::size_t{176});
+    SEPPIA_TEST_EQ(engram_storage_row_bytes(weights::Storage::q6_k, 256), std::size_t{210});
+
+    {
+        const fs::path mix_path = tmp.child("mixed_shards.safetensors");
+        const std::vector<std::byte> b0(8u * 256u * sizeof(uint16_t), std::byte{0});
+        const std::vector<std::byte> b1(8u * 256u * sizeof(uint16_t), std::byte{0});
+        const std::vector<safetensors::WriteTensor> tensors = {
+            {"engram.shard_0.weight", weights::Storage::bf16, {8, 256}, b0},
+            {"engram.shard_1.weight", weights::Storage::f16, {8, 256}, b1},
+        };
+        safetensors::write_file(mix_path, tensors);
+        const checkpoint::Bundle bundle(mix_path);
+        EngramParams ep = base;
+        ep.cfg.head_dim = 256;
+        ep.total_rows = 16;
+        const std::vector<std::string> shards = {"engram.shard_0.weight", "engram.shard_1.weight"};
+        EngramHostTable tbl;
+        SEPPIA_TEST_THROWS((void)tbl.load_from_shards(ep, bundle, shards, false),
+                           std::runtime_error);
+    }
+
+    auto write_engram_meta_gguf = [&](const fs::path& path, std::span<const int32_t> tmap,
+                                      std::optional<uint32_t> compressed_vocab) {
+        const std::array<uint64_t, 4> offs = {0u, 11u, 22u, 33u};
+        const std::array<uint64_t, 4> vocs = {11u, 11u, 11u, 11u};
+        test::GgufWriter w;
+        w.header(0, compressed_vocab.has_value() ? 7u : 6u);
+        w.kv_str("general.architecture", "deepseek41");
+        w.kv_u32("deepseek41.ple.ngram_size", 3u);
+        w.kv_u32("deepseek41.ple.heads_per_ngram", 2u);
+        w.kv_u64_array("deepseek41.ple.head_offsets", offs);
+        w.kv_u64_array("deepseek41.ple.head_vocab_sizes", vocs);
+        w.kv_i32_array("deepseek41.engram.token_map", tmap);
+        if (compressed_vocab.has_value()) {
+            w.kv_u32("deepseek41.engram.compressed_vocab_size", *compressed_vocab);
+        }
+        w.emit_tensors(32);
+        w.write_to(path);
+    };
+
+    const std::array<int32_t, 2> ok_tmap = {0, 1};
+    const std::array<int32_t, 2> max_tmap = {0, std::numeric_limits<int32_t>::max()};
+    const std::array<int32_t, 2> neg_tmap = {0, -1};
+    const std::array<std::tuple<const char*, std::span<const int32_t>, std::optional<uint32_t>>, 3>
+        bad_meta_cases{{
+            {"bad_compressed_vocab.gguf", ok_tmap,
+             static_cast<uint32_t>(std::numeric_limits<int32_t>::max())},
+            {"bad_token_map.gguf", max_tmap, std::nullopt},
+            {"neg_token_map.gguf", neg_tmap, std::nullopt},
+        }};
+    for (const auto& [fname, tmap, cv] : bad_meta_cases) {
+        const fs::path p = tmp.child(fname);
+        write_engram_meta_gguf(p, tmap, cv);
+        const checkpoint::Bundle bundle(p);
+        SEPPIA_TEST_THROWS((void)EngramParams::from_bundle(cfg, bundle), std::runtime_error);
     }
 }
 

@@ -2,10 +2,13 @@
 
 #include "core/check.h"
 #include "core/checkpoint.h"
+#include "core/convert.h"
 #include "core/gguf.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "models/common/nvfp4_reorder.h"
+#include "models/common/weight_layout.h"
 
 #include <nlohmann/json.hpp>
 
@@ -14,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -24,8 +28,35 @@
 namespace seppia::dflash2 {
 namespace {
 
+std::size_t ring_row_bytes(const Config& cfg) {
+    SEPPIA_CHECK(cfg.num_kv_heads > 0 && cfg.head_dim > 0 &&
+                     cfg.num_kv_heads <= std::numeric_limits<int>::max() / cfg.head_dim,
+                 "dflash2: invalid KV width");
+    return 2u * static_cast<std::size_t>(cfg.kv_dim()) * sizeof(uint16_t);
+}
+
+std::size_t with_checkpoint(std::size_t base, std::size_t ring_bytes) {
+    SEPPIA_CHECK(ring_bytes <= (std::numeric_limits<std::size_t>::max() - base) / 2u,
+                 "dflash2: KV checkpoint size overflow");
+    return base + 2u * ring_bytes;
+}
+
 bool is_dflash2_arch_name(std::string_view arch) noexcept {
     return arch.ends_with("DFlash2DraftModel") || arch.ends_with("DFlash2BeamDraftModel");
+}
+
+std::string extract_dflash2_arch_prefix(std::string_view arch) {
+    constexpr std::string_view k_sfxs[] = {"DFlash2BeamDraftModel", "DFlash2DraftModel"};
+    for (const std::string_view sfx : k_sfxs) {
+        if (arch.ends_with(sfx) && arch.size() > sfx.size()) {
+            return parse::ascii_lower(arch.substr(0, arch.size() - sfx.size()));
+        }
+    }
+    return {};
+}
+
+bool is_dflash_sidecar_gguf(std::string_view lower_filename) noexcept {
+    return lower_filename.starts_with("dflash") && lower_filename.ends_with(".gguf");
 }
 
 template <class T>
@@ -54,28 +85,70 @@ int Config::effective_ring_slots(int max_ctx_tokens, int full_ring_cap) const no
     return max_slots;
 }
 
-std::size_t Config::total_kv_ring_bytes(int max_ctx_tokens, int full_ring_cap) const noexcept {
-    const std::size_t row_bytes = static_cast<std::size_t>(kv_dim()) * sizeof(uint16_t);
+std::size_t Config::full_attention_ring_bytes_per_token() const {
+    const std::size_t row = ring_row_bytes(*this);
+    std::size_t bytes = 0;
+    for (int l = 0; l < num_layers; ++l) {
+        if (!is_sliding_layer(l)) bytes = with_checkpoint(bytes, row);
+    }
+    return bytes;
+}
+
+std::size_t Config::total_kv_ring_bytes(int max_ctx_tokens, int full_ring_cap,
+                                        std::span<int> slots,
+                                        std::span<RingOffsets> offsets) const {
+    SEPPIA_CHECK(slots.size() == offsets.size() &&
+                     (slots.empty() || slots.size() == static_cast<std::size_t>(num_layers)),
+                 "dflash2: KV ring layout extent mismatch");
+    const std::size_t row = ring_row_bytes(*this);
     std::size_t total = 0;
     for (int l = 0; l < num_layers; ++l) {
-        const std::size_t layer_bytes =
-            static_cast<std::size_t>(effective_ring_slots_for(l, max_ctx_tokens, full_ring_cap)) *
-            row_bytes;
-        total += 2u * layer_bytes;
+        const int count = effective_ring_slots_for(l, max_ctx_tokens, full_ring_cap);
+        SEPPIA_CHECK(count > 0 && static_cast<std::size_t>(count) <=
+                                      (std::numeric_limits<std::size_t>::max() - total) / row,
+                     "dflash2: KV ring size overflow");
+        const auto layer_bytes = static_cast<std::size_t>(count) * row;
+        if (!slots.empty()) {
+            const auto idx = static_cast<std::size_t>(l);
+            slots[idx] = count;
+            offsets[idx] = {total, total + layer_bytes / 2u};
+        }
+        total += layer_bytes;
     }
     return total;
+}
+
+draft::Placement resize_placement(const Config& cfg, draft::Placement choice, int max_ctx_tokens) {
+    SEPPIA_CHECK(max_ctx_tokens > 0 && choice.full_ring_cap >= 0,
+                 "dflash2: invalid placement context");
+    const auto old = with_checkpoint(0, choice.neural_slot_bytes);
+    const auto slot = cfg.total_kv_ring_bytes(max_ctx_tokens, choice.full_ring_cap);
+    SEPPIA_CHECK(old > 0 && slot > 0 && old <= choice.device_bytes &&
+                     choice.device_bytes <= choice.load_peak_bytes &&
+                     (choice.neural_slot_bytes % 256u) == 0 && (slot % 256u) == 0,
+                 "dflash2: invalid ring placement");
+    choice.device_bytes = with_checkpoint(choice.device_bytes - old, slot);
+    choice.load_peak_bytes = with_checkpoint(choice.load_peak_bytes - old, slot);
+    choice.neural_slot_bytes = slot;
+    return choice;
 }
 
 void Config::validate() const {
     SEPPIA_CHECK(hidden_size > 0 && (hidden_size % 8) == 0,
                  "dflash2: hidden_size must be positive and divisible by 8");
-    SEPPIA_CHECK(intermediate_size > 0, "dflash2: intermediate_size must be positive");
+    SEPPIA_CHECK(intermediate_size > 0 && intermediate_size <= std::numeric_limits<int>::max() / 2,
+                 "dflash2: invalid gated projection width");
     SEPPIA_CHECK(num_layers > 0, "dflash2: num_layers must be positive");
     SEPPIA_CHECK(num_attention_heads > 0 && num_kv_heads > 0 &&
                      (num_attention_heads % num_kv_heads) == 0,
                  "dflash2: invalid attention head counts");
     SEPPIA_CHECK(head_dim == 64 || head_dim == 128,
                  "dflash2: head_dim must be 64 or 128");
+    SEPPIA_CHECK(num_attention_heads + 2LL * num_kv_heads <=
+                     std::numeric_limits<int>::max() / head_dim,
+                 "dflash2: attention projection width overflow");
+    SEPPIA_CHECK(kv_dim() <= std::numeric_limits<int>::max() / (2 * k_max_batch_draft_rows),
+                 "dflash2: KV projection stride overflow");
     SEPPIA_CHECK(vocab_size > 0, "dflash2: vocab_size must be positive");
     SEPPIA_CHECK(block_size >= 2 && block_size <= k_max_block_size,
                  "dflash2: block_size out of supported range [2, 16]");
@@ -83,7 +156,10 @@ void Config::validate() const {
                  "dflash2: mask_token_id out of vocab range");
     SEPPIA_CHECK(rms_norm_eps > 0.0f, "dflash2: rms_norm_eps must be positive");
     SEPPIA_CHECK(rope_theta > 1.0f, "dflash2: rope_theta must be > 1");
-    SEPPIA_CHECK(!target_layer_ids.empty(), "dflash2: target_layer_ids must not be empty");
+    SEPPIA_CHECK(!target_layer_ids.empty() &&
+                     target_layer_ids.size() <= static_cast<std::size_t>(
+                         std::numeric_limits<int>::max() / hidden_size),
+                 "dflash2: invalid tap projection width");
     if (!layer_is_sliding.empty()) {
         SEPPIA_CHECK(static_cast<int>(layer_is_sliding.size()) == num_layers,
                      "dflash2: layer_types length must match num_hidden_layers");
@@ -103,6 +179,8 @@ void Config::validate() const {
                      "dflash2: conv_kernel_size exceeds max supported taps");
         SEPPIA_CHECK(conv_group_size > 0 && (hidden_size % conv_group_size) == 0,
                      "dflash2: conv_group_size must divide hidden_size");
+        SEPPIA_CHECK(conv_num_groups() <= std::numeric_limits<int>::max() / (2 * conv_kernel_size),
+                     "dflash2: convolution projection width overflow");
     }
     SEPPIA_CHECK(selector_rank > 0 && selector_rank <= k_max_selector_rank,
                  "dflash2: selector_rank out of supported range");
@@ -208,6 +286,27 @@ Config parse_config_json(std::string_view json_text) {
         }
     }
 
+    for (const nlohmann::json* obj : {&dc, &j}) {
+        for (const char* key : {"target_architecture", "target_model_type"}) {
+            if (obj->contains(key) && (*obj)[key].is_string()) {
+                cfg.target_architecture = parse::ascii_lower((*obj)[key].get<std::string>());
+                break;
+            }
+        }
+        if (!cfg.target_architecture.empty()) break;
+    }
+    if (cfg.target_architecture.empty() && j.contains("architectures") &&
+        j["architectures"].is_array()) {
+        for (const auto& a : j["architectures"]) {
+            if (!a.is_string()) continue;
+            std::string pfx = extract_dflash2_arch_prefix(a.get<std::string>());
+            if (!pfx.empty()) {
+                cfg.target_architecture = std::move(pfx);
+                break;
+            }
+        }
+    }
+
     cfg.validate();
     return cfg;
 }
@@ -271,10 +370,10 @@ Config parse_config_gguf(const gguf::File& file) {
         if (const auto* toks = file.kv_string_array("tokenizer.ggml.tokens")) {
             vocab = static_cast<int>(toks->size());
         } else if (const auto* pred = file.find("selector_predecessor.weight");
-                   pred != nullptr && pred->ne.size() == 2) {
+                   pred != nullptr && weights::squeeze_trailing_ones(pred->ne, 2).size() == 2) {
             vocab = static_cast<int>(pred->ne[1]);
         } else if (const auto* succ = file.find("selector_successor.weight");
-                   succ != nullptr && succ->ne.size() == 2) {
+                   succ != nullptr && weights::squeeze_trailing_ones(succ->ne, 2).size() == 2) {
             vocab = static_cast<int>(succ->ne[1]);
         }
     }
@@ -368,13 +467,20 @@ Config parse_config_gguf(const gguf::File& file) {
         }
     }
 
+    if (const auto ta = file.kv_string("dflash.target_architecture"); ta.has_value() && !ta->empty()) {
+        cfg.target_architecture = parse::ascii_lower(*ta);
+    } else if (const auto tm = file.kv_string("dflash.target_model_type");
+               tm.has_value() && !tm->empty()) {
+        cfg.target_architecture = parse::ascii_lower(*tm);
+    }
+
     cfg.validate();
     return cfg;
 }
 
 std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat weight_fmt,
                                         int max_ctx_tokens, bool host_codebooks, int full_ring_cap,
-                                        const WeightFormatSpec* format_spec) noexcept {
+                                        const WeightFormatSpec* format_spec) {
     auto mat_bytes = [](int rows, int cols, weights::DenseFormat fmt, int group_elems = 128) noexcept
         -> std::size_t {
         if (rows <= 0 || cols <= 0) return 0;
@@ -462,9 +568,69 @@ std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat 
     }
 
     if (max_ctx_tokens > 0) {
-        total += 2u * cfg.total_kv_ring_bytes(max_ctx_tokens, full_ring_cap);
+        return with_checkpoint(total, cfg.total_kv_ring_bytes(max_ctx_tokens, full_ring_cap));
     }
     return total;
+}
+
+void ShortlistTierPlan::fill_map(std::span<int32_t> map) const {
+    SEPPIA_CHECK(map.size() == map_elems, "dflash2: shortlist map extent mismatch");
+    for (int t = 0; t < count - 1; ++t) {
+        const int length = map_length(static_cast<std::size_t>(t));
+        const int hot = length - hot_slots();
+        const int prefix = hot - tail_count();
+        SEPPIA_CHECK(prefix > 0 && static_cast<std::size_t>(length) <= map.size(),
+                     "dflash2: invalid shortlist tier");
+        std::iota(map.data(), map.data() + prefix, 0);
+        std::iota(map.data() + prefix, map.data() + hot, total_strips - tail_count());
+        std::iota(map.data() + hot, map.data() + length, prefix);
+        map = map.subspan(static_cast<std::size_t>(length));
+    }
+    SEPPIA_CHECK(map.empty(), "dflash2: unused shortlist map capacity");
+}
+
+RuntimeFootprint estimate_dflash2_runtime_footprint(
+    const Config& cfg, weights::DenseFormat weight_fmt, ShortlistMode mode, int vocab_override,
+    int target_vocab, int max_ctx_tokens, int full_ring_cap) {
+    RuntimeFootprint out{};
+    if (cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 || cfg.num_layers <= 0) return out;
+
+    const int ctx = max_ctx_tokens > 0 ? max_ctx_tokens : k_min_full_ring_tokens;
+    out.neural_slot_bytes = cfg.total_kv_ring_bytes(ctx, full_ring_cap);
+    out.max_neural_slots = k_max_batch_draft_slots;
+    std::size_t total = estimate_dflash2_vram_bytes(cfg, weight_fmt, 0, false);
+
+    const std::size_t hidden = static_cast<std::size_t>(cfg.hidden_size);
+    const std::size_t inter = static_cast<std::size_t>(cfg.intermediate_size);
+    const std::size_t q_dim = static_cast<std::size_t>(cfg.q_dim());
+    const std::size_t kv_dim = static_cast<std::size_t>(cfg.kv_dim());
+    const std::size_t tap_cols = static_cast<std::size_t>(cfg.num_taps()) * hidden;
+    const std::size_t stage_rows =
+        static_cast<std::size_t>(std::max(cfg.block_size, k_max_batch_draft_rows));
+    const std::size_t commit_taps_stage_bytes =
+        math::align_up(stage_rows * tap_cols * sizeof(uint16_t), std::size_t{256});
+    const std::size_t ctx_kv_proj_bytes = math::align_up(
+        static_cast<std::size_t>(cfg.num_layers) * stage_rows * 2u * kv_dim * sizeof(uint16_t),
+        std::size_t{256});
+    constexpr std::size_t k_blas_ws = std::size_t{4} << 20;
+    const std::size_t commit_ws_est =
+        static_cast<std::size_t>(k_ctx_chunk_rows) *
+            (tap_cols + 4u * hidden + q_dim + 2u * kv_dim + 2u * inter) * sizeof(uint16_t) +
+        k_blas_ws;
+    const std::size_t topk_stage_bytes =
+        static_cast<std::size_t>(k_q6k_topk_max_blocks) * stage_rows *
+        static_cast<std::size_t>(std::max(1, cfg.selector_top_k)) *
+        (sizeof(float) + sizeof(int32_t));
+    const std::size_t draft_ws_est =
+        stage_rows * (4u * hidden + q_dim + 2u * kv_dim + 2u * inter) * sizeof(uint16_t) +
+        topk_stage_bytes + k_blas_ws;
+    total += commit_taps_stage_bytes + ctx_kv_proj_bytes + std::max(commit_ws_est, draft_ws_est);
+
+    const ShortlistTierPlan shortlist = plan_shortlist_tiers(
+        cfg.effective_vocab(target_vocab), cfg.selector_top_k, cfg.hidden_size, vocab_override, mode);
+    out.bytes = with_checkpoint(total + shortlist.map_bytes(), out.neural_slot_bytes);
+    out.headroom_bytes = shortlist.preferred().bytes;
+    return out;
 }
 
 Config load_config(const std::filesystem::path& checkpoint_path) {
@@ -555,17 +721,67 @@ CodebookLayout plan_codebook_layout(int rows, int cols, weights::DenseFormat fmt
     return out;
 }
 
-std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::path& model_path) {
+bool is_compatible(const Config& cfg, const ModelConfig& model_cfg,
+                   ArchMatcherFn arch_matcher) noexcept {
+    if (arch_matcher != nullptr && !cfg.target_architecture.empty()) {
+        if (!arch_matcher(cfg.target_architecture)) return false;
+    }
+    if (model_cfg.hidden > 0 && cfg.hidden_size != model_cfg.hidden) {
+        return false;
+    }
+    const int target_vocab = model_cfg.vocab_size;
+    const int target_embed_rows =
+        model_cfg.vocab_padded > 0 ? std::max(model_cfg.vocab_padded, target_vocab) : target_vocab;
+    if (target_vocab > 0) {
+        if (cfg.vocab_size < target_vocab) return false;
+        if (cfg.mask_token_id < 0 || cfg.mask_token_id >= target_embed_rows) return false;
+        if (cfg.valid_vocab_size > 0 && cfg.valid_vocab_size != target_vocab &&
+            cfg.valid_vocab_size != target_embed_rows) {
+            return false;
+        }
+        const int pad_slack = std::min(4096, target_embed_rows / 32);
+        if (cfg.vocab_size > target_embed_rows + pad_slack) return false;
+    }
+    if (model_cfg.num_layers > 0) {
+        const int target_layers = model_cfg.num_layers;
+        const int target_visits = model_cfg.effective_visits();
+        if (cfg.num_target_layers > 0 && cfg.num_target_layers != target_layers &&
+            cfg.num_target_layers != target_visits) {
+            return false;
+        }
+        const int max_tap_id =
+            (target_visits > target_layers) ? target_visits : (target_layers - 1);
+        for (const int lid : cfg.target_layer_ids) {
+            if (lid < 0 || lid > max_tap_id) return false;
+        }
+    }
+    return true;
+}
+
+std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::path& model_path,
+                                                         const ModelConfig* model_cfg,
+                                                         ArchMatcherFn arch_matcher) {
     namespace fs = std::filesystem;
     if (model_path.empty()) return std::nullopt;
-    std::error_code ec;
-    const fs::path abs = fs::absolute(model_path, ec).lexically_normal();
-    const bool is_file = fs::is_regular_file(abs, ec);
-    fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
-    if (dir.filename().empty()) dir = dir.parent_path();
+    const checkpoint::SidecarSearchDirs dirs = checkpoint::sidecar_search_dirs(model_path);
+    const fs::path& dir = dirs.primary_dir;
+    if (dir.empty()) return std::nullopt;
+    const fs::path& parent = dirs.parent_dir;
+    const bool is_file = !dirs.model_file.empty();
     const std::string dir_stem = parse::ascii_lower(os::path_utf8(dir.filename()));
-    const std::string file_stem = is_file ? parse::ascii_lower(os::path_utf8(abs.stem())) : dir_stem;
-    const fs::path parent = dir.parent_path();
+    const std::string file_stem =
+        is_file ? parse::ascii_lower(os::path_utf8(dirs.model_file.stem())) : dir_stem;
+
+    auto accept_candidate = [&](const fs::path& cand) -> bool {
+        if (!is_dflash2_checkpoint(cand)) return false;
+        if (model_cfg == nullptr) return true;
+        try {
+            const Config dcfg = load_config(cand);
+            return is_compatible(dcfg, *model_cfg, arch_matcher);
+        } catch (...) {
+            return false;
+        }
+    };
 
     std::vector<std::pair<fs::path, std::string>> wanted_dirs;
     wanted_dirs.reserve(10);
@@ -585,49 +801,30 @@ std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::
     }
     wanted_dirs.emplace_back(parent, "dflash2");
 
+    std::error_code ec;
     for (const auto& [root, name] : wanted_dirs) {
         if (root.empty() || name.empty()) continue;
         for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-            if (!it->is_directory(ec)) continue;
+            std::error_code d_ec;
+            if (!it->is_directory(d_ec) || d_ec) continue;
             if (parse::ascii_lower(os::path_utf8(it->path().filename())) != name) continue;
-            if (is_dflash2_checkpoint(it->path())) return it->path();
+            if (accept_candidate(it->path())) return it->path();
         }
         ec.clear();
     }
 
-    auto scan_gguf_root = [&](const fs::path& root) -> std::optional<fs::path> {
-        if (root.empty()) return std::nullopt;
-        const std::string exact_file = "dflash-" + file_stem + ".gguf";
-        const std::string exact_dir = "dflash-" + dir_stem + ".gguf";
-        std::vector<fs::path> exact_hits;
-        std::vector<fs::path> prefix_hits;
-        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-            if (!it->is_regular_file(ec)) continue;
-            if (is_file && it->path() == abs) continue;
-            const std::string fname = parse::ascii_lower(os::path_utf8(it->path().filename()));
-            if (!fname.starts_with("dflash-") || !fname.ends_with(".gguf")) continue;
-            if (fname == exact_file || fname == exact_dir) {
-                exact_hits.push_back(it->path());
-            } else {
-                prefix_hits.push_back(it->path());
-            }
-        }
-        ec.clear();
-        auto cmp = [](const fs::path& a, const fs::path& b) {
-            return os::path_utf8(a) < os::path_utf8(b);
-        };
-        std::sort(exact_hits.begin(), exact_hits.end(), cmp);
-        std::sort(prefix_hits.begin(), prefix_hits.end(), cmp);
-        for (const fs::path& p : exact_hits) {
-            if (is_dflash2_checkpoint(p)) return p;
-        }
-        for (const fs::path& p : prefix_hits) {
-            if (is_dflash2_checkpoint(p)) return p;
-        }
-        return std::nullopt;
-    };
-
-    if (auto hit = scan_gguf_root(dir)) return hit;
+    const std::string exact_file = "dflash-" + file_stem + ".gguf";
+    const std::string exact_dir = "dflash-" + dir_stem + ".gguf";
+    const std::vector<fs::path> gguf_cands =
+        checkpoint::discover_sidecar_ggufs(model_path, &is_dflash_sidecar_gguf, true);
+    for (const fs::path& p : gguf_cands) {
+        const std::string fname = parse::ascii_lower(os::path_utf8(p.filename()));
+        if ((fname == exact_file || fname == exact_dir) && accept_candidate(p)) return p;
+    }
+    for (const fs::path& p : gguf_cands) {
+        const std::string fname = parse::ascii_lower(os::path_utf8(p.filename()));
+        if (fname != exact_file && fname != exact_dir && accept_candidate(p)) return p;
+    }
     return std::nullopt;
 }
 
@@ -705,6 +902,85 @@ TreeSuffixPlan plan_tree_suffix(const draft::SuffixIndex& suffix, int tree_wide_
         }
     }
     return plan;
+}
+
+namespace {
+
+std::optional<std::string> gguf_name_for_logical(std::string_view name) {
+    if (name == "fc.weight") return std::string("fc.weight");
+    if (name == "hidden_norm.weight") return std::string("enc.output_norm.weight");
+    if (name == "norm.weight") return std::string("output_norm.weight");
+    if (name == "candidate_selector.hidden_projection.weight") {
+        return std::string("selector_hidden.weight");
+    }
+    if (name == "candidate_selector.predecessor_codebook") {
+        return std::string("selector_predecessor.weight");
+    }
+    if (name == "candidate_selector.successor_codebook") {
+        return std::string("selector_successor.weight");
+    }
+    constexpr std::string_view k_layers_pfx = "layers.";
+    if (!name.starts_with(k_layers_pfx)) return std::nullopt;
+    const std::size_t dot = name.find('.', k_layers_pfx.size());
+    if (dot == std::string_view::npos) return std::nullopt;
+    const std::string_view layer_idx = name.substr(k_layers_pfx.size(), dot - k_layers_pfx.size());
+    const std::string_view field = name.substr(dot + 1);
+    const std::string pfx = "blk." + std::string(layer_idx) + ".";
+    if (field == "input_layernorm.weight") return pfx + "attn_norm.weight";
+    if (field == "post_attention_layernorm.weight") return pfx + "ffn_norm.weight";
+    if (field == "self_attn.q_norm.weight") return pfx + "attn_q_norm.weight";
+    if (field == "self_attn.k_norm.weight") return pfx + "attn_k_norm.weight";
+    if (field == "self_attn.q_proj.weight") return pfx + "attn_q.weight";
+    if (field == "self_attn.k_proj.weight") return pfx + "attn_k.weight";
+    if (field == "self_attn.v_proj.weight") return pfx + "attn_v.weight";
+    if (field == "self_attn.o_proj.weight") return pfx + "attn_output.weight";
+    if (field == "mlp.gate_proj.weight") return pfx + "ffn_gate.weight";
+    if (field == "mlp.up_proj.weight") return pfx + "ffn_up.weight";
+    if (field == "mlp.down_proj.weight") return pfx + "ffn_down.weight";
+    if (field == "attention_conv.base_kernel") return pfx + "attn_conv_base";
+    if (field == "attention_conv.kernel_projection.weight") return pfx + "attn_conv_proj.weight";
+    if (field == "mlp_conv.base_kernel") return pfx + "ffn_conv_base";
+    if (field == "mlp_conv.kernel_projection.weight") return pfx + "ffn_conv_proj.weight";
+    return std::nullopt;
+}
+
+}  // namespace
+
+const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle, std::string_view name) {
+    if (const auto* t = bundle.find(name)) return t;
+    const std::string prefixed = std::string("model.") + std::string(name);
+    if (const auto* t = bundle.find(prefixed)) return t;
+    if (name == "fc.weight") {
+        if (const auto* t = bundle.find("encoder.fc.weight")) return t;
+    } else if (name == "hidden_norm.weight") {
+        if (const auto* t = bundle.find("encoder.output_norm_enc.weight")) return t;
+    }
+    if (const auto gname = gguf_name_for_logical(name); gname.has_value()) {
+        if (const auto* t = bundle.find(*gname)) return t;
+    }
+    return nullptr;
+}
+
+const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,
+                                             std::string_view name) {
+    if (const auto* t = find_tensor(bundle, name)) return *t;
+    throw std::runtime_error("dflash2: missing required tensor " + std::string(name));
+}
+
+void check_tensor_shape(const checkpoint::TensorInfo& info, std::initializer_list<int64_t> want) {
+    const std::span<const int64_t> shape = model::effective_tensor_shape(info, want.size());
+    SEPPIA_CHECK(shape.size() == want.size(),
+                 "dflash2: tensor rank mismatch for " + info.name);
+    SEPPIA_CHECK(model::tensor_shape_matches(info, want),
+                 "dflash2: tensor shape mismatch for " + info.name);
+}
+
+void read_tensor_bf16_into(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t,
+                           uint16_t* dst, std::size_t expect_elems) {
+    SEPPIA_CHECK(dst != nullptr || expect_elems == 0, "dflash2: null bf16 destination");
+    const std::vector<float> vals = model::read_tensor_f32(bundle, t);
+    SEPPIA_CHECK(vals.size() == expect_elems, "dflash2: float element count mismatch");
+    for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
 }
 
 }

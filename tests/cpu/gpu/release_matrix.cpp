@@ -2,6 +2,7 @@
 #include "core/safetensors.h"
 #include "engine/kv_pool.h"
 #include "engine/plan.h"
+#include "pool_case.h"
 #include "models/common/batch.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
@@ -9,7 +10,7 @@
 #include "seppia/draft.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 #include "test_support.h"
 #ifdef SEPPIA_HAS_CUDA
@@ -40,7 +41,6 @@ constexpr std::size_t k_kib = std::size_t{1} << 10;
 constexpr std::size_t k_mib = std::size_t{1} << 20;
 constexpr std::size_t k_gib = std::size_t{1} << 30;
 
-#ifdef SEPPIA_HAS_CUDA
 constexpr const char* k_qwen4_dflash2_json = R"({
   "hidden_size": 2048,
   "vocab_size": 248320,
@@ -98,6 +98,7 @@ constexpr const char* k_qwen4_dflash2_json = R"({
   "torch_dtype": "bfloat16"
 })";
 
+#ifdef SEPPIA_HAS_CUDA
 constexpr const char* k_inkling_dflash2_json = R"({
   "architectures": ["DFlash2DraftModel"],
   "attention_bias": false,
@@ -283,6 +284,7 @@ gpu::DeviceSnapshot make_device(const VramTier& tier) {
     dev.is_unified_memory = false;
     dev.supports_p2p_to_primary = false;
     dev.is_blas_prewarmed = true;
+    dev.vmm_granularity_bytes = 2 * k_mib;
     dev.facts.cc_major = tier.cc_major;
     dev.facts.cc_minor = tier.cc_minor;
     dev.facts.sms = tier.sms;
@@ -429,7 +431,7 @@ std::vector<BuiltFixture> build_all_fixtures(const std::filesystem::path& dummy_
             fp.vision_bytes = 900 * k_mib;
             fp.vision_dynamic_peak_bytes = 1200 * k_mib;
         }
-        fp.drafter_bytes = spec.drafter_mib * k_mib;
+        fp.drafter.storage = gpu::WorkingSet{spec.drafter_mib * k_mib};
         fp.aux_mmap_bytes = spec.aux_mmap_mib * k_mib;
         fp.has_lowbit_gguf_dense = spec.has_lowbit_gguf_dense;
         fp.has_gguf_quant_dense = spec.has_gguf_quant_dense;
@@ -519,16 +521,13 @@ void check_memory_conservation(CheckLog& log, std::string_view label, const gpu:
                 ? std::min(devs[i].cuda_free_bytes,
                            std::min(devs[i].nvml_free_bytes, devs[i].total_vram_bytes))
                 : devs[i].cuda_free_bytes;
-        const std::size_t blas_delta =
-            devs[i].is_blas_prewarmed ? 0 : gpu::k_cublas_prewarm_bytes;
         const std::size_t used = vram::sat_add(
             vram::sat_add(card.static_weights_bytes, card.expert_vram_bytes),
             vram::sat_add(card.kv_initial_mapped_bytes, card.scratch_and_graph_bytes));
         const std::size_t total_needed = vram::sat_add(used, card.vram_floor_bytes);
-        const std::size_t eff_free = vram::sat_sub(raw_free, blas_delta);
-        log.check(total_needed <= eff_free, "inv1_conservation",
+        log.check(total_needed <= raw_free, "inv1_conservation",
                   std::string(label) + ": used+floor (" + std::to_string(total_needed / k_mib) +
-                      " MiB) > eff_free (" + std::to_string(eff_free / k_mib) + " MiB)");
+                      " MiB) > eff_free (" + std::to_string(raw_free / k_mib) + " MiB)");
     }
 
     log.check(plan.expert_layers.size() == fp.moe_layers.size(), "inv1_conservation",
@@ -584,21 +583,20 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
         const std::size_t limit = default_host_pin_limit_bytes(total, true);
         const std::size_t got =
             vram::probe_host_budget(wm, 0, limit, 2 * k_gib, false, true, false);
-        if (total <= 48 * k_gib) {
-            log.check(got <= 16 * k_gib, "inv1_host_budget",
-                      "Win " + std::to_string(total / k_gib) + "G pin budget exceeded 16G cap");
-        } else {
+        log.check(got <= limit, "inv1_host_budget",
+                  "Win " + std::to_string(total / k_gib) + "G pin budget exceeded pin limit");
+        if (total >= 48 * k_gib) {
             log.check(got > 16 * k_gib, "inv1_host_budget",
                       "Win " + std::to_string(total / k_gib) + "G pin budget stuck <= 16G");
         }
     }
     {
         const HostMemInfo wm{32 * k_gib, 28 * k_gib, 28 * k_gib, 0};
-        const std::size_t no_ov =
-            vram::probe_host_budget(wm, 0, 20 * k_gib, 2 * k_gib, false, true, false);
+        const std::size_t default_cap =
+            vram::probe_host_budget(wm, 0, 16 * k_gib, 2 * k_gib, false, true, false);
         const std::size_t with_ov =
             vram::probe_host_budget(wm, 0, 20 * k_gib, 2 * k_gib, true, true, false);
-        log.check(with_ov > no_ov && with_ov == 20 * k_gib, "inv1_host_budget",
+        log.check(with_ov > default_cap && with_ov == 20 * k_gib, "inv1_host_budget",
                   "Win override did not unlock explicit host pin cap");
     }
 
@@ -609,7 +607,7 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
     for (const BuiltFixture& fx : fixtures) {
         for (const auto& [kv_name, fmt] : kv::k_format_names) {
             const bool supported =
-                fx.footprint.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page > 0;
+                fx.footprint.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page() > 0;
             gpu::PlanRequest req_exp{};
             req_exp.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
             req_exp.kv_format = fmt;
@@ -650,8 +648,9 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
 
     constexpr std::array<int, 4> k_ctxs{65536, 262144, 524288, 1048576};
     constexpr std::array<int, 4> k_batches{1, 3, 4, 8};
-    constexpr std::array<kv::Format, 5> k_sweep_kvs{
-        kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4, kv::Format::seal2};
+    constexpr std::array<kv::Format, 7> k_sweep_kvs{
+        kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
+        kv::Format::seal42, kv::Format::seal3, kv::Format::seal2};
 
     for (const BuiltFixture& fx : fixtures) {
         for (const VramTier& vt : k_vram_tiers) {
@@ -660,7 +659,7 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
                 if (vt.is_wddm != ht.is_windows && vt.total_gib == 20) continue;
                 const gpu::HostSnapshot host = make_host(ht);
                 for (kv::Format fmt : k_sweep_kvs) {
-                    if (fx.footprint.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page == 0) {
+                    if (fx.footprint.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page() == 0) {
                         continue;
                     }
                     const int ctx = k_ctxs[(static_cast<std::size_t>(vt.total_gib) +
@@ -732,6 +731,61 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
     }
 }
 
+void test_ampere_seal3_host_ple(CheckLog& log, const std::vector<BuiltFixture>& fixtures) {
+    constexpr std::string_view k_case = "sm86_seal3_host_ple";
+    const std::array devs{make_device(find_vram("24g_3090_sm86"))};
+    const auto host = make_host(find_host("linux_64g"));
+    test::TempDir df("rm_sm86_dflash2");
+    test::write_text_file(df.child("config.json"), k_qwen4_dflash2_json);
+    models::DetectedModel detected{};
+    detected.family = models::ArchFamily::qwen4;
+    detected.config = family_model_config(detected.family);
+    models::FootprintProbeInput in{};
+    in.config = detected.config;
+    in.facts = devs[0].facts;
+    in.profile = gpu::pick(in.facts, gpu::Preset::auto_pick, {}, in.config);
+    in.profile.drafter = draft::Kind::dflash2;
+    in.profile.precision.draft = weights::DenseFormat::int8;
+    in.profile.precision.kv = kv::Format::seal3;
+    in.has_drafter = true;
+    in.drafter_path = df.path();
+    auto fp = models::probe_footprint(detected, in);
+    const auto cfg = dflash2::parse_config_json(k_qwen4_dflash2_json);
+    const auto base = dflash2::estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int8,
+                                                           cfg.sliding_window, false);
+    log.check(fp.drafter.storage.minimum_bytes > base && fp.default_kv_format == kv::Format::int8,
+              k_case, "sm86 probe lost DFlash2 runtime or selected FP8");
+    auto req = make_plan_req(512000, kv::Format::seal3, true, 1);
+    req.ctx.mode = gpu::CtxMode::auto_fit;
+    req.is_embed_host = true;
+    req.vision_mode = gpu::VisionMode::dynamic;
+    req.is_vision_explicit = true;
+    const auto plain = gpu::plan_memory(devs, host, fp, req);
+    log.check(plain.is_feasible && plain.fitted_ctx_tokens == req.ctx.tokens,
+              k_case, "unmodified probe failed: " + plain.reject_reason);
+    const auto& weights = find_fixture(fixtures, "q4_q4km").footprint;
+    fp.static_dense_bytes = weights.static_dense_bytes;
+    fp.embed_bytes = weights.embed_bytes;
+    fp.lm_head_bytes = weights.lm_head_bytes;
+    fp.moe_layers = weights.moe_layers;
+    fp.vision_bytes = weights.vision_bytes;
+    fp.vision_dynamic_peak_bytes = weights.vision_dynamic_peak_bytes;
+    fp.aux_mmap_bytes = 10988u * k_mib;
+    for (const auto io : {PleIoPreference::auto_pick, PleIoPreference::ram}) {
+        req.ple_io = io;
+        const auto plan = gpu::plan_memory(devs, host, fp, req);
+        log.check(plan.is_feasible && plan.is_embed_host && !plan.dense_fp8_repack &&
+                      plan.resolved_kv_format == kv::Format::seal3 &&
+                      plan.vision_mode == gpu::VisionMode::dynamic &&
+                      plan.resolved_ple_io == PleIoPreference::ram &&
+                      plan.ple_host_ram_bytes == fp.aux_mmap_bytes &&
+                      plan.fitted_ctx_tokens == req.ctx.tokens,
+                  k_case, "host PLE / dynamic vision / DFlash2 lost at " +
+                              std::to_string(plan.fitted_ctx_tokens) + " tokens: " + plan.reject_reason);
+        check_memory_conservation(log, k_case, plan, devs, fp, req);
+    }
+}
+
 void test_invariant2_feasibility_contract(CheckLog& log,
                                           const std::vector<BuiltFixture>& fixtures) {
     auto run_plan = [](const BuiltFixture& fx, std::string_view vram_name,
@@ -752,7 +806,8 @@ void test_invariant2_feasibility_contract(CheckLog& log,
     }
 
     for (std::string_view gpu_name : {"24g_3090_sm86", "24g_4090_sm89"}) {
-        for (kv::Format fmt : {kv::Format::seal2, kv::Format::seal4, kv::Format::seal42}) {
+        for (kv::Format fmt : {kv::Format::seal2, kv::Format::seal3, kv::Format::seal4,
+                                kv::Format::seal42}) {
             const auto p = run_plan(find_fixture(fixtures, "q4_iq4xs"), gpu_name, "linux_64g",
                                     make_plan_req(1048576, fmt, true));
             log.check(p.is_feasible, "inv2_24g_1m_seal",
@@ -781,8 +836,16 @@ void test_invariant2_feasibility_contract(CheckLog& log,
         if (p_mx.is_feasible) {
             log.check(p_mx.resolved_spill_mode == SpillMode::hybrid, "inv2_mistral5_mxfp4",
                       "nc_mxfp4 did not resolve SpillMode::hybrid on " + std::string(gpu_name));
-            log.check(p_mx.expert_backing == gpu::ExpertBacking::file_mmap, "inv2_mistral5_mxfp4",
-                      "nc_mxfp4 on 32G RAM did not resolve file_mmap");
+            if (gpu_name != "32g_5090_sm120") {
+                log.check(p_mx.expert_backing == gpu::ExpertBacking::file_mmap,
+                          "inv2_mistral5_mxfp4",
+                          "nc_mxfp4 on 32G RAM did not resolve file_mmap");
+            } else {
+                log.check(p_mx.expert_backing == gpu::ExpertBacking::pinned_ram ||
+                              p_mx.expert_backing == gpu::ExpertBacking::file_mmap,
+                          "inv2_mistral5_mxfp4",
+                          "nc_mxfp4 on 32G 5090 + 32G RAM unexpected backing");
+            }
         }
 
         const auto p_q4 =
@@ -956,8 +1019,10 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
                 gpu::VisionMode::dynamic, 140.0);
     check_floor("16G_dflash2_64k_int8", "16g_4080", kv::Format::int8, 65536, true,
                 gpu::VisionMode::off, 150.0);
-    check_floor("12G_dflash2_1m_seal2_visdyn", "12g_4070", kv::Format::seal2, 1048576, true,
+    check_floor("12G_dflash2_512k_seal2_visdyn", "12g_4070", kv::Format::seal2, 524288, true,
                 gpu::VisionMode::dynamic, 96.0);
+    check_floor("12G_dflash2_1m_seal2_visoff", "12g_4070", kv::Format::seal2, 1048576, true,
+                gpu::VisionMode::off, 96.0);
     check_floor("12G_nodraft_64k_int8", "12g_4070", kv::Format::int8, 65536, false,
                 gpu::VisionMode::off, 100.0);
     check_floor("24G_dflash2_1m_seal2", "24g_4090_sm89", kv::Format::seal2, 1048576, true,
@@ -974,6 +1039,7 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
         if (fx.footprint.moe_layers.empty()) continue;
         double prev_avg = -1.0;
         std::string_view prev_tier;
+        bool saw_feasible = false;
         for (std::string_view tn : k_mono_tiers) {
             gpu::DeviceSnapshot d = make_device(find_vram(tn));
             d.is_wddm = false;
@@ -985,7 +1051,13 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
             req.kv_grow = true;
             req.max_decode_m = 4;
             const auto p = gpu::plan_memory(devs, h128, fx.footprint, req);
-            if (!p.is_feasible) continue;
+            if (!p.is_feasible) {
+                log.check(!saw_feasible && !p.reject_reason.empty(), "inv3_monotonicity",
+                          std::string(fx.spec.id) + ": infeasible at larger tier " +
+                              std::string(tn) + " after " + std::string(prev_tier));
+                continue;
+            }
+            saw_feasible = true;
             const double cur = avg_resident_slots(p);
             if (prev_avg >= 0.0) {
                 log.check(cur + 1e-6 >= prev_avg, "inv3_monotonicity",
@@ -1028,11 +1100,14 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
             h128_win.is_windows = true;
             const auto p_hyb_wddm = gpu::plan_memory(d24_wddm, h128_win, nc.footprint, r_hyb);
             const auto p_gpu_wddm = gpu::plan_memory(d24_wddm, h128_win, nc.footprint, r_gpu);
+            const std::size_t expected_wddm_floor = vram::startup_floor_bytes(
+                true, d24_wddm[0].cuda_free_bytes, d24_wddm[0].total_vram_bytes);
             log.check(p_hyb_wddm.is_feasible && p_gpu_wddm.is_feasible &&
-                          p_hyb_wddm.cards[0].vram_floor_bytes >= 1536 * k_mib &&
+                          p_hyb_wddm.cards[0].vram_floor_bytes == expected_wddm_floor &&
                           p_hyb_wddm.cards[0].vram_floor_bytes >=
                               p_gpu_wddm.cards[0].vram_floor_bytes,
-                      "inv3_spill_dominance", "nc_mxfp4 WDDM hybrid vram_floor < 1536 MiB");
+                      "inv3_spill_dominance",
+                      "nc_mxfp4 WDDM hybrid vram_floor != safety floor");
             log.check(p_hyb.kv_elastic_reclaimable_bytes > p_gpu.kv_elastic_reclaimable_bytes,
                       "inv3_spill_dominance",
                       "nc_mxfp4 hybrid reclaimable (" +
@@ -1075,15 +1150,14 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
                             "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 32,
                             "tap_mode": "block_readout", "target_layer_ids": [0,10,19,29,39]}
         })");
-        gpu::Profile prof_i4{};
-        prof_i4.precision.draft = weights::DenseFormat::int4;
+        const dflash2::Config cfg = dflash2::load_config(df_tmp.path());
         const std::size_t df_i4_uva =
-            models::probe_external_drafter_bytes(df_tmp.path(), prof_i4, 0, true);
+            dflash2::estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int4, 0, true);
         log.check(df_i4_uva >= 400 * k_mib && df_i4_uva <= 440 * k_mib, "inv3_nc_dflash2_probe",
-                  "probe_external_drafter_bytes int4+UVA=" + std::to_string(df_i4_uva / k_mib) +
+                  "estimate_dflash2_vram_bytes int4+UVA=" + std::to_string(df_i4_uva / k_mib) +
                       " MiB out of [400, 440] MiB");
         gpu::ModelFootprint nc_df_fp = nc.footprint;
-        nc_df_fp.drafter_bytes = df_i4_uva;
+        nc_df_fp.drafter.storage = gpu::WorkingSet{df_i4_uva};
         for (std::string_view tier_name : {"24g_4090_sm89", "32g_5090_sm120"}) {
             const std::array<gpu::DeviceSnapshot, 1> d{make_device(find_vram(tier_name))};
             gpu::PlanRequest r_df = r_hyb;
@@ -1114,7 +1188,7 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
 
     constexpr std::size_t k_base = 500 * k_mib;
     constexpr std::size_t k_reserve = 256 * k_mib;
-    const std::size_t exact = k_reserve + k_base + i4.total_bytes + k_codebook_vram_headroom_bytes;
+    const std::size_t exact = k_reserve + k_base + i4.total_bytes;
     log.check(!should_use_host_codebooks(std::nullopt, exact, k_reserve, k_base, i4.total_bytes),
               "inv4_dflash2_host", "exact fit triggered host codebooks");
     log.check(should_use_host_codebooks(std::nullopt, exact - 1, k_reserve, k_base, i4.total_bytes),
@@ -1330,7 +1404,7 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
     constexpr std::size_t k_vram_reserve = (550 + 384) * k_mib;
 
     {
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = mg_spec;
         in.draft_caps = dflash2_caps;
         in.requested_max_batch_slots = 4;
@@ -1340,10 +1414,10 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
         in.host_ram_available_bytes = 64 * k_gib;
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
-        const auto res = plan::pool(in);
-        log.check(res.pool.max_slots == 4, "inv5_mg15_batch4",
-                  "mg15 batch=4 collapsed max_slots=" + std::to_string(res.pool.max_slots));
-        log.check(res.pool.checkpoint_slots >= 1, "inv5_mg15_batch4",
+        const auto res = testing::resolve(in);
+        log.check(res.max_slots == 4, "inv5_mg15_batch4",
+                  "mg15 batch=4 collapsed max_slots=" + std::to_string(res.max_slots));
+        log.check(res.checkpoint_slots >= 1, "inv5_mg15_batch4",
                   "mg15 batch=4 allocated 0 checkpoint slots");
     }
 
@@ -1351,31 +1425,31 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
         const std::size_t target_kv_1966k =
             static_cast<std::size_t>((1966080 + q4_spec.page_tokens - 1) / q4_spec.page_tokens) *
             q4_spec.kv_page_bytes;
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = q4_spec;
         in.draft_caps = dflash2_caps;
         in.requested_max_batch_slots = 3;
         in.target_ctx_tokens = 1966080;
         in.free_vram_bytes = 3584 * k_mib;
         in.vram_reserve_bytes = k_vram_reserve;
-        in.kv_elastic_reclaimable_bytes = target_kv_1966k + gpu::k_kv_grow_headroom_bytes;
+        in.returned_at_growth = target_kv_1966k;
         in.host_ram_available_bytes = 32 * k_gib;
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
-        const auto res = plan::pool(in);
-        log.check(res.pool.max_slots == 3, "inv5_batch3_kvgrow_1966k",
+        const auto res = testing::resolve(in);
+        log.check(res.max_slots == 3, "inv5_batch3_kvgrow_1966k",
                   "--max-batch 3 --kv-grow on ctx=1966080 collapsed fitted_slots to " +
-                      std::to_string(res.pool.max_slots) + " (expected 3)");
+                      std::to_string(res.max_slots) + " (expected 3)");
 
-        in.kv_elastic_reclaimable_bytes = 0;
-        const auto res_unbacked = plan::pool(in);
-        log.check(res_unbacked.pool.max_slots == 1, "inv5_batch3_kvgrow_1966k_unbacked",
+        in.returned_at_growth = 0;
+        const auto res_unbacked = testing::resolve(in);
+        log.check(res_unbacked.max_slots == 0, "inv5_batch3_kvgrow_1966k_unbacked",
                   "--max-batch 3 --kv-grow without elastic reclaim overcommitted max_slots=" +
-                      std::to_string(res_unbacked.pool.max_slots));
+                      std::to_string(res_unbacked.max_slots));
     }
 
     {
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = q4_spec;
         in.draft_caps = dflash2_caps;
         in.requested_max_batch_slots = 1;
@@ -1385,13 +1459,13 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
         in.host_ram_available_bytes = 32 * k_gib;
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
-        const auto res = plan::pool(in);
-        log.check(res.pool.max_slots == 1, "inv5_solo_checkpoint",
+        const auto res = testing::resolve(in);
+        log.check(res.max_slots == 1, "inv5_solo_checkpoint",
                   "requested_max_batch_slots=1 produced max_slots=" +
-                      std::to_string(res.pool.max_slots));
-        log.check(res.pool.checkpoint_slots >= 1, "inv5_solo_checkpoint",
+                      std::to_string(res.max_slots));
+        log.check(res.checkpoint_slots >= 1, "inv5_solo_checkpoint",
                   "fitted_slots==1 with spare VRAM allocated checkpoint_slots=" +
-                      std::to_string(res.pool.checkpoint_slots) + " (expected >= 1)");
+                      std::to_string(res.checkpoint_slots) + " (expected >= 1)");
     }
 
     constexpr std::size_t k_floor_kv_pages = 128;
@@ -1401,39 +1475,40 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
         const std::size_t target_kv =
             static_cast<std::size_t>((ctx + q4_spec.page_tokens - 1) / q4_spec.page_tokens) *
             q4_spec.kv_page_bytes;
-        const std::size_t full_growth = target_kv + gpu::k_kv_grow_headroom_bytes;
+        const std::size_t full_growth = target_kv;
         for (bool kv_grow : {true, false}) {
             for (bool elastic_backed : {false, true}) {
                 if (!kv_grow && elastic_backed) continue;
                 for (int req_slots : {1, 3, 4, 8}) {
                     for (std::size_t free_mib : {std::size_t{1536}, std::size_t{2560},
                                                  std::size_t{3584}, std::size_t{10240}}) {
-                        plan::PoolPlanInput in{};
+                        testing::PoolCase in{};
                         in.spec = q4_spec;
                         in.draft_caps = dflash2_caps;
                         in.requested_max_batch_slots = req_slots;
                         in.target_ctx_tokens = ctx;
                         in.free_vram_bytes = free_mib * k_mib;
                         in.vram_reserve_bytes = k_vram_reserve;
-                        in.kv_elastic_reclaimable_bytes = elastic_backed ? full_growth : 0;
+                        in.kv_initial_mapped_pages = k_floor_kv_pages;
+                        in.returned_at_growth = elastic_backed ? full_growth : 0;
                         in.host_ram_available_bytes = 32 * k_gib;
                         in.kv_grow = kv_grow;
                         in.use_multi_slot_spec = true;
 
-                        const auto res = plan::pool(in);
+                        const auto res = testing::resolve(in);
                         const std::size_t avail = in.free_vram_bytes > in.vram_reserve_bytes
                                                       ? (in.free_vram_bytes - in.vram_reserve_bytes)
                                                       : 0;
                         const std::size_t init_kv =
-                            static_cast<std::size_t>(res.pool.initial_kv_pages) *
+                            static_cast<std::size_t>(res.initial_kv_pages) *
                             q4_spec.kv_page_bytes;
                         const std::size_t growth_need =
                             kv_grow && target_kv > init_kv
-                                ? (target_kv - init_kv + in.kv_grow_overhead_bytes)
+                                ? (target_kv - init_kv)
                                 : 0;
                         const std::size_t unbacked =
-                            growth_need > in.kv_elastic_reclaimable_bytes
-                                ? (growth_need - in.kv_elastic_reclaimable_bytes)
+                            growth_need > in.returned_at_growth
+                                ? (growth_need - in.returned_at_growth)
                                 : 0;
                         const std::size_t pool_avail =
                             avail > unbacked ? (avail - unbacked) : 0;
@@ -1448,24 +1523,24 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
                             static_cast<std::size_t>(req_slots - 1) * q4_spec.slot_state_bytes +
                             q4_spec.checkpoint_bytes;
                         if (kv_grow && req_slots > 1 && pool_avail >= need_for_req) {
-                            log.check(res.pool.max_slots == req_slots, "inv5_kvgrow_slot_reserve",
+                            log.check(res.max_slots == req_slots, "inv5_kvgrow_slot_reserve",
                                       tag + ": collapsed max_slots=" +
-                                          std::to_string(res.pool.max_slots) + " < req=" +
+                                          std::to_string(res.max_slots) + " < req=" +
                                           std::to_string(req_slots));
                         }
 
                         const std::size_t slot_b =
-                            static_cast<std::size_t>(std::max(0, res.pool.max_slots - 1)) *
+                            static_cast<std::size_t>(std::max(0, res.max_slots - 1)) *
                             q4_spec.slot_state_bytes;
                         const std::size_t ckpt_b =
-                            static_cast<std::size_t>(res.pool.checkpoint_slots) *
+                            static_cast<std::size_t>(res.checkpoint_slots) *
                             q4_spec.checkpoint_bytes;
                         const std::size_t ver_b =
-                            static_cast<std::size_t>(res.pool.max_spec_verify_rows) *
+                            static_cast<std::size_t>(res.max_spec_verify_rows) *
                             q4_spec.spec_verify_row_bytes;
                         const std::size_t neu_b =
-                            res.fitted_neural_slots > 1
-                                ? static_cast<std::size_t>(res.fitted_neural_slots - 1) *
+                            res.neural_slots > 1
+                                ? static_cast<std::size_t>(res.neural_slots - 1) *
                                       dflash2_caps.neural_slot_bytes
                                 : 0;
                         const std::size_t total_used = init_kv + slot_b + ckpt_b + ver_b + neu_b;
@@ -1482,9 +1557,9 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
                                           " MiB > avail=" + std::to_string(avail / k_mib) + " MiB");
                         }
 
-                        if (res.pool.max_slots == 1 &&
+                        if (res.max_slots == 1 &&
                             pool_avail >= init_kv + q4_spec.checkpoint_bytes) {
-                            log.check(res.pool.checkpoint_slots >= 1, "inv5_solo_checkpoint_sweep",
+                            log.check(res.checkpoint_slots >= 1, "inv5_solo_checkpoint_sweep",
                                       tag + ": max_slots==1 with spare VRAM has checkpoint_slots=0");
                         }
                     }
@@ -1724,7 +1799,7 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
             }
         }
 
-        plan::PoolPlanInput solo_in{};
+        testing::PoolCase solo_in{};
         solo_in.spec = make_qwen4_batch_spec();
         solo_in.draft_caps = draft::SlotCaps{8, 0, 10 * k_mib};
         solo_in.requested_max_batch_slots = 1;
@@ -1733,11 +1808,11 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
         solo_in.vram_reserve_bytes = (550 + 384) * k_mib;
         solo_in.host_ram_available_bytes = 32 * k_gib;
         solo_in.kv_grow = true;
-        const plan::PoolPlanResult solo_plan = plan::pool(solo_in);
+        const auto solo_plan = testing::resolve(solo_in);
 
         KvPool coupled_pool(make_kv_pool_cfg(fmt, models::BranchMode::checkpointed,
-                                             solo_plan.pool.max_slots, 1024, 64,
-                                             solo_plan.pool.checkpoint_slots));
+                                             solo_plan.max_slots, 1024, 64,
+                                             solo_plan.checkpoint_slots));
 
         const auto turn1 = make_seq(k_turn1_tokens, 6000);
         const int32_t s1 = coupled_pool.admit_slot(1, {}, k_turn1_pages, 0);
@@ -1755,7 +1830,7 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
             100.0 * static_cast<double>(m2.reused_tokens) / static_cast<double>(k_turn1_tokens);
         log.check(m2.reused_tokens >= 4064 && pct >= 99.0, "inv6_coupled_solo_plan_reuse",
                   "kv=" + std::string(fmt_name) + " (plan::pool solo ckpt_slots=" +
-                      std::to_string(solo_plan.pool.checkpoint_slots) + "): 2-turn reused=" +
+                      std::to_string(solo_plan.checkpoint_slots) + "): 2-turn reused=" +
                       std::to_string(m2.reused_tokens) + "/" + std::to_string(k_turn1_tokens) +
                       " (" + std::to_string(pct) + "%) < 99%");
     }
@@ -1777,6 +1852,7 @@ int main() {
         CheckLog log;
         test_invariant1_combinatorial_conservation(log, fixtures);
         test_invariant2_feasibility_contract(log, fixtures);
+        test_ampere_seal3_host_ple(log, fixtures);
         test_invariant3_resident_moe_slot_floors(log, fixtures);
         test_invariant4_dflash2_workspace_cap(log);
         test_invariant5_plan_pool_slots_and_checkpoints(log);

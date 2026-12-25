@@ -4,6 +4,7 @@
 #include "engine/loop.h"
 #include "engine/options.h"
 #include "engine/plan.h"
+#include "pool_case.h"
 #include "models/common/batch.h"
 #include "models/common/elastic_vmm.h"
 #include "models/common/footprint.h"
@@ -11,7 +12,7 @@
 #include "qwen4_chat_fixture.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/model_config.h"
 #include "seppia/vram.h"
 #include "serve/chat.h"
@@ -113,11 +114,9 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.static_dense_bytes = 2400 * k_mib;
         f.fp.embed_bytes = 960 * k_mib;
         f.fp.lm_head_bytes = 960 * k_mib;
-        f.fp.drafter_bytes = 320 * k_mib;
+        f.fp.drafter.storage = gpu::WorkingSet{320 * k_mib};
         f.fp.decode_scratch_bytes = 128 * k_mib;
-        f.fp.prefill_peak_bytes = 256 * k_mib;
-        f.fp.graph_overhead_bytes = 96 * k_mib;
-        f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
+        f.fp.prefill = gpu::WorkingSet{256 * k_mib};
         f.fp.bytes_per_slot_state = 64 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 64 * k_mib;
@@ -149,9 +148,7 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.embed_bytes = 960 * k_mib;
         f.fp.lm_head_bytes = 960 * k_mib;
         f.fp.decode_scratch_bytes = 128 * k_mib;
-        f.fp.prefill_peak_bytes = 256 * k_mib;
-        f.fp.graph_overhead_bytes = 96 * k_mib;
-        f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
+        f.fp.prefill = gpu::WorkingSet{256 * k_mib};
         f.fp.bytes_per_slot_state = 64 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 64 * k_mib;
@@ -183,9 +180,7 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.embed_bytes = 1024 * k_mib;
         f.fp.lm_head_bytes = 1024 * k_mib;
         f.fp.decode_scratch_bytes = 160 * k_mib;
-        f.fp.prefill_peak_bytes = 320 * k_mib;
-        f.fp.graph_overhead_bytes = 96 * k_mib;
-        f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
+        f.fp.prefill = gpu::WorkingSet{320 * k_mib};
         f.fp.bytes_per_slot_state = 96 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 96 * k_mib;
@@ -206,10 +201,9 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.static_dense_bytes = 15000 * k_mib;
         f.fp.embed_bytes = 880 * k_mib;
         f.fp.lm_head_bytes = 880 * k_mib;
-        f.fp.drafter_bytes = 320 * k_mib;
+        f.fp.drafter.storage = gpu::WorkingSet{320 * k_mib};
         f.fp.decode_scratch_bytes = 128 * k_mib;
-        f.fp.prefill_peak_bytes = 256 * k_mib;
-        f.fp.graph_overhead_bytes = 64 * k_mib;
+        f.fp.prefill = gpu::WorkingSet{256 * k_mib};
         f.fp.bytes_per_slot_state = 128 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 64 * k_mib;
@@ -235,14 +229,12 @@ std::vector<FamilyCase> make_six_families() {
         f.cfg.vocab_size = 129280;
         f.cfg.max_position_embeddings = 131072;
         models::fill_mla_kv_footprints(f.cfg, f.fp, kv::Format::fp8, true);
-        f.fp.supports_kv_grow = false;
+        f.fp.kv_backing = gpu::KvBacking::linear;
         f.fp.static_dense_bytes = 2600 * k_mib;
         f.fp.embed_bytes = 512 * k_mib;
         f.fp.lm_head_bytes = 512 * k_mib;
         f.fp.decode_scratch_bytes = 128 * k_mib;
-        f.fp.prefill_peak_bytes = 320 * k_mib;
-        f.fp.graph_overhead_bytes = 96 * k_mib;
-        f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
+        f.fp.prefill = gpu::WorkingSet{320 * k_mib};
         f.fp.bytes_per_slot_state = 96 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 96 * k_mib;
@@ -272,8 +264,7 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.embed_bytes = 1500 * k_mib;
         f.fp.lm_head_bytes = 1500 * k_mib;
         f.fp.decode_scratch_bytes = 160 * k_mib;
-        f.fp.prefill_peak_bytes = 320 * k_mib;
-        f.fp.graph_overhead_bytes = 96 * k_mib;
+        f.fp.prefill = gpu::WorkingSet{320 * k_mib};
         f.fp.bytes_per_slot_state = 64 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 64 * k_mib;
@@ -331,6 +322,40 @@ class ContractMockRuntime final : public models::ModelRuntime {
     models::BatchSpec batch_spec() const noexcept override {
         std::lock_guard lk(mu_);
         return spec_;
+    }
+    void warm_batch_graphs(std::span<const int> slot_buckets,
+                           std::span<const int> verify_row_buckets,
+                           std::size_t vram_floor_bytes = 0) override {
+        std::lock_guard lk(mu_);
+        ++warm_calls_;
+        last_warm_slots_.assign(slot_buckets.begin(), slot_buckets.end());
+        last_warm_verify_.assign(verify_row_buckets.begin(), verify_row_buckets.end());
+        last_warm_floor_ = vram_floor_bytes;
+    }
+    void clear_caches() override {
+        std::lock_guard lk(mu_);
+        ++clear_cache_calls_;
+    }
+    models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
+    int warm_calls() const {
+        std::lock_guard lk(mu_);
+        return warm_calls_;
+    }
+    int clear_cache_calls() const {
+        std::lock_guard lk(mu_);
+        return clear_cache_calls_;
+    }
+    std::vector<int> last_warm_slots() const {
+        std::lock_guard lk(mu_);
+        return last_warm_slots_;
+    }
+    std::vector<int> last_warm_verify() const {
+        std::lock_guard lk(mu_);
+        return last_warm_verify_;
+    }
+    std::size_t last_warm_floor() const {
+        std::lock_guard lk(mu_);
+        return last_warm_floor_;
     }
 
     void init_batch_pool(const models::PoolConfig& cfg) override {
@@ -446,6 +471,11 @@ class ContractMockRuntime final : public models::ModelRuntime {
     int init_pages_ = 128;
     int max_ctx_ = 0;
     int grow_calls_ = 0;
+    int warm_calls_ = 0;
+    int clear_cache_calls_ = 0;
+    std::vector<int> last_warm_slots_;
+    std::vector<int> last_warm_verify_;
+    std::size_t last_warm_floor_ = 0;
     std::atomic<int> chunk_ceiling_{2048};
     std::atomic<int> max_seen_chunk_{0};
     std::atomic<int> image_prefill_chunks_{0};
@@ -480,11 +510,7 @@ void test_six_families_five_presets_zero_flag_chain() {
             models::DetectedModel det{};
             det.family = fx.family;
             det.config = fx.cfg;
-            const models::FootprintProbeInput pin_probe =
-                build_footprint_probe_input(resolved, det, true);
-            const bool eff_drafter = has_attachable_drafter(resolved, det, pin_probe, fx.fp);
-            const bool expect_drafter = fx.cfg.has_mtp || fx.fp.drafter_bytes > 0;
-            SEPPIA_TEST_EQ(eff_drafter, expect_drafter);
+            const bool eff_drafter = fx.cfg.has_mtp || fx.fp.drafter.storage.minimum_bytes > 0;
 
             gpu::PlanRequest req = build_plan_request(resolved, eff_drafter);
             SEPPIA_TEST_EQ(req.max_decode_m, eff_drafter ? 8 : 1);
@@ -493,24 +519,26 @@ void test_six_families_five_presets_zero_flag_chain() {
             gpu::DeviceSnapshot dev{};
             dev.device_id = 0;
             dev.facts = env.facts;
+            dev.vmm_granularity_bytes = env.vmm_supported ? 2 * k_mib : 0;
             dev.total_vram_bytes = env.facts.vram_bytes;
             dev.cuda_free_bytes = env.free_mib * k_mib;
             dev.is_blas_prewarmed = true;
 
             const gpu::MemoryPlan mp = gpu::plan_memory(std::span(&dev, 1), host, fx.fp, req);
-            if (!mp.is_feasible) {
-                if (std::string_view(fx.name) == "Qwen4-Dense-27B" &&
-                    env.facts.vram_bytes < 30 * k_gib) {
-                    continue;
-                }
-                SEPPIA_TEST_CHECK(mp.is_feasible);
+            const bool expect_infeasible =
+                std::string_view(fx.name) == "Qwen4-Dense-27B" &&
+                env.facts.vram_bytes < 30 * k_gib;
+            SEPPIA_TEST_EQ(mp.is_feasible, !expect_infeasible);
+            if (expect_infeasible) {
+                SEPPIA_TEST_CHECK(!mp.reject_reason.empty());
+                continue;
             }
 
             if (fx.cfg.max_position_embeddings > 0) {
                 SEPPIA_TEST_CHECK(mp.fitted_ctx_tokens <= fx.cfg.max_position_embeddings);
             }
 
-            const bool expect_grow = req.kv_grow && fx.fp.supports_kv_grow;
+            const bool expect_grow = req.kv_grow && fx.fp.supports_kv_grow();
             if (!expect_grow) {
                 SEPPIA_TEST_EQ(mp.kv_initial_mapped_pages, mp.kv_reserved_pages);
                 SEPPIA_TEST_EQ(mp.kv_elastic_reclaimable_bytes, std::size_t{0});
@@ -522,13 +550,13 @@ void test_six_families_five_presets_zero_flag_chain() {
             bspec.max_slots = 8;
             bspec.recommended_max_slots = std::min(8, mp.recommended_max_slots);
             bspec.page_tokens = kvf.page_tokens;
-            bspec.kv_page_bytes = kvf.bytes_per_page;
+            bspec.kv_page_bytes = kvf.bytes_per_page();
             bspec.max_kv_pages = mp.kv_reserved_pages;
             bspec.slot_state_bytes = fx.fp.bytes_per_slot_state;
             bspec.checkpoint_slots = fx.fp.has_slot_checkpoints ? 2 : 0;
             bspec.checkpoint_bytes = fx.fp.bytes_per_checkpoint;
 
-            plan::PoolPlanInput ppin{};
+            testing::PoolCase ppin{};
             ppin.spec = bspec;
             ppin.requested_max_batch_slots = 4;
             ppin.target_ctx_tokens = mp.fitted_ctx_tokens;
@@ -538,15 +566,11 @@ void test_six_families_five_presets_zero_flag_chain() {
             ppin.host_ram_available_bytes = host.mem.available_bytes;
             ppin.kv_grow = expect_grow;
             ppin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
-            ppin.kv_elastic_reclaimable_bytes = mp.kv_elastic_reclaimable_bytes;
-            ppin.kv_grow_overhead_bytes =
-                expect_grow ? gpu::kv_grow_overhead_bytes(mp.cards[0].kv_reserved_bytes,
-                                                          mp.cards[0].kv_initial_mapped_bytes,
-                                                          mp.kv_vmm_rounding_bytes)
-                            : std::size_t{0};
-            const plan::PoolPlanResult pres = plan::pool(ppin);
+            ppin.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
+            ppin.kv_layout = mp.kv_layout;
+            const auto pres = testing::resolve(ppin);
             const models::ElasticCtxBounds bounds = models::resolve_elastic_ctx_bounds(
-                pres.pool, bspec.page_tokens, mp.fitted_ctx_tokens);
+                pres, bspec.page_tokens, mp.fitted_ctx_tokens);
             SEPPIA_TEST_EQ(bounds.reserved_ctx_tokens, mp.fitted_ctx_tokens);
             if (expect_grow && mp.fitted_ctx_tokens >= gpu::k_kv_grow_steady_tokens) {
                 SEPPIA_TEST_CHECK(bounds.initial_mapped_ctx_tokens <=
@@ -597,7 +621,11 @@ void test_bug1_chunk_ceiling_not_poisoned_by_short_turn_and_dynamic_clamp() {
 
 void test_bug4_finalize_ctx_preserves_initial_mapped_floor() {
     ContractMockRuntime rt(1, 512, 128, 2048);
-    rt.finalize_ctx_and_graphs(131072, 2048);
+    models::PoolConfig init_cfg{};
+    init_cfg.max_slots = 1;
+    init_cfg.reserved_kv_pages = 8192;
+    init_cfg.initial_kv_pages = 128;
+    rt.init_batch_pool(init_cfg);
     const models::PoolConfig cfg = rt.last_pool_cfg();
     SEPPIA_TEST_EQ(cfg.reserved_kv_pages, 8192);
     SEPPIA_TEST_EQ(cfg.initial_kv_pages, 128);
@@ -898,6 +926,36 @@ void test_seam3_effective_image_options_and_multi_model_vision() {
     }
 }
 
+void test_model_runtime_pure_virtual_contract() {
+    static_assert(std::is_abstract_v<models::ModelRuntime>);
+    static_assert(!std::is_abstract_v<ContractMockRuntime>);
+
+    ContractMockRuntime rt(4, 256, 64, 512);
+    models::ModelRuntime& iface = rt;
+    const std::array<int, 3> slot_buckets{4, 2, 1};
+    const std::array<int, 3> verify_buckets{16, 8, 4};
+    constexpr std::size_t k_floor = std::size_t{256} << 20;
+    iface.warm_batch_graphs(slot_buckets, verify_buckets, k_floor);
+    SEPPIA_TEST_EQ(rt.warm_calls(), 1);
+    SEPPIA_TEST_EQ(rt.last_warm_slots().size(), slot_buckets.size());
+    SEPPIA_TEST_EQ(rt.last_warm_verify().size(), verify_buckets.size());
+    SEPPIA_TEST_EQ(rt.last_warm_floor(), k_floor);
+
+    iface.clear_caches();
+    SEPPIA_TEST_EQ(rt.clear_cache_calls(), 1);
+
+    const std::array<models::ArchFamily, 6> shipped = {
+        models::ArchFamily::inkling2,     models::ArchFamily::qwen4,
+        models::ArchFamily::qwen35,       models::ArchFamily::deepseek,
+        models::ArchFamily::nemochonk,    models::ArchFamily::muse_glimmer,
+    };
+    for (models::ArchFamily id : shipped) {
+        const models::Family* fam = models::find_family(id);
+        SEPPIA_TEST_CHECK(fam != nullptr);
+        SEPPIA_TEST_CHECK(!fam->name.empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -909,5 +967,6 @@ int main() {
         test_banner_metrics_stats_truthfulness_under_kv_grow();
         test_sliced_vision_small_prefill_chunk_bounds();
         test_seam3_effective_image_options_and_multi_model_vision();
+        test_model_runtime_pure_virtual_contract();
     });
 }

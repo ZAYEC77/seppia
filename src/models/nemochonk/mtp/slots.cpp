@@ -1,5 +1,6 @@
 #include "models/nemochonk/mtp.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/perf.h"
@@ -24,7 +25,14 @@ MtpDrafter::BatchHeads MtpDrafter::select_batch_heads(int steps, bool greedy, bo
     bh.use_pruned_d0 = greedy && rt_.state().pruned_unembed.ready;
     bh.use_pruned_d1 = bh.use_pruned_d0;
     bh.flags = sparse ? static_cast<uint16_t>(k_step_mtp_sparse) : uint16_t{0};
-    if (bh.use_pruned_d0 && steps <= 1) return bh;
+    if (bh.use_pruned_d0) {
+        if (steps > 1) {
+            const bool use_128k = allow_128k_escalation && shortlist_escalated_128k_;
+            bh.flags |= use_128k ? static_cast<uint16_t>(k_step_mtp_shortlist_128k)
+                                 : static_cast<uint16_t>(k_step_mtp_shortlist_narrow);
+        }
+        return bh;
+    }
 
     const weights::Dense& draft_head = ensure_draft_lm_head(stream);
     if (!bh.use_pruned_d0) {
@@ -59,10 +67,13 @@ MtpDrafter::BatchHeads MtpDrafter::select_batch_heads(int steps, bool greedy, bo
 draft::SlotCaps MtpDrafter::slot_caps() const noexcept {
     if (slots_initialized_ && slot_pool_.initialized()) return slot_pool_.slot_caps();
     const std::size_t usable =
-        vram::usable_bytes_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes);
+        cuda::available_vram_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes);
     int planned = 1;
-    return plan_mtp_slot_caps(make_pool_spec(std::max(max_ctx_, 64)), k_mtp_max_neural_slots,
-                              usable, planned);
+    const std::size_t total_usable =
+        usable + (slot_pool_.initialized() ? slot_pool_.pool_bytes() : std::size_t{0});
+    return plan_mtp_slot_caps(
+        make_pool_spec(std::max(max_ctx_, 64), total_usable, k_mtp_max_neural_slots),
+        k_mtp_max_neural_slots, total_usable, planned);
 }
 
 void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
@@ -72,9 +83,12 @@ void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     rt_.invalidate_step_graphs();
 
     const int target = std::clamp(neural_slots, 1, k_mtp_max_neural_slots);
+    const std::size_t live_usable =
+        cuda::available_vram_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes);
     const std::size_t usable =
-        vram::usable_bytes_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes);
-    const MtpSlotPoolSpec spec = make_pool_spec(std::max(max_ctx_, 64));
+        live_usable + (slot_pool_.initialized() ? slot_pool_.pool_bytes() : std::size_t{0});
+    MtpSlotPoolSpec spec = make_pool_spec(std::max(max_ctx_, 64), usable, target);
+    spec.min_slots = target;
     slot_pool_.init(spec, target, usable, stream);
     slots_initialized_ = true;
     max_ctx_ = spec.slot0_ctx_tokens;
@@ -101,9 +115,24 @@ void MtpDrafter::warm_slots(std::span<const int> slot_counts, int verify_row_cap
     const int steps = std::clamp(active_steps_, 1, MtpBatchStaging::k_max_steps);
     const BatchHeads bh = select_batch_heads(steps, true, false, false, stream);
     auto s = static_cast<cudaStream_t>(stream);
+    const bool use_spill =
+        (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0);
+    struct SpillWarmGuard {
+        SpillMoe* spill = nullptr;
+        ~SpillWarmGuard() noexcept {
+            if (spill != nullptr) {
+                try {
+                    spill->settle_accepted(0);
+                } catch (...) {
+                }
+            }
+        }
+    } spill_guard{use_spill ? rt_.weights().spill_moe.get() : nullptr};
+    if (use_spill) {
+        rt_.weights().spill_moe->begin_window(s);
+    }
     batch_staging_.warm_batch_graphs(
-        batch_graphs_, slot_counts, k_base_buckets, slot_pool_.slot_count(), steps,
-        vram_floor_bytes, "nemochonk::mtp: stopped boot slot graph pre-warm at VRAM floor", stream,
+        batch_graphs_, slot_counts, k_base_buckets, slot_pool_, steps, vram_floor_bytes, stream,
         [&](int exec_slots) {
             return MtpGraphKey{MtpGraphMode::batch_propose, 0, steps, 0, nullptr, exec_slots, false,
                                bh.flags, 0};
@@ -435,6 +464,9 @@ draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
         select_batch_heads(batch.max_effective_steps, !batch.has_stochastic, sparse, true, stream);
 
     auto s = static_cast<cudaStream_t>(stream);
+    if (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0) {
+        rt_.weights().spill_moe->begin_window(s);
+    }
     if (rt_.weights().embed_on_host) {
         perf::state().note("mtp_batch_embed_host",
                            "nemochonk::mtp: embed_on_host using batched host-staged embeddings");

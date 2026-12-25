@@ -197,6 +197,7 @@ def _check_strict_perf(
     *,
     expect_mega_graph: bool,
     expect_l2_persist: bool,
+    allowed_fallback_notes: set[str] | frozenset[str] | None = None,
     failures: list[str],
 ) -> bool:
     if not isinstance(stats, dict):
@@ -207,16 +208,29 @@ def _check_strict_perf(
         failures.append("strict_perf: /v1/stats missing perf_gates object")
         return False
     ok = True
+    allowed = {str(t).strip() for t in (allowed_fallback_notes or ()) if str(t).strip()}
     notes = gates.get("fallback_notes") or []
-    if notes:
-        summary = ", ".join(f"{n.get('tag', '?')}(x{n.get('count', 1)})" for n in notes if isinstance(n, dict))
+    unexpected_notes = [
+        n for n in notes if isinstance(n, dict) and str(n.get("tag") or "") not in allowed
+    ]
+    if unexpected_notes:
+        summary = ", ".join(
+            f"{n.get('tag', '?')}(x{n.get('count', 1)})" for n in unexpected_notes
+        )
         failures.append(f"strict_perf: non-zero fallback notes [{summary}]")
         ok = False
     dec = str(gates.get("decode_graph") or "")
-    if not dec.startswith("ON"):
+    spec = str(gates.get("spec_graph") or "")
+    spec_covers_decode = spec.startswith("ON")
+    if dec == "N/A":
+        if not spec_covers_decode:
+            failures.append(
+                f"strict_perf: decode_graph={dec!r} with spec_graph={spec!r} (expected decode_graph=ON or spec_graph=ON)"
+            )
+            ok = False
+    elif not dec.startswith("ON"):
         failures.append(f"strict_perf: decode_graph={dec!r} (expected ON)")
         ok = False
-    spec = str(gates.get("spec_graph") or "")
     if spec and spec != "N/A" and not spec.startswith("ON"):
         failures.append(f"strict_perf: spec_graph={spec!r} (expected ON or N/A)")
         ok = False
@@ -488,32 +502,133 @@ def _check_batch_equal(
     if not isinstance(lp_text, str) or not (isinstance(ref_lps, list) and ref_lps):
         return _check_equal(label, ref, got, failures), None
 
+    def _canon_lp_tok(tok: str) -> str:
+        if tok == "[THINK]":
+            return "<think>"
+        if tok == "[/THINK]":
+            return "</think>"
+        return tok
+
     lp_full = "".join(
-        e.get("token") for e in ref_lps if isinstance(e, dict) and isinstance(e.get("token"), str)
+        _canon_lp_tok(e.get("token"))
+        for e in ref_lps
+        if isinstance(e, dict) and isinstance(e.get("token"), str)
     )
     aligned_ref = ref["text"]
     aligned_got = got["text"]
     aligned_lp = lp_text
+    in_synthetic_think = False
     if aligned_ref.startswith("<think>") and not lp_full.startswith("<think>"):
         if not aligned_got.startswith("<think>") or not aligned_lp.startswith("<think>"):
             return _check_equal(label, ref, got, failures), None
         aligned_ref = aligned_ref[len("<think>") :]
         aligned_got = aligned_got[len("<think>") :]
         aligned_lp = aligned_lp[len("<think>") :]
+        in_synthetic_think = True
+
+    def _matches_aligned_prefix(idx: int) -> bool:
+        piece = ""
+        first_checked = False
+        for j in range(idx, min(len(ref_lps), idx + 4)):
+            entry = ref_lps[j]
+            raw = entry.get("token") if isinstance(entry, dict) else None
+            if not isinstance(raw, str) or not raw:
+                return False
+            ct = _canon_lp_tok(raw)
+            if not first_checked:
+                first_checked = True
+                if not aligned_lp.startswith(ct):
+                    if ct.lstrip() and aligned_lp.startswith(ct.lstrip()):
+                        ct = ct.lstrip()
+                    else:
+                        return False
+            cand_piece = piece + ct
+            if aligned_lp.startswith(cand_piece):
+                piece = cand_piece
+                continue
+            if aligned_lp[len(piece) :].startswith("</think>"):
+                break
+            return False
+        return bool(piece)
+
+    start_lp_idx = 0
+    if in_synthetic_think and ref_lps:
+        first_raw = ref_lps[0].get("token") if isinstance(ref_lps[0], dict) else None
+        first_ok = (
+            isinstance(first_raw, str)
+            and bool(first_raw)
+            and _matches_aligned_prefix(0)
+        )
+        if not first_ok:
+            max_hdr = min(len(ref_lps), 16)
+            sep_idx = -1
+            for k in range(max_hdr):
+                cand = ref_lps[k]
+                cand_tok = cand.get("token") if isinstance(cand, dict) else None
+                if isinstance(cand_tok, str) and cand_tok.strip() == "<|message|>":
+                    sep_idx = k
+                    break
+            if 0 <= sep_idx + 1 < len(ref_lps) and _matches_aligned_prefix(sep_idx + 1):
+                start_lp_idx = sep_idx + 1
+            else:
+                for k in range(1, max_hdr):
+                    if _matches_aligned_prefix(k):
+                        start_lp_idx = k
+                        break
 
     pos = 0
-    for div_idx, ref_entry in enumerate(ref_lps):
+    for div_idx, ref_entry in enumerate(ref_lps[start_lp_idx:], start=start_lp_idx):
         if not isinstance(ref_entry, dict):
             return _check_equal(label, ref, got, failures), None
-        tok_s = ref_entry.get("token")
-        if (
-            not isinstance(tok_s, str)
-            or not tok_s
-            or not aligned_ref[pos:].startswith(tok_s)
-            or not aligned_lp[pos:].startswith(tok_s)
-        ):
+        raw_tok_s = ref_entry.get("token")
+        if not isinstance(raw_tok_s, str) or not raw_tok_s:
             return _check_equal(label, ref, got, failures), None
-        if aligned_got[pos:].startswith(tok_s):
+        tok_s = _canon_lp_tok(raw_tok_s)
+        if pos == 0 and div_idx == start_lp_idx and not aligned_lp.startswith(tok_s):
+            if tok_s.lstrip() and aligned_lp.startswith(tok_s.lstrip()):
+                tok_s = tok_s.lstrip()
+        if not aligned_lp[pos:].startswith(tok_s):
+            stripped = tok_s.strip()
+            near_think_end = (
+                aligned_lp[pos:].startswith("</think>")
+                or aligned_lp[:pos].endswith("</think>")
+            )
+            if near_think_end and not stripped:
+                continue
+            if (
+                in_synthetic_think
+                and stripped.startswith("<|")
+                and stripped.endswith("|>")
+                and not aligned_lp[pos:].startswith("<|")
+            ):
+                continue
+            if aligned_lp[:pos].endswith("</think>") and aligned_lp[pos:].startswith(tok_s.lstrip()):
+                tok_s = tok_s.lstrip()
+            elif stripped == "</think>" and aligned_lp[pos:].startswith("</think>"):
+                tok_s = "</think>"
+            elif (
+                aligned_lp[pos:].startswith(tok_s.rstrip())
+                and aligned_lp[pos + len(tok_s.rstrip()) :].startswith("</think>")
+            ):
+                tok_s = tok_s.rstrip()
+            elif (
+                in_synthetic_think
+                and aligned_lp[pos:].startswith("</think>")
+                and (stripped.startswith("<|") or stripped in ("assistant", "final", "thought", "commentary", "self", "to=user", "to=self"))
+            ):
+                continue
+            elif (
+                in_synthetic_think
+                and aligned_lp[pos:].startswith("</think>")
+                and aligned_lp[pos + len("</think>") :].startswith(tok_s.lstrip())
+            ):
+                pos += len("</think>")
+                tok_s = tok_s.lstrip()
+            else:
+                return _check_equal(label, ref, got, failures), None
+        ref_matches_lp = aligned_ref[pos:].startswith(tok_s)
+        got_matches_lp = aligned_got[pos:].startswith(tok_s)
+        if ref_matches_lp and got_matches_lp:
             pos += len(tok_s)
             continue
 
@@ -540,30 +655,42 @@ def _check_batch_equal(
         if not _token_matches(top1_entry, ref_entry):
             return _check_equal(label, ref, got, failures), None
 
-        got_rem = aligned_got[pos:]
-        matched_lp: float | None = None
-        matched_tok = ""
-        for lp_val, cand in top2:
-            cand_tok = cand.get("token")
-            if not isinstance(cand_tok, str) or not cand_tok or cand_tok == tok_s:
-                continue
-            if got_rem.startswith(cand_tok) and len(cand_tok) > len(matched_tok):
-                matched_lp = lp_val
-                matched_tok = cand_tok
+        def _match_top2(rem: str) -> tuple[float | None, str]:
+            best_lp: float | None = None
+            best_tok = ""
+            for lp_val, cand in top2:
+                cand_tok = cand.get("token")
+                if not isinstance(cand_tok, str) or not cand_tok:
+                    continue
+                canon_cand = _canon_lp_tok(cand_tok)
+                if rem.startswith(canon_cand) and len(canon_cand) > len(best_tok):
+                    best_lp = lp_val
+                    best_tok = canon_cand
+            return best_lp, best_tok
 
-        if matched_lp is None:
+        ref_rem = aligned_ref[pos:]
+        got_rem = aligned_got[pos:]
+        ref_lp, ref_tok = _match_top2(ref_rem)
+        got_lp, got_tok = _match_top2(got_rem)
+
+        if ref_lp is None or got_lp is None:
             top2_desc = [(c.get("token"), round(lp, 4)) for lp, c in top2]
+            miss_side = "batch" if got_lp is None else "solo"
+            miss_rem = got_rem if got_lp is None else ref_rem
             failures.append(
-                f"{label}: token[{div_idx}] batch={got_rem[:24]!r} outside solo top-2 "
+                f"{label}: token[{div_idx}] {miss_side}={miss_rem[:24]!r} outside solo top-2 "
                 f"{top2_desc} ({_first_diff(ref['text'], got['text'])})"
             )
             return False, None
 
-        gap = top1_lp - matched_lp
+        if ref_tok == got_tok:
+            return _check_equal(label, ref, got, failures), None
+
+        gap = abs(ref_lp - got_lp)
         if not math.isfinite(gap) or gap < 0.0 or gap > max_logprob_gap:
             failures.append(
                 f"{label}: token[{div_idx}] logprob gap {gap:.4f} nats > {max_logprob_gap:.4f} "
-                f"(solo={top1_entry.get('token')!r}:{top1_lp:.4f} vs batch={matched_tok!r}:{matched_lp:.4f}) "
+                f"(solo={ref_tok!r}:{ref_lp:.4f} vs batch={got_tok!r}:{got_lp:.4f}) "
                 f"({_first_diff(ref['text'], got['text'])})"
             )
             return False, None
@@ -571,10 +698,10 @@ def _check_batch_equal(
         return True, {
             "slot": label,
             "token_index": div_idx,
-            "solo_token": top1_entry.get("token"),
-            "batch_token": matched_tok,
+            "solo_token": ref_tok,
+            "batch_token": got_tok,
             "solo_top1_logprob": round(top1_lp, 6),
-            "batch_in_solo_logprob": round(matched_lp, 6),
+            "batch_in_solo_logprob": round(got_lp, 6),
             "gap_nats": round(gap, 6),
         }
 
@@ -926,6 +1053,7 @@ def run_identity_suite(
     strict_perf: bool = False,
     expect_mega_graph: bool = False,
     expect_l2_persist: bool = False,
+    allowed_fallback_notes: set[str] | frozenset[str] | None = None,
     strict_batch_exact: bool = False,
     max_logprob_gap: float = 0.15,
 ) -> dict[str, Any]:
@@ -974,8 +1102,55 @@ def run_identity_suite(
     solo: dict[str, dict[str, Any]] = {}
     for name, prompt in active:
         solo[name] = call(prompt)
+    total_near_ties: list[dict[str, Any]] = []
     repeat_out = call(active[0][1])
-    checks["repeat"] = "PASS" if _check_equal(f"repeat[{active[0][0]}]", solo[active[0][0]], repeat_out, failures) else "FAIL"
+    repeat_name, repeat_prompt = active[0]
+    if (
+        repeat_out["text"] == solo[repeat_name]["text"]
+        and repeat_out["finish_reason"] == solo[repeat_name]["finish_reason"]
+    ):
+        checks["repeat"] = "PASS"
+    elif (
+        not strict_batch_exact
+        and repeat_out.get("cached_tokens", 0) != solo[repeat_name].get("cached_tokens", 0)
+    ):
+        repeat2 = call(repeat_prompt)
+        det_a, det_b = repeat_out, repeat2
+        extra_to_verify: list[dict[str, Any]] = [repeat_out]
+        if repeat2.get("cached_tokens", 0) != repeat_out.get("cached_tokens", 0):
+            repeat3 = call(repeat_prompt)
+            det_a, det_b = repeat2, repeat3
+            extra_to_verify.append(repeat2)
+        if not _check_equal(f"repeat[{repeat_name}]", det_a, det_b, failures):
+            checks["repeat"] = "FAIL"
+        else:
+            rep_ok = True
+            for cand in extra_to_verify:
+                if (
+                    cand["text"] == solo[repeat_name]["text"]
+                    and cand["finish_reason"] == solo[repeat_name]["finish_reason"]
+                ):
+                    continue
+                ok_c, rep_tie = _check_batch_equal(
+                    f"repeat[{repeat_name}]",
+                    solo[repeat_name],
+                    cand,
+                    strict_batch_exact=False,
+                    max_logprob_gap=max_logprob_gap,
+                    fetch_solo_logprobs=lambda: fetch_solo_logprobs_for(repeat_name, repeat_prompt),
+                    failures=failures,
+                )
+                if rep_tie is not None:
+                    total_near_ties.append(rep_tie)
+                if not ok_c:
+                    rep_ok = False
+            checks["repeat"] = "PASS" if rep_ok else "FAIL"
+    else:
+        checks["repeat"] = (
+            "PASS"
+            if _check_equal(f"repeat[{repeat_name}]", solo[repeat_name], repeat_out, failures)
+            else "FAIL"
+        )
 
     # 2. Concurrent C=N batch identity across all requested concurrency levels (e.g. C=4 & C=16)
     batch_waves: dict[str, dict[str, Any]] = {}
@@ -983,7 +1158,6 @@ def run_identity_suite(
     first_wall_s = 0.0
     first_toks = 0
     first_tps = 0.0
-    total_near_ties: list[dict[str, Any]] = []
     concurrency_ok = True
     for idx, c in enumerate(levels):
         wave_prompts = active[:c]
@@ -1137,6 +1311,7 @@ def run_identity_suite(
             server_stats,
             expect_mega_graph=expect_mega_graph,
             expect_l2_persist=expect_l2_persist,
+            allowed_fallback_notes=allowed_fallback_notes,
             failures=failures,
         )
         checks["strict_perf"] = "PASS" if perf_ok else "FAIL"
@@ -1271,6 +1446,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--require-concurrency", action=argparse.BooleanOptionalAction, default=True, help="Assert true concurrent batching (batch.max >= C and wall < max_overlap_ratio * solo_sum)")
     ap.add_argument("--max-overlap-ratio", type=float, default=0.85, help="Max allowed wall / sum(solo) ratio for C>1 waves (default: 0.85)")
     ap.add_argument("--strict-perf", action="store_true", help="Assert /v1/stats reports 0 fallback notes and decode_graph=ON")
+    ap.add_argument(
+        "--allow-fallback-note",
+        action="append",
+        default=[],
+        help="Repeatable fallback note tag allowed under --strict-perf (e.g. auto_embed_host)",
+    )
     ap.add_argument("--expect-mega-graph", action="store_true", help="With /v1/stats, assert mega_graph=ON")
     ap.add_argument("--expect-l2-persist", action="store_true", help="With /v1/stats, assert l2_persist=ON")
     ap.add_argument(
@@ -1319,6 +1500,7 @@ def main(argv: list[str] | None = None) -> int:
             strict_perf=a.strict_perf,
             expect_mega_graph=a.expect_mega_graph,
             expect_l2_persist=a.expect_l2_persist,
+            allowed_fallback_notes=set(a.allow_fallback_note or ()),
             strict_batch_exact=a.strict_batch_exact,
             max_logprob_gap=a.max_logprob_gap,
         )

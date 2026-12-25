@@ -5,6 +5,7 @@
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/tree_spec.h"
+#include "models/common/head_policy.h"
 #include "models/common/logprob_capture.h"
 #include "models/common/spec/draft_io.h"
 #include "models/common/spec/round.h"
@@ -112,7 +113,6 @@ void stage_ple_tree_async(State& st, const Weights& w, const kernels::TreeSpec* 
 
 void commit_solo_seal_wide_slots(State& st, const ModelConfig& model, int keep_tokens,
                                  Stream stream) {
-    if (!kv::is_sealed(st.kv_fmt) || st.num_full <= 0 || keep_tokens <= 0) return;
     static_assert(k_max_step_rows <= kv::k_seal_eff_tail_tokens - kv::k_seal_block_tokens + 1);
     *st.host_flush_gdn_accepted_pinned = keep_tokens;
     CUDA_CHECK(cudaMemcpyAsync(st.dev_flush_gdn_accepted, st.host_flush_gdn_accepted_pinned,
@@ -175,6 +175,19 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     state_->cur_pos = position;
 }
 
+bool Qwen4Runtime::allow_staged_ple_graph() const noexcept {
+    return !state_->has_ple || weights_->ple_uva_dev_ptr != nullptr ||
+           state_->ple_dev_raw[0].data() != nullptr;
+}
+
+void Qwen4Runtime::stage_ple_slot0_for_step(std::span<const int32_t> tokens) {
+    if (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) return;
+    state_->ple_prefetch.drain();
+    stage_ple_from_slot(0, 0, tokens);
+    state_->ple_ready_event[0].wait(stream_.get());
+    state_->ple_active_slot = 0;
+}
+
 const float* Qwen4Runtime::run_step(int m) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4::run_step: decode width out of range");
     sync_pending_draft_prompt();
@@ -185,16 +198,13 @@ const float* Qwen4Runtime::run_step(int m) {
                                             static_cast<std::size_t>(m));
     stage_embed_if_host(tok_span);
     const bool ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
-    if (state_->has_ple && !ple_uva) {
-        stage_ple_from_slot(0, 0, tok_span);
-        state_->ple_ready_event[0].wait(stream_.get());
-    }
+    stage_ple_slot0_for_step(tok_span);
     set_l2_window_suspended(false);
     const StepGraphKey key{
         static_cast<uint8_t>(m), StepHeadKind::dense_logits, StepKind::linear_decode,
         current_step_flags(slot0_block_table() != nullptr, wants_sparse_qsa(state_->cur_pos + m)),
         1};
-    (void)run_step_graph(key, !state_->has_ple || ple_uva);
+    (void)run_step_graph(key, allow_staged_ple_graph());
     if (state_->has_ple && !ple_uva) {
         state_->ple_consumed_event[0].record(stream_.get());
         state_->ple_dev_in_use[0] = true;
@@ -221,10 +231,7 @@ void Qwen4Runtime::run_greedy_step1() {
     const std::span<const int32_t> tok_span(state_->last_set_tokens.data(), 1);
     stage_embed_if_host(tok_span);
     const bool ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
-    if (state_->has_ple && !ple_uva) {
-        stage_ple_from_slot(0, 0, tok_span);
-        state_->ple_ready_event[0].wait(stream_.get());
-    }
+    stage_ple_slot0_for_step(tok_span);
     set_l2_window_suspended(false);
     const bool fast_greedy = kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1) ||
                              state_->pruned_unembed.ready;
@@ -233,7 +240,7 @@ void Qwen4Runtime::run_greedy_step1() {
         StepKind::linear_decode,
         current_step_flags(slot0_block_table() != nullptr, wants_sparse_qsa(state_->cur_pos + 1)),
         1};
-    (void)run_step_graph(key, !state_->has_ple || ple_uva);
+    (void)run_step_graph(key, allow_staged_ple_graph());
     if (!fast_greedy) {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), stream_.get());
@@ -343,17 +350,30 @@ SpecStats Qwen4Runtime::run_spec_decode(
          state_->pruned_unembed.ready) &&
         !modifier.is_active() && sampler.params.temperature > 0.0f && sampler.params.top_k >= 1 &&
         sampler.params.top_k <= k_graph_top_k;
+    const bool supports_dense_tree =
+        !modifier.is_active() && state_->dev_logits != nullptr && hws.scratch != nullptr;
+    const int tree_top_k = (sampler.params.temperature <= 0.0f) ? 1 : sampler.params.top_k;
+    const models::HeadQuery tree_head_query{
+        .m = k_max_decode_m,
+        .top_k = tree_top_k,
+        .pruned_max_m = kernels::head::pruned::k_max_batch_rows,
+        .pruned_max_k = k_graph_top_k,
+        .has_pruned = state_->pruned_unembed.ready,
+        .has_s8tc_q6k = kernels::dense::supports_s8tc_q6k_topk(
+            weights_->lm_head, k_max_decode_m, tree_top_k),
+    };
     const bool tree_kv_ok = is_supported_kv_format(state_->kv_fmt);
     const bool tree_ple_ok = !state_->has_ple || ple_uva || static_cast<bool>(state_->ple_copy_stream);
-    const bool supports_tree_verify = drafter.supports_tree_mode() && !weights_->embed_on_host &&
-                                      tree_ple_ok && tree_kv_ok && !modifier.is_active() &&
-                                      (supports_fast_greedy || supports_fast_topk);
+    const bool supports_tree_verify =
+        drafter.supports_tree_mode() && !weights_->embed_on_host && tree_ple_ok && tree_kv_ok &&
+        !modifier.is_active() &&
+        models::supports_graphed_tree_verify(tree_head_query, supports_dense_tree);
     if (drafter.supports_tree_mode() && !supports_tree_verify) {
         const char* reason = weights_->embed_on_host ? "embed_on_host (UVA unavailable)"
                            : !tree_ple_ok            ? "PLE copy stream unavailable"
                            : !tree_kv_ok             ? "unsupported KV format"
                            : modifier.is_active()    ? "active logit modifiers"
-                                                     : "head path requires dense logits";
+                                                     : "dense logits workspace unavailable";
         perf::state().note("tree_verify_disabled", reason);
     }
 
@@ -428,14 +448,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
     const kernels::gdn::HeadMap gdn_hm = first_gdn_head_map(*weights_);
     const bool seal_wide_ready =
         !kv::is_sealed(state_->kv_fmt) || state_->num_full == 0 ||
-        (slot0_block_table() != nullptr && state_->dev_flush_gdn_slots != nullptr &&
-         state_->host_flush_gdn_slots_pinned != nullptr &&
-         state_->dev_flush_gdn_accepted != nullptr &&
-         state_->host_flush_gdn_accepted_pinned != nullptr && state_->seal_kv_stash[0] != nullptr);
+        (slot0_block_table() != nullptr && state_->has_solo_stash(state_->gdn_stash_max_rows));
     int max_wide_rows = k_max_decode_m;
     if (seal_wide_ready) {
         const int raw_wide_cap = std::min(state_->gdn_stash_max_rows, k_max_step_rows);
-        for (uint8_t br : k_step_row_buckets_48g) {
+        for (uint8_t br : k_step_row_buckets) {
             if (static_cast<int>(br) <= raw_wide_cap) max_wide_rows = static_cast<int>(br);
         }
     }
@@ -727,7 +744,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 ? pre_gate
                 : eval_solo_constraint_gate(constraint, rem_gen, tree_m, k_min_wide_draft_tokens,
                                             k_cascade_bucket);
-        const bool use_mega = is_tree && mega_gate.allow_mega && can_mega_head;
+        const bool use_mega = is_tree && mega_gate.allow_mega && can_mega_head &&
+                              rem_gen >= tree_m && rem_ctx >= tree_m;
+        const bool snap_mega_rollback = use_mega && !stop_ids.empty();
         if (is_tree && !use_mega) {
             if (mega_gate.may_activate_mega) {
                 perf::state().record_mega_graph(false, "constraint", false);
@@ -738,14 +757,17 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const bool paged_slot0 = (slot0_block_table() != nullptr);
 
         int accepted = 0;
+        int round_draft_tokens = 0;
         int32_t next_tok = 0;
         int wide_proposed = 0;
         bool tree_ctx_preproj = false;
         bool solo_seal_wide = false;
         kernels::TreeCommit round_gdn_commit{};
         int next_gdn_bank = 0;
+        StepHeadKind tree_head = StepHeadKind::dense_logits;
 
         if (is_tree) {
+            round_draft_tokens = std::max(0, tree_m - 1);
             ensure_kv_capacity(round_pos + tree_m);
             next_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
             StepInDev& in = stage_deferred_in(round_pos, next_gdn_bank, tree_m);
@@ -785,27 +807,33 @@ SpecStats Qwen4Runtime::run_spec_decode(
             tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(tree_m);
             const uint8_t tree_flags = current_step_flags(
                 paged_slot0, wants_sparse_qsa(round_pos + tree_m), tree_ctx_preproj);
+            tree_head = use_fast_greedy ? StepHeadKind::pruned_argmax
+                                        : (use_fast_topk ? StepHeadKind::pruned_topk
+                                                         : StepHeadKind::dense_logits);
             const StepGraphKey key{
                 static_cast<uint8_t>(tree_m),
-                use_fast_greedy ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk,
+                tree_head,
                 use_mega ? StepKind::solo_drafter_mega : StepKind::solo_verify_only,
                 tree_flags,
                 1,
             };
+            if (snap_mega_rollback) {
+                snapshot_mega_rollback_state(round_pos, tree_m, stream_.get());
+            }
             const auto verify_t0 = std::chrono::steady_clock::now();
-            const model::GraphCaptureResult replay = run_step_graph(key, true);
+            const model::GraphCaptureResult replay = run_step_graph(key, allow_staged_ple_graph());
             if (state_->has_ple && !ple_uva) {
                 state_->ple_consumed_event[0].record(stream_.get());
                 state_->ple_dev_in_use[0] = true;
             }
 
             if (!use_mega) {
-                if (use_fast_greedy) {
+                if (tree_head == StepHeadKind::pruned_argmax) {
                     kernels::head::verify_accept_tree_greedy(
                         state_->step_out_dev->argmax_tokens, state_->dev_tree_spec,
                         &state_->step_out_dev->solo_out.accept, &state_->step_out_dev->tree_commit,
                         state_->step_out_dev->solo_out.emitted, stream_.get());
-                } else {
+                } else if (tree_head == StepHeadKind::pruned_topk) {
                     nn::Ctx sc = nn::Ctx::over(state_->decode_scratch.data(),
                                                state_->decode_scratch.capacity_bytes(),
                                                stream_.get());
@@ -814,6 +842,15 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     kernels::head::verify_accept_tree_topk(
                         tk_ids, tk_vals, sampler.params.top_k, state_->dev_tree_spec,
                         sampler.params, rng.seed, rng.counter,
+                        &state_->step_out_dev->solo_out.accept, &state_->step_out_dev->tree_commit,
+                        state_->step_out_dev->solo_out.emitted, stream_.get());
+                } else {
+                    kernels::head::sample(state_->dev_logits, tree_m, model_.vocab_size,
+                                          model_.vocab_size, sampler.params, rng,
+                                          state_->step_out_dev->argmax_tokens, hws,
+                                          stream_.get());
+                    kernels::head::verify_accept_tree_greedy(
+                        state_->step_out_dev->argmax_tokens, state_->dev_tree_spec,
                         &state_->step_out_dev->solo_out.accept, &state_->step_out_dev->tree_commit,
                         state_->step_out_dev->solo_out.emitted, stream_.get());
                 }
@@ -850,7 +887,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     weights_->spill_moe->stats().miss_frac_ema);
             }
             round_gdn_commit = out.tree_commit;
-            if (!use_fast_greedy) rng.counter += static_cast<uint64_t>(accepted + 1);
+            if (tree_head == StepHeadKind::pruned_topk) {
+                rng.counter += static_cast<uint64_t>(accepted + 1);
+            }
             batch_tokens[0] = anchor;
             for (int i = 0; i < accepted; ++i) {
                 batch_tokens[static_cast<std::size_t>(i + 1)] = out.solo_out.emitted[i];
@@ -881,6 +920,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                                              static_cast<std::size_t>(k_draft)));
                 }
             }
+            round_draft_tokens = std::max(0, k_draft);
 
             if (k_draft == 0) {
                 flush_pending_gdn_if_needed(stream_.get());
@@ -890,10 +930,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     set_inputs(tok_arr, round_pos);
                     ensure_kv_capacity(round_pos + 1);
                     stage_embed_if_host(tok_arr);
-                    if (state_->has_ple && !ple_uva) {
-                        stage_ple_from_slot(0, 0, tok_arr);
-                        state_->ple_ready_event[0].wait(stream_.get());
-                    }
+                    stage_ple_slot0_for_step(tok_arr);
                     const StepGraphKey key{
                         1,
                         use_fast_greedy ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk,
@@ -901,7 +938,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                         current_step_flags(paged_slot0, wants_sparse_qsa(round_pos + 1), false),
                         1,
                     };
-                    (void)run_step_graph(key, !state_->has_ple || ple_uva);
+                    (void)run_step_graph(key, allow_staged_ple_graph());
                     if (use_fast_greedy) {
                         cuda::sync_download(stream_.get());
                         state_->step_in_in_flight = false;
@@ -997,10 +1034,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const std::span<const int32_t> tok_span(batch_tokens.data(),
                                                     static_cast<std::size_t>(exec_rows));
             stage_embed_if_host(tok_span);
-            if (state_->has_ple && !ple_uva) {
-                stage_ple_from_slot(0, 0, tok_span);
-                state_->ple_ready_event[0].wait(stream_.get());
-            }
+            stage_ple_slot0_for_step(tok_span);
             if (m <= k_max_decode_m) {
                 CUDA_CHECK(cudaMemcpyAsync(state_->dev_prop_tokens, state_->host_draft_tokens_pinned,
                                            static_cast<std::size_t>(k_draft) * sizeof(int32_t),
@@ -1011,9 +1045,16 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 use_fast_greedy ? StepHeadKind::pruned_argmax
                                 : (use_fast_topk ? StepHeadKind::pruned_topk
                                                  : StepHeadKind::dense_logits);
-            solo_seal_wide = kv::is_sealed(state_->kv_fmt) && exec_rows > k_max_decode_m &&
-                             paged_slot0 && state_->num_full > 0 && seal_wide_ready;
+            const bool overlap_ctx_proj =
+                need_dflash_taps && can_overlap_draft_ctx_proj(exec_rows);
+            const uint8_t step_flags = current_step_flags(
+                paged_slot0, wants_sparse_qsa(round_pos + exec_rows), overlap_ctx_proj);
+            const StepGraphKey verify_key{
+                bucket_rows, head_kind, StepKind::solo_verify_only, step_flags, 1};
+            solo_seal_wide = verify_key.uses_solo_stash(state_->kv_fmt, state_->num_full);
             if (solo_seal_wide) {
+                SEPPIA_CHECK(state_->has_solo_stash(exec_rows),
+                             "qwen4: missing verification stash");
                 if (state_->flush_gdn_h2d_in_flight && state_->ev_flush_gdn_h2d_done) {
                     cuda::sync_stage(state_->ev_flush_gdn_h2d_done);
                     state_->flush_gdn_h2d_in_flight = false;
@@ -1032,14 +1073,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                            sizeof(kernels::SlotInput), cudaMemcpyHostToDevice,
                                            stream_.get()));
             }
-            const bool overlap_ctx_proj =
-                need_dflash_taps && can_overlap_draft_ctx_proj(exec_rows);
-            const uint8_t step_flags = current_step_flags(
-                paged_slot0, wants_sparse_qsa(round_pos + exec_rows), overlap_ctx_proj);
             const auto verify_t0 = std::chrono::steady_clock::now();
             const model::GraphCaptureResult replay = run_step_graph(
-                StepGraphKey{bucket_rows, head_kind, StepKind::solo_verify_only, step_flags, 1},
-                !state_->has_ple || ple_uva);
+                verify_key, allow_staged_ple_graph());
             if (overlap_ctx_proj && drafter_ != nullptr && state_->dev_taps != nullptr) {
                 drafter_->note_context_preprojected(state_->dev_taps, exec_rows);
             }
@@ -1179,7 +1215,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
         }
         const int keep_round_acc = round_len - 1;
-        if (round_len < raw_round_len && sampler.params.temperature > 0.0f && is_tree) {
+        if (round_len < raw_round_len && sampler.params.temperature > 0.0f && is_tree &&
+            tree_head == StepHeadKind::pruned_topk) {
             rng.counter -= static_cast<uint64_t>(raw_round_len - round_len);
         }
 
@@ -1194,6 +1231,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
         }
         stats.rounds += 1;
+        stats.draft_tokens += round_draft_tokens;
         stats.accepted_tokens += keep_round_acc;
         stats.generated_tokens += emit_n;
 
@@ -1204,6 +1242,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const bool pre_terminal = pre_cancel || hit_stop || hit_len || hit_ctx;
         const int keep_acc = pre_terminal ? std::max(0, emit_n - 1) : keep_round_acc;
 
+        SEPPIA_CHECK(valid_solo_commit(round_draft_tokens + 1, keep_acc + 1),
+                     "qwen4: verification commit exceeds live rows");
         round_gdn_commit.count = keep_acc + 1;
         state_->pending_gdn = {};
         state_->pending_gdn.solo_active = (state_->num_gdn > 0);
@@ -1224,6 +1264,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
             if (solo_seal_wide) {
                 commit_solo_seal_wide_slots(*state_, model_, keep_acc + 1, stream_.get());
             }
+        } else if (snap_mega_rollback && keep_acc < accepted) {
+            rollback_mega_truncated_state(round_gdn_commit, keep_acc + 1, accepted + 1, round_pos,
+                                          stream_.get());
         }
 
         shift_slot_ple_prev(

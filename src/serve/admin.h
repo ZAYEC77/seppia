@@ -44,9 +44,16 @@ struct RuntimeLimits {
     int tpm_limit = 0;
 };
 
+enum class AdmitStatus : uint8_t {
+    ok = 0,
+    rate_limited,
+    exceeds_tpm_limit,
+};
+
 struct AdmitResult {
+    AdmitStatus status = AdmitStatus::ok;
     bool allowed = true;
-    int retry_after_s = 1;
+    int retry_after_s = 0;
 };
 
 class RateLimiter {
@@ -58,6 +65,8 @@ class RateLimiter {
     void set_limits(int rpm_limit, int tpm_limit) noexcept;
     void set_clock(ClockFn clock_fn);
 
+    AdmitResult try_admit_rpm();
+    AdmitResult try_admit_tpm(int prompt_tokens);
     AdmitResult try_admit(int prompt_tokens);
     void charge_completion(int completion_tokens) noexcept;
 
@@ -92,6 +101,7 @@ struct AdminDeps {
     std::function<bool(uint64_t epoch, double timeout_s)> wait_drain;
     std::function<int()> in_flight_count;
     std::function<void(int)> set_max_connections;
+    std::function<void()> on_cache_flush;
     std::function<std::string(std::string_view job_id)> protocol_for_job;
     std::filesystem::path canonical_lora_dir;
     RuntimeLimits initial_limits{};

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -98,6 +99,13 @@ void test_limits(const fs::path& fixtures) {
     SEPPIA_TEST_THROWS((void)image::decode(red, small), image::Error);
     small = {};
     small.max_side_px = 39;
+    SEPPIA_TEST_THROWS((void)image::decode(red, small), image::Error);
+    small = {};
+    small.grid.image_extra_tokens = std::numeric_limits<int>::max();
+    SEPPIA_TEST_THROWS((void)image::decode(red, small), image::Error);
+    small = {};
+    small.tile_px = std::numeric_limits<int>::max();
+    small.grid.row_extra_tokens = small.max_tokens;
     SEPPIA_TEST_THROWS((void)image::decode(red, small), image::Error);
     SEPPIA_TEST_THROWS((void)image::decode({}), image::Error);
 }
@@ -261,9 +269,8 @@ void test_identity() {
     SEPPIA_TEST_EQ(image::token_id(0x0123456789abcdefull, 0), -1193066522);
 }
 
-void test_max_side_deferred_f32_resize_and_limits() {
-    auto make_solid_rgba_png = [](int width_px, int height_px, std::uint8_t r, std::uint8_t g,
-                                  std::uint8_t b, std::uint8_t a) -> std::vector<std::uint8_t> {
+std::vector<std::uint8_t> make_solid_rgba_png(int width_px, int height_px, std::uint8_t r,
+                                              std::uint8_t g, std::uint8_t b, std::uint8_t a) {
         auto append_be32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
             out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
             out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
@@ -378,7 +385,21 @@ void test_max_side_deferred_f32_resize_and_limits() {
         append_chunk(png, "IDAT", idat);
         append_chunk(png, "IEND", {});
         return png;
-    };
+}
+
+void test_deferred_smart_resize() {
+    const auto png = make_solid_rgba_png(2560, 1440, 80, 140, 210, 255);
+    image::Limits limits{};
+    limits.tile_px = 28;
+    limits.grid.tile_px = limits.tile_px;
+    limits.grid.resize_policy = image::ResizePolicy::smart_resize_deferred;
+    const auto decoded = image::decode(png, limits);
+    SEPPIA_TEST_EQ(decoded.height_px, 1440);
+    SEPPIA_TEST_EQ(decoded.width_px, 2560);
+    SEPPIA_TEST_CHECK(decoded.dims() == image::GridDims{48, 85, 4080});
+}
+
+void test_max_side_deferred_f32_resize_and_limits() {
 
     constexpr image::GridSpec k_deferred_grid{
         .tile_px = 28,
@@ -516,6 +537,45 @@ void test_max_side_deferred_f32_resize_and_limits() {
     SEPPIA_TEST_THROWS((void)image::decode(png256, impossible), image::Error);
 }
 
+void test_high_compression_8192x8192_png_and_webp_bombs_rejected() {
+    const std::vector<std::uint8_t> png_bomb = make_solid_rgba_png(8192, 8192, 0, 0, 0, 255);
+    image::Limits defaults{};
+    SEPPIA_TEST_THROWS((void)image::decode(png_bomb, defaults), image::Error);
+
+    std::vector<std::uint8_t> webp_vp8x_bomb;
+    auto push_bytes = [&](const char* s, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) {
+            webp_vp8x_bomb.push_back(static_cast<std::uint8_t>(s[i]));
+        }
+    };
+    auto push_le32 = [&](std::uint32_t v) {
+        webp_vp8x_bomb.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+        webp_vp8x_bomb.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+        webp_vp8x_bomb.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+        webp_vp8x_bomb.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+    };
+    auto push_le24 = [&](std::uint32_t v) {
+        webp_vp8x_bomb.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+        webp_vp8x_bomb.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+        webp_vp8x_bomb.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    };
+    push_bytes("RIFF", 4);
+    push_le32(22u);
+    push_bytes("WEBP", 4);
+    push_bytes("VP8X", 4);
+    push_le32(10u);
+    push_le32(0x12u);
+    push_le24(8192u - 1u);
+    push_le24(8192u - 1u);
+    SEPPIA_TEST_THROWS((void)image::decode(webp_vp8x_bomb, defaults), image::Error);
+
+    image::Limits tight_bytes{};
+    tight_bytes.max_pixels = 64 * 1024 * 1024;
+    tight_bytes.max_decoded_bytes = 64u << 20;
+    const std::vector<std::uint8_t> medium_png = make_solid_rgba_png(4096, 4096, 1, 2, 3, 255);
+    SEPPIA_TEST_THROWS((void)image::decode(medium_png, tight_bytes), image::Error);
+}
+
 }  // namespace
 
 int main() {
@@ -529,6 +589,8 @@ int main() {
         test_reduce(fixtures);
         test_fixtures(fixtures);
         test_identity();
+        test_deferred_smart_resize();
         test_max_side_deferred_f32_resize_and_limits();
+        test_high_compression_8192x8192_png_and_webp_bombs_rejected();
     });
 }

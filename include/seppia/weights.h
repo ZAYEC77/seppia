@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kernels/common/expert_types.h"
+#include "seppia/expert_types.h"
 #include "seppia/types.h"
 
 #include <array>
@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -552,7 +553,7 @@ inline void validate_expert(const Expert& e, int hidden, int inter, int experts,
             throw std::runtime_error("weights::validate_expert: cols not aligned to qk");
         }
         if (layout == ExpertLayout::s8tc_16x256) {
-            if (spec.s8tc_tile_bytes == 0 || (rows % 16) != 0 || (cols % 256) != 0 || cols > 8192) {
+            if (spec.s8tc_tile_bytes == 0 || (rows % 16) != 0 || (cols % 256) != 0) {
                 throw std::runtime_error("weights::validate_expert: invalid s8tc_16x256 layout");
             }
             if (is_w13 && gu == GateUpLayout::split && (inter_dim % 16) != 0) {
@@ -629,6 +630,15 @@ constexpr std::optional<std::size_t> storage_bytes(Storage type, std::size_t row
         return std::nullopt;
     }
     return blocks_per_row * block_bytes * rows;
+}
+
+constexpr std::span<const int64_t> squeeze_trailing_ones(std::span<const int64_t> shape,
+                                                         std::size_t min_rank = 1) noexcept {
+    std::size_t rank = shape.size();
+    while (rank > min_rank && shape[rank - 1u] == 1) {
+        --rank;
+    }
+    return shape.subspan(0, rank);
 }
 
 }  // namespace seppia::weights

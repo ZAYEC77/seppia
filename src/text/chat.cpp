@@ -3,6 +3,7 @@
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "text/pyjson.h"
 #include "text/unicode.h"
 
@@ -155,9 +156,18 @@ void validate_content(const Json* content, std::string_view role) {
             if (part.is_object()) {
                 const Json* type = detail::get_field(part, "type");
                 if (!detail::is_none(type)) {
+                    const bool is_image_part =
+                        *type == "image_url" || *type == "input_image" || *type == "image";
                     const bool is_thinking_part = role == "assistant" && *type == "thinking";
-                    if (!(*type == "text" || *type == "input_text" || *type == "image_url" ||
-                          *type == "input_image" || *type == "image" || is_thinking_part)) {
+                    const bool is_refusal_part = role == "assistant" && *type == "refusal";
+                    const bool is_output_text_part = role == "assistant" && *type == "output_text";
+                    if (is_image_part && role != "user" && role != "tool") {
+                        throw ChatError("image content parts are only supported in user and tool "
+                                        "messages (got role '" +
+                                        std::string(role) + "')");
+                    }
+                    if (!(*type == "text" || *type == "input_text" || is_image_part ||
+                          is_thinking_part || is_refusal_part || is_output_text_part)) {
                         throw ChatError("unsupported content part type " + py::repr(*type) +
                                         " (text and images only)");
                     }
@@ -166,6 +176,18 @@ void validate_content(const Json* content, std::string_view role) {
                         if (thinking == nullptr || !thinking->is_string()) {
                             throw ChatError(
                                 "thinking content part must have a string 'thinking' field");
+                        }
+                    } else if (is_refusal_part) {
+                        const Json* refusal = detail::get_field(part, "refusal");
+                        if (refusal == nullptr || !refusal->is_string()) {
+                            throw ChatError(
+                                "refusal content part must have a string 'refusal' field");
+                        }
+                    } else if (is_output_text_part) {
+                        const Json* text = detail::get_field(part, "text");
+                        if (text == nullptr || !text->is_string()) {
+                            throw ChatError(
+                                "output_text content part must have a string 'text' field");
                         }
                     }
                 }
@@ -176,6 +198,108 @@ void validate_content(const Json* content, std::string_view role) {
     } else if (!content->is_string()) {
         throw ChatError("message content must be a string, a list of parts, or null");
     }
+}
+
+struct NormalizedAssistantContent {
+    bool modified = false;
+    Json content;
+    std::string extracted_thinking;
+};
+
+NormalizedAssistantContent normalize_assistant_content(const Json& content) {
+    NormalizedAssistantContent res;
+    if (!content.is_array()) return res;
+    bool all_text = true;
+    std::string flat_text;
+    Json kept = Json::array();
+    for (const Json& part : content) {
+        if (part.is_string()) {
+            flat_text += part.get_ref<const std::string&>();
+            kept.push_back(part);
+            continue;
+        }
+        const Json* type = detail::get_field(part, "type");
+        if (type != nullptr && type->is_string()) {
+            const std::string& t = type->get_ref<const std::string&>();
+            if (t == "thinking") {
+                const Json* closed = detail::get_field(part, "closed");
+                if (closed != nullptr && closed->is_boolean() && !closed->get<bool>()) {
+                    all_text = false;
+                    kept.push_back(part);
+                } else {
+                    res.extracted_thinking +=
+                        detail::get_field(part, "thinking")->get_ref<const std::string&>();
+                    res.modified = true;
+                }
+                continue;
+            }
+            if (t == "refusal") {
+                const std::string& r =
+                    detail::get_field(part, "refusal")->get_ref<const std::string&>();
+                flat_text += r;
+                kept.push_back(Json{{"type", "text"}, {"text", r}});
+                res.modified = true;
+                continue;
+            }
+            if (t == "output_text") {
+                const std::string& tx =
+                    detail::get_field(part, "text")->get_ref<const std::string&>();
+                flat_text += tx;
+                kept.push_back(Json{{"type", "text"}, {"text", tx}});
+                res.modified = true;
+                continue;
+            }
+            if (t == "text" || t == "input_text") {
+                const Json* tx = detail::get_field(part, "text");
+                if (tx != nullptr && tx->is_string()) {
+                    flat_text += tx->get_ref<const std::string&>();
+                    kept.push_back(Json{{"type", "text"}, {"text", *tx}});
+                    if (t == "input_text") res.modified = true;
+                    continue;
+                }
+            }
+        }
+        all_text = false;
+        kept.push_back(part);
+    }
+    if (res.modified || all_text) {
+        res.modified = true;
+        res.content = all_text ? Json(std::move(flat_text)) : std::move(kept);
+    }
+    return res;
+}
+
+Json normalize_tools(const Json& tools) {
+    Json out = Json::array();
+    for (const Json& tool : tools) {
+        if (!tool.is_object()) {
+            throw ChatError(
+                "chat template error: Tools should either be a JSON schema, or a callable "
+                "function with type hints and a docstring suitable for auto-conversion to a "
+                "schema.");
+        }
+        const Json* fn = detail::get_field(tool, "function");
+        if (fn != nullptr && fn->is_object()) {
+            out.push_back(tool);
+            continue;
+        }
+        const Json* type = detail::get_field(tool, "type");
+        const bool is_function_or_untyped =
+            type == nullptr || type->is_null() ||
+            (type->is_string() && type->get_ref<const std::string&>() == "function");
+        const Json* name = detail::get_field(tool, "name");
+        if (is_function_or_untyped && name != nullptr && name->is_string()) {
+            Json fn_obj = Json::object();
+            for (const auto& [k, v] : tool.items()) {
+                if (k == "type") continue;
+                fn_obj[k] = v;
+            }
+            out.push_back(Json{{"type", "function"}, {"function", std::move(fn_obj)}});
+            continue;
+        }
+        out.push_back(tool);
+    }
+    return out;
 }
 
 Json normalize_messages(const Json& messages) {
@@ -198,6 +322,12 @@ Json normalize_messages(const Json& messages) {
         validate_content(detail::get_field(message, "content"), role);
 
         const bool is_assistant = role == "assistant";
+        const Json* raw_content = detail::get_field(message, "content");
+        NormalizedAssistantContent norm_assistant;
+        if (is_assistant && raw_content != nullptr && raw_content->is_array()) {
+            norm_assistant = normalize_assistant_content(*raw_content);
+        }
+
         const Json* rc = detail::get_field(message, "reasoning_content");
         const Json* reasoning = detail::get_field(message, "reasoning");
         const Json* thinking = detail::get_field(message, "thinking");
@@ -206,13 +336,19 @@ Json normalize_messages(const Json& messages) {
 
         const Json* effective_rc =
             promote_reasoning ? reasoning : (rc != nullptr && !rc->is_null() ? rc : nullptr);
+        Json extracted_thinking_json;
         const Json* alias_reasoning = nullptr;
-        if (effective_rc != nullptr) {
+        const bool has_extracted_thinking = !norm_assistant.extracted_thinking.empty();
+        if (effective_rc != nullptr && (!has_extracted_thinking || py::truthy(*effective_rc))) {
             alias_reasoning = effective_rc;
-        } else if (thinking != nullptr && !thinking->is_null()) {
+        } else if (thinking != nullptr && !thinking->is_null() &&
+                   (!has_extracted_thinking || py::truthy(*thinking))) {
             alias_reasoning = thinking;
         } else if (!is_assistant && reasoning != nullptr && !reasoning->is_null()) {
             alias_reasoning = reasoning;
+        } else if (has_extracted_thinking) {
+            extracted_thinking_json = Json(norm_assistant.extracted_thinking);
+            alias_reasoning = &extracted_thinking_json;
         }
         const bool prepend_thinking =
             alias_reasoning != nullptr && (thinking == nullptr || thinking->is_null());
@@ -246,7 +382,11 @@ Json normalize_messages(const Json& messages) {
             if (k == "role") {
                 m[k] = std::string(role);
             } else if (k == "content") {
-                if (!v.is_null()) m[k] = v;
+                if (norm_assistant.modified) {
+                    m[k] = std::move(norm_assistant.content);
+                } else if (!v.is_null()) {
+                    m[k] = v;
+                }
             } else if (is_assistant && k == "reasoning") {
                 continue;
             } else if (is_assistant && k == "tool_calls") {
@@ -324,6 +464,208 @@ Json content_parts(const Json& content) {
         parts.push_back(std::move(p));
     }
     return parts;
+}
+
+bool is_role_alternation_error(std::string_view msg) {
+    std::string lower;
+    lower.reserve(msg.size());
+    for (unsigned char c : msg) {
+        lower.push_back(
+            (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c));
+    }
+    const auto has = [&](std::string_view needle) noexcept {
+        return lower.find(needle) != std::string::npos;
+    };
+    if (has("alternate") || has("system message") || has("system role") ||
+        has("user and assistant") || has("user/assistant")) {
+        return true;
+    }
+    return (has("role") || has("user")) &&
+           (has("must be") || has("must start") || has("first message") || has("last message") ||
+            has("not supported"));
+}
+
+bool has_nonempty_content(const Json* content) noexcept {
+    if (content == nullptr || content->is_null()) return false;
+    if (content->is_string()) return !content->get_ref<const std::string&>().empty();
+    if (content->is_array()) return !content->empty();
+    return true;
+}
+
+void merge_message_content(Json& dst, const Json& src, bool parts_mode) {
+    if (!has_nonempty_content(&src)) return;
+    if (!has_nonempty_content(&dst)) {
+        dst = src;
+        return;
+    }
+    if (dst.is_string() && src.is_string()) {
+        dst = dst.get_ref<const std::string&>() + "\n\n" + src.get_ref<const std::string&>();
+        return;
+    }
+    auto to_parts = [](const Json& v) -> Json {
+        if (v.is_array()) return v;
+        if (v.is_string()) return Json::array({Json{{"type", "text"}, {"text", v}}});
+        return Json::array({v});
+    };
+    Json merged = to_parts(dst);
+    Json extra = to_parts(src);
+    bool joined_text = false;
+    if (!merged.empty() && !extra.empty() && merged.back().is_object() &&
+        extra.front().is_object()) {
+        const Json* lt = detail::get_field(merged.back(), "type");
+        const Json* ltxt = detail::get_field(merged.back(), "text");
+        const Json* ft = detail::get_field(extra.front(), "type");
+        const Json* ftxt = detail::get_field(extra.front(), "text");
+        if (lt != nullptr && lt->is_string() && *lt == "text" && ltxt != nullptr &&
+            ltxt->is_string() && ft != nullptr && ft->is_string() && *ft == "text" &&
+            ftxt != nullptr && ftxt->is_string()) {
+            merged.back()["text"] =
+                ltxt->get_ref<const std::string&>() + "\n\n" + ftxt->get_ref<const std::string&>();
+            joined_text = true;
+        }
+    }
+    for (std::size_t i = joined_text ? 1u : 0u; i < extra.size(); ++i) {
+        merged.push_back(std::move(extra[i]));
+    }
+    dst = parts_mode ? content_parts(merged) : std::move(merged);
+}
+
+void merge_assistant_fields(Json& dst, const Json& src, bool parts_mode) {
+    if (const Json* c = detail::get_field(src, "content")) {
+        merge_message_content(dst["content"], *c, parts_mode);
+    }
+    auto merge_text_field = [&](const char* key) {
+        const Json* s = detail::get_field(src, key);
+        if (s == nullptr || !s->is_string() || s->get_ref<const std::string&>().empty()) return;
+        const Json* d = detail::get_field(dst, key);
+        if (d == nullptr || !d->is_string() || d->get_ref<const std::string&>().empty()) {
+            dst[key] = *s;
+        } else {
+            dst[key] = d->get_ref<const std::string&>() + "\n\n" + s->get_ref<const std::string&>();
+        }
+    };
+    merge_text_field("reasoning_content");
+    merge_text_field("thinking");
+    if (const Json* calls = detail::get_field(src, "tool_calls");
+        calls != nullptr && calls->is_array() && !calls->empty()) {
+        Json& dst_calls = dst["tool_calls"];
+        if (!dst_calls.is_array()) dst_calls = Json::array();
+        for (const Json& tc : *calls) dst_calls.push_back(tc);
+    }
+    if (const Json* pfx = detail::get_field(src, "prefix"); pfx != nullptr) {
+        dst["prefix"] = *pfx;
+    }
+}
+
+Json coalesce_alternating_messages(const Json& messages, bool fold_leading_system,
+                                   bool parts_mode) {
+    if (!messages.is_array() || messages.empty()) return messages;
+
+    Json system_msg;
+    bool has_system = false;
+    Json conv = Json::array();
+
+    auto role_of = [](const Json& m) noexcept -> std::string_view {
+        const Json* r = detail::get_field(m, "role");
+        return (r != nullptr && r->is_string()) ? std::string_view(r->get_ref<const std::string&>())
+                                                : std::string_view{};
+    };
+    auto has_tool_calls = [](const Json& m) noexcept -> bool {
+        const Json* tc = detail::get_field(m, "tool_calls");
+        return tc != nullptr && tc->is_array() && !tc->empty();
+    };
+
+    for (const Json& raw : messages) {
+        const std::string_view role = role_of(raw);
+        if (role == "system" && conv.empty()) {
+            if (!has_system) {
+                system_msg = raw;
+                has_system = true;
+            } else if (const Json* c = detail::get_field(raw, "content")) {
+                merge_message_content(system_msg["content"], *c, parts_mode);
+            }
+            continue;
+        }
+        Json m = raw;
+        std::string_view eff_role = role;
+        if (eff_role == "system") {
+            m["role"] = "user";
+            eff_role = "user";
+        }
+        if (eff_role == "user" && !conv.empty() && role_of(conv.back()) == "user") {
+            if (const Json* c = detail::get_field(m, "content")) {
+                merge_message_content(conv.back()["content"], *c, parts_mode);
+            }
+            continue;
+        }
+        if (eff_role == "assistant" && !conv.empty() && role_of(conv.back()) == "assistant" &&
+            !has_tool_calls(conv.back())) {
+            merge_assistant_fields(conv.back(), m, parts_mode);
+            continue;
+        }
+        conv.push_back(std::move(m));
+    }
+
+    auto make_empty_msg = [](const char* role) -> Json {
+        return Json{{"role", role}, {"content", ""}};
+    };
+
+    if (fold_leading_system && has_system) {
+        if (!conv.empty() && role_of(conv.front()) == "user") {
+            Json combined = system_msg.contains("content") ? system_msg["content"] : Json("");
+            if (const Json* c = detail::get_field(conv.front(), "content")) {
+                merge_message_content(combined, *c, parts_mode);
+            }
+            conv.front()["content"] = std::move(combined);
+        } else {
+            system_msg["role"] = "user";
+            Json next = Json::array();
+            next.push_back(std::move(system_msg));
+            for (Json& item : conv) next.push_back(std::move(item));
+            conv = std::move(next);
+        }
+        has_system = false;
+    }
+
+    Json out = Json::array();
+    if (has_system) out.push_back(std::move(system_msg));
+
+    if (conv.empty()) {
+        out.push_back(make_empty_msg("user"));
+        return out;
+    }
+
+    std::size_t expected_idx = 0;
+    for (Json& m : conv) {
+        const std::string_view role = role_of(m);
+        if (role == "tool") {
+            if (expected_idx == 0) {
+                out.push_back(make_empty_msg("user"));
+                ++expected_idx;
+            }
+            out.push_back(std::move(m));
+            continue;
+        }
+        if (role == "assistant" && has_tool_calls(m)) {
+            if ((expected_idx & 1u) == 0u) {
+                out.push_back(make_empty_msg("user"));
+                ++expected_idx;
+            }
+            out.push_back(std::move(m));
+            continue;
+        }
+        const bool want_user = (expected_idx & 1u) == 0u;
+        if (role == "user" && !want_user) {
+            out.push_back(make_empty_msg("assistant"));
+            ++expected_idx;
+        } else if (role == "assistant" && want_user) {
+            out.push_back(make_empty_msg("user"));
+            ++expected_idx;
+        }
+        out.push_back(std::move(m));
+        ++expected_idx;
+    }
+    return out;
 }
 
 std::string_view quantized_effort(const Json& effort, bool thinking) {
@@ -468,23 +810,37 @@ ChatFormat load_from_gguf(const gguf::File& file, DialectArg&& dialect_arg) {
     }
 }
 
+std::string read_sidecar_chat_template(const std::filesystem::path& resolved) {
+    if (auto jinja = checkpoint::read_optional_meta_text(resolved, "chat_template.jinja");
+        jinja.has_value() && !jinja->empty()) {
+        return std::move(*jinja);
+    }
+    if (const auto tok_cfg =
+            checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json")) {
+        const auto j = nlohmann::json::parse(*tok_cfg);
+        if (j.is_object() && j.contains("chat_template") && j["chat_template"].is_string()) {
+            return j["chat_template"].get<std::string>();
+        }
+    }
+    return {};
+}
+
 template <class DialectArg>
 ChatFormat load_from_path(const std::filesystem::path& model_path, DialectArg&& dialect_arg) {
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
     if (auto pg = checkpoint::open_primary_gguf(resolved)) {
+        const auto gguf_tmpl = pg->kv_string("tokenizer.chat_template");
+        if (gguf_tmpl.has_value() && !gguf_tmpl->empty()) {
+            return ChatFormat::from_gguf(*pg, std::forward<DialectArg>(dialect_arg));
+        }
+        if (const std::string sidecar_tmpl = read_sidecar_chat_template(resolved);
+            !sidecar_tmpl.empty()) {
+            return ChatFormat::from_parts(Tokenizer::load(resolved), sidecar_tmpl,
+                                          std::forward<DialectArg>(dialect_arg));
+        }
         return ChatFormat::from_gguf(*pg, std::forward<DialectArg>(dialect_arg));
     }
-    std::string tmpl =
-        checkpoint::read_optional_meta_text(resolved, "chat_template.jinja").value_or("");
-    if (tmpl.empty()) {
-        if (const auto tok_cfg =
-                checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json")) {
-            const auto j = nlohmann::json::parse(*tok_cfg);
-            if (j.is_object() && j.contains("chat_template") && j["chat_template"].is_string()) {
-                tmpl = j["chat_template"].get<std::string>();
-            }
-        }
-    }
+    const std::string tmpl = read_sidecar_chat_template(resolved);
     return ChatFormat::from_parts(Tokenizer::load(resolved), tmpl,
                                   std::forward<DialectArg>(dialect_arg));
 }
@@ -499,6 +855,7 @@ Json normalize_effort(const Json& effort) {
     Json value = effort;
     if (effort.is_string()) {
         const std::string key = uni::py_lower(uni::py_strip(effort.get_ref<const std::string&>()));
+        if (key == "off") return Json("none");
         for (const std::string_view level : k_effort_levels) {
             if (key == level) return Json(key);
         }
@@ -576,10 +933,13 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
 
     switch (dialect.framing) {
         case ChatFraming::inline_tags: {
+            const bool inherit_probe_turn = dialect.effort_policy != EffortPolicy::three_tier_lhm;
             const std::string_view turn_open =
-                dialect.turn_open.empty() ? dialect.probe_token : dialect.turn_open;
+                (dialect.turn_open.empty() && inherit_probe_turn) ? dialect.probe_token
+                                                                  : dialect.turn_open;
             const std::string_view turn_close =
-                dialect.turn_close.empty() ? dialect.probe_token_alt : dialect.turn_close;
+                (dialect.turn_close.empty() && inherit_probe_turn) ? dialect.probe_token_alt
+                                                                   : dialect.turn_close;
             resolve_optional_id(tok, turn_open, data->turn_open_id);
             resolve_optional_id(tok, turn_close, data->turn_close_id);
             resolve_optional_id(tok, dialect.think_open, data->think_open_id);
@@ -778,9 +1138,16 @@ ChatFormat::GrammarSpec ChatFormat::grammar_spec() const {
         case ChatFraming::recipient_header:
             spec.trigger_sequence = data_->trigger_sequence;
             spec.structured_trigger_sequence = data_->structured_trigger_sequence;
+            if (data_->turn_open_id >= 0) spec.turn_open_token = data_->turn_open_id;
             if (data_->turn_close_id >= 0) spec.soft_stop_token = data_->turn_close_id;
+            if (data_->message_sep_id >= 0) spec.message_sep_token = data_->message_sep_id;
             if (data_->tool_open_id >= 0) spec.tool_open_token = data_->tool_open_id;
             if (data_->tool_close_id >= 0) spec.tool_close_token = data_->tool_close_id;
+            spec.recipient_prefix = data_->dialect.recipient_prefix;
+            spec.thinking_channel = data_->dialect.thinking_channel;
+            spec.thinking_channel_alt = data_->dialect.thinking_channel_alt;
+            spec.text_channel = data_->dialect.text_channel;
+            spec.allow_bare_recipient_switch = data_->dialect.allow_bare_recipient_switch;
             return spec;
     }
     return spec;
@@ -795,12 +1162,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     Json msgs = normalize_messages(messages);
     if (!tools.is_null() && !tools.is_array()) throw ChatError("'tools' must be a list", "tools");
     const ChatDialect& d = data_->dialect;
-    const bool effort_off_alias =
-        d.effort_policy != EffortPolicy::passthrough && options.reasoning_effort.is_string() &&
-        uni::py_lower(uni::py_strip(options.reasoning_effort.get_ref<const std::string&>())) ==
-            "off";
-    const Json effort =
-        normalize_effort(effort_off_alias ? Json("none") : options.reasoning_effort);
+    const Json effort = normalize_effort(options.reasoning_effort);
 
     Json context = Json::object();
     if (!options.template_kwargs.is_null() && !options.template_kwargs.is_object()) {
@@ -829,15 +1191,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     }
     Json tool_schemas = nullptr;
     if (tools.is_array() && !tools.empty()) {
-        for (const Json& tool : tools) {
-            if (!tool.is_object()) {
-                throw ChatError(
-                    "chat template error: Tools should either be a JSON schema, or a callable "
-                    "function with type hints and a docstring suitable for auto-conversion to a "
-                    "schema.");
-            }
-        }
-        tool_schemas = tools;
+        tool_schemas = normalize_tools(tools);
     }
     const bool has_tools = tools.is_array() && !tools.empty();
     context["messages"] = std::move(msgs);
@@ -855,6 +1209,10 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     }
 
     if (!options.response_json_schema.empty()) {
+        if (!parse::check_json_depth(options.response_json_schema)) {
+            throw ChatError("response_json_schema exceeds maximum JSON nesting depth",
+                            "response_format");
+        }
         Json parsed_schema;
         try {
             parsed_schema = Json::parse(options.response_json_schema);
@@ -932,7 +1290,28 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     try {
         rendered = data_->chat_template.render_parts(context);
     } catch (const TemplateError& e) {
-        throw ChatError(std::string("chat template error: ") + e.what());
+        const std::string first_err = e.what();
+        if (!is_role_alternation_error(first_err)) {
+            throw ChatError("chat template error: " + first_err);
+        }
+        bool recovered = false;
+        for (const bool fold_sys : {false, true}) {
+            Json retry_msgs = coalesce_alternating_messages(context["messages"], fold_sys,
+                                                            d.normalize_content_parts);
+            if (retry_msgs == context["messages"]) continue;
+            Json retry_ctx = context;
+            retry_ctx["messages"] = std::move(retry_msgs);
+            try {
+                rendered = data_->chat_template.render_parts(retry_ctx);
+                context["messages"] = std::move(retry_ctx["messages"]);
+                recovered = true;
+                break;
+            } catch (const TemplateError&) {
+            }
+        }
+        if (!recovered) {
+            throw ChatError("chat template error: " + first_err);
+        }
     }
     bool appended_gen_prompt = false;
     switch (data_->framing()) {
@@ -1056,6 +1435,11 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
                 break;
             }
         }
+    } else if (appended_gen_prompt && !prompt.prefill_ids.empty() &&
+               prompt.ids.size() > prompt.prefill_ids.size() &&
+               std::equal(prompt.prefill_ids.rbegin(), prompt.prefill_ids.rend(),
+                          prompt.ids.rbegin())) {
+        prompt.gen_prompt_tokens = static_cast<int>(prompt.prefill_ids.size());
     }
     return prompt;
 }

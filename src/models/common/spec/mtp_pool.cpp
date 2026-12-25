@@ -458,23 +458,6 @@ int MtpBatchStaging::collect_warm_buckets(std::span<const int> slot_counts,
     return count;
 }
 
-bool MtpBatchStaging::has_warm_vram_headroom(std::size_t vram_floor_bytes,
-                                             const char* clamped_reason) noexcept {
-    constexpr std::size_t k_graph_warm_min_free_bytes = std::size_t{256} << 20;
-    const std::size_t stop_floor_bytes = std::max(vram_floor_bytes, k_graph_warm_min_free_bytes);
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    if (free_bytes < stop_floor_bytes) {
-        perf::state().note("graph_warm_clamped", clamped_reason);
-        return false;
-    }
-    return true;
-}
-
 void MtpBatchStaging::stage_warm_inputs_and_upload(int exec_slots, int steps, Stream stream) {
     drain_in_flight();
     MtpBatchDeviceInputs& hin = host_params()->in;
@@ -499,7 +482,12 @@ void MtpBatchStaging::stage_warm_inputs_and_upload(int exec_slots, int steps, St
                                cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
 }
 
-void MtpBatchStaging::clear_device_params(Stream stream) {
+void MtpBatchStaging::clear_warm_inputs(MtpSlotPool& pool, int touched_slots, Stream stream) {
+    if (!touched_slots) return;
+    for (int slot = 0; slot < touched_slots; ++slot) {
+        pool.reset_slot(slot, stream);
+        pool.zero_slot_kv(slot, stream);
+    }
     CUDA_CHECK(cudaMemsetAsync(dev_params_, 0, sizeof(MtpBatchParams),
                                static_cast<cudaStream_t>(stream)));
     cuda::sync_setup(stream);
@@ -664,13 +652,17 @@ MtpBatchStaging::FilteredBatch MtpBatchStaging::filter_slots(
     int max_steps) const noexcept {
     FilteredBatch out{};
     if (!pool.initialized() || slots.empty() || max_steps <= 0) return out;
+    static_assert(k_mtp_max_neural_slots <= 64);
     const int capped_steps = std::min(max_steps, k_max_steps);
     const std::size_t scan_n = std::min<std::size_t>(slots.size(), k_max_batch_slots);
+    uint64_t seen_slots = 0;
     for (std::size_t i = 0; i < scan_n; ++i) {
         const draft::ProposeSlot& req = slots[i];
         if (req.slot_id < 0 || req.slot_id >= pool.slot_count() || req.max_draft_tokens <= 0) {
             continue;
         }
+        const uint64_t slot_bit = uint64_t{1} << static_cast<unsigned>(req.slot_id);
+        if ((seen_slots & slot_bit) != 0) continue;
         const int abs_pos0 = req.token_pos - 1;
         const MtpSlotView& st = pool.slot(req.slot_id);
         if (abs_pos0 < 0 || st.pending_h_pos != abs_pos0) continue;
@@ -678,6 +670,7 @@ MtpBatchStaging::FilteredBatch MtpBatchStaging::filter_slots(
         if (rem <= 0) continue;
         const int steps_i = std::min({req.max_draft_tokens, capped_steps, rem});
         if (steps_i <= 0) continue;
+        seen_slots |= slot_bit;
         out.request_indices[static_cast<std::size_t>(out.active_count)] = static_cast<int>(i);
         out.effective_steps[static_cast<std::size_t>(out.active_count)] = steps_i;
         out.max_effective_steps = std::max(out.max_effective_steps, steps_i);
@@ -725,8 +718,14 @@ draft::BatchProposeHandle MtpBatchStaging::launch_d2h_and_build_handle(const Fil
     handle.draft_tokens_dev = dev_params_->out.draft_tokens;
     handle.draft_stride_tokens = k_max_steps;
     handle.request_to_batch_idx.fill(-1);
+    handle.draft_counts.fill(0);
+    handle.has_slot_draft_counts = true;
     for (int bi = 0; bi < batch.active_count; ++bi) {
         const int req_idx = request_indices_[static_cast<std::size_t>(bi)];
+        if (bi < draft::k_max_handle_slots) {
+            handle.draft_counts[static_cast<std::size_t>(bi)] =
+                static_cast<int8_t>(batch.effective_steps[static_cast<std::size_t>(bi)]);
+        }
         if (req_idx >= 0 && req_idx < draft::k_max_handle_slots) {
             handle.request_to_batch_idx[static_cast<std::size_t>(req_idx)] =
                 static_cast<int8_t>(bi);

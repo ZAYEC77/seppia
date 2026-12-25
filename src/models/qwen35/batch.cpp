@@ -4,11 +4,9 @@
 #include "core/cuda_check.h"
 #include "core/perf.h"
 #include "kernels/common/tree_spec.h"
-#include "models/common/footprint.h"
+#include "models/common/head_policy.h"
 #include "models/common/spec/draft_io.h"
 #include "models/common/spec/round.h"
-#include "seppia/memory_plan.h"
-#include "seppia/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -63,193 +61,68 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                                       std::size_t vram_floor_bytes) {
     if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
 
-    constexpr std::size_t k_min_free_bytes = std::size_t{256} << 20;
-    constexpr std::size_t k_post_warm_runtime_slack_bytes = std::size_t{64} << 20;
-    const std::size_t solo_stop_floor = std::max(vram_floor_bytes, k_min_free_bytes);
-    std::size_t batch_stop_floor = vram::sat_add(solo_stop_floor, k_post_warm_runtime_slack_bytes);
-    if (state_->kv_vmm && !batch_spec().has_offloaded_experts &&
-        weights_->moe_cache.has_planes() && state_->mapped_kv_pages < state_->max_kv_pages &&
-        state_->num_full > 0) {
-        const int page_tokens = kernels::attn::k_kv_page_tokens;
-        const int steady_target_pages = std::min(
-            state_->max_kv_pages,
-            state_->mapped_kv_pages + math::ceil_div(gpu::k_kv_grow_steady_tokens, page_tokens));
-        const std::size_t steady_delta = vram::sat_sub(
-            kv_vmm_mapped_bytes(state_->kv_fmt, steady_target_pages, model_,
-                                k_kv_vmm_granularity_bytes),
-            kv_vmm_mapped_bytes(state_->kv_fmt, std::max(1, state_->mapped_kv_pages), model_,
-                                k_kv_vmm_granularity_bytes));
-        batch_stop_floor = vram::sat_add(
-            batch_stop_floor, vram::sat_add(steady_delta, gpu::k_kv_grow_headroom_bytes));
-    }
-    auto has_headroom = [&](bool is_optional_batch) -> bool {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        const std::size_t limit_bytes = is_optional_batch ? batch_stop_floor : solo_stop_floor;
-        if (free_bytes < limit_bytes) {
-            if (free_bytes < solo_stop_floor) {
-                perf::state().note("graph_warm_clamped",
-                                   "qwen35: stopped boot batch graph pre-warm at VRAM floor");
+    const bool fast = state_->pruned_unembed.ready ||
+                      kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
+    const bool taps = drafter_ && drafter_->has_taps();
+    const bool trees = fast && batch_spec().supports_batch_trees;
+    const Stream stream = stream_.get();
+    step_graphs_.prepare(vram_floor_bytes, [&] {
+        for (int slots : slot_buckets) {
+            if (slots < 1 || slots > state_->max_slots) continue;
+            prepare_decode(*this, slots, fast, taps);
+            if (slots == 1 && state_->max_slots > 1) prepare_decode(*this, 1, fast, taps, 1);
+            for (int rows : verify_row_buckets) {
+                if (rows <= slots || rows > slots * k_max_decode_m ||
+                    step_row_bucket_for(rows) > state_->batch_logits_rows) continue;
+                const bool tree = trees && slots >= 2 && slots <= kernels::k_max_batch_tree_slots &&
+                                  rows >= slots * 4;
+                prepare_verify(*this, slots, rows, fast, taps, tree);
             }
-            return false;
         }
-        return true;
-    };
-
-    struct WarmPair {
-        uint8_t rows = 1;
-        uint8_t slots = 1;
-    };
-    std::vector<WarmPair> pairs;
-    auto push_pair = [&](int raw_rows, int raw_slots) {
-        if (raw_rows <= 0 || raw_slots <= 0) return;
-        const uint8_t br = step_row_bucket_for(raw_rows);
-        if (static_cast<int>(br) > state_->batch_logits_rows) return;
-        const int bs_i = std::min<int>(
-            static_cast<int>(br), models::pick_slot_bucket(raw_slots, state_->max_slots));
-        const auto bs = static_cast<uint8_t>(std::max(1, bs_i));
-        for (const WarmPair& p : pairs) {
-            if (p.rows == br && p.slots == bs) return;
-        }
-        pairs.push_back(WarmPair{br, bs});
-    };
-
-    std::vector<int> unique_slots;
-    for (int s : slot_buckets) {
-        if (s <= 0) continue;
-        const int sb = models::pick_slot_bucket(s, state_->max_slots);
-        if (std::find(unique_slots.begin(), unique_slots.end(), sb) == unique_slots.end()) {
-            unique_slots.push_back(sb);
-        }
-    }
-    if (unique_slots.empty()) {
-        for (int sb : {1, 2, 4, 8}) {
-            if (sb <= state_->max_slots) unique_slots.push_back(sb);
-        }
-    }
-    for (int sb : unique_slots) push_pair(sb, sb);
-    for (int sb : unique_slots) {
-        for (int r : verify_row_buckets) {
-            if (r >= sb && r <= sb * 8) push_pair(r, sb);
-        }
-    }
-
-    const bool has_fast_head =
-        state_->pruned_unembed.ready ||
-        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
-
-    Stream stream = stream_.get();
-    auto warm_key = [&](const StepGraphKey& key, bool is_optional_batch = false) -> bool {
-        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
-        if (step_graphs_.contains(key)) return true;
-        if (!has_headroom(is_optional_batch)) return false;
-        const BatchStepSlots bs{
-            .slots_dev = state_->sampler.slot_inputs_dev(),
-            .bucket_slots = static_cast<int>(key.bucket_slots),
-            .slot_trees_dev = key.batch_tree() ? state_->dev_batch_trees : nullptr,
-            .slot_rope_deltas_dev = state_->dev_step_in->slot_rope_deltas,
+        if (!fast || !drafter_ || verify_row_buckets.empty() || weights_->embed_on_host ||
+            kv::is_sealed(state_->kv_fmt)) return;
+        const int cap = std::min({state_->batch_logits_rows, state_->gdn_stash_max_rows,
+                                  state_->max_ctx, *std::ranges::max_element(verify_row_buckets)});
+        const auto solo = [&](int rows, StepKind mode, StepHeadKind head) {
+            if (rows > cap) return;
+            uint8_t solo_flags =
+                current_step_flags(true, false, false, can_overlap_draft_ctx_proj(rows));
+            if (mode == StepKind::solo_drafter_mega) solo_flags |= k_step_flag_solo_tree;
+            const StepGraphKey key{static_cast<uint8_t>(rows), head, mode, solo_flags, 1};
+            prepare_solo(*this, rows, [&](std::span<const int32_t>) {
+                wait_step_in_consumed();
+                StepInDev in{};
+                in.active_rows = rows;
+                in.cur_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
+                in.solo_args.top_k = head == StepHeadKind::pruned_argmax ? 1 : k_graph_top_k;
+                in.solo_args.top_p = 1.0f;
+                std::ranges::fill(in.draft_src_idx, -1);
+                stage_step_in(in, stream);
+                const auto proposal = kernels::make_linear_tree_spec(rows);
+                if (mode == StepKind::solo_drafter_mega) {
+                    CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, &proposal, sizeof(proposal),
+                                               cudaMemcpyHostToDevice, stream));
+                }
+                (void)run_step_graph(key, true, nullptr, nullptr);
+                cuda::sync_setup(stream);
+            });
         };
-        const BatchStepSlots* bs_ptr = (key.mode == StepKind::batch_verify) ? &bs : nullptr;
-        const auto replay = model::capture_only(step_graphs_, key, stream, [&] {
-            nn::Ctx ctx = nn::Ctx::over(state_->decode_scratch.data(),
-                                        state_->decode_scratch.capacity_bytes(), stream);
-            forward_step(ctx, key, bs_ptr);
-        });
-        if (replay.status == model::GraphReplay::fallback) {
-            perf::state().note("graph_warm_capture_failed",
-                               replay.error ? replay.error
-                                            : "qwen35: boot step graph capture fallback");
-        }
-        return true;
-    };
-
-    const uint8_t base_flags = current_step_flags(true, false, false, false);
-    if (has_fast_head) {
-        for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
-            if (!warm_key(StepGraphKey{1, hk, StepKind::linear_decode, base_flags, 1})) return;
-            if (drafter_ != nullptr && !weights_->embed_on_host && !kv::is_sealed(state_->kv_fmt) &&
-                state_->gdn_stash_max_rows >= k_max_decode_m) {
-                if (drafter_->supports_tree_mode()) {
-                    for (int solo_m : {k_evict_tree_m, k_max_decode_m}) {
-                        const uint8_t mflags = current_step_flags(
-                            true, false, false, can_overlap_draft_ctx_proj(solo_m));
-                        if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
-                                                   StepKind::solo_drafter_mega, mflags, 1})) {
-                            return;
-                        }
-                    }
-                } else {
-                    const int max_linear_m =
-                        std::clamp(drafter_->max_tokens() + 1, 2, k_max_decode_m);
-                    for (int solo_m = 2; solo_m <= max_linear_m; ++solo_m) {
-                        const uint8_t vflags = current_step_flags(
-                            true, false, false, can_overlap_draft_ctx_proj(solo_m));
-                        if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
-                                                   StepKind::solo_verify_only, vflags, 1})) {
-                            return;
-                        }
-                    }
+        for (StepHeadKind head : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
+            if (drafter_->supports_tree_mode()) {
+                for (int rows : {k_evict_tree_m, k_max_decode_m}) {
+                    solo(rows, StepKind::solo_drafter_mega, head);
                 }
-                for (int wide_rows : {draft::DraftPolicy::k_cascade_bucket_rows, 32}) {
-                    if (wide_rows > state_->gdn_stash_max_rows ||
-                        wide_rows > state_->batch_logits_rows) {
-                        continue;
-                    }
-                    const uint8_t wflags = current_step_flags(
-                        true, false, false, can_overlap_draft_ctx_proj(wide_rows));
-                    if (!warm_key(StepGraphKey{static_cast<uint8_t>(wide_rows), hk,
-                                               StepKind::solo_verify_only, wflags, 1})) {
-                        return;
-                    }
+            } else {
+                const int limit = std::min(drafter_->max_tokens() + 1, k_max_decode_m);
+                for (int rows = 2; rows <= limit; ++rows) {
+                    solo(rows, StepKind::solo_verify_only, head);
                 }
             }
-        }
-    }
-    if (has_fast_head && batch_spec().supports_batch_trees) {
-        const std::array<WarmPair, 5> tree_pairs = {
-            {{16, 2}, {16, 4}, {20, 4}, {24, 4}, {32, 4}}};
-        for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
-            for (const WarmPair& tp : tree_pairs) {
-                if (static_cast<int>(tp.slots) > state_->max_slots ||
-                    static_cast<int>(tp.rows) > state_->batch_logits_rows) {
-                    continue;
-                }
-                const uint8_t tflags =
-                    current_step_flags(true, false, false,
-                                       can_overlap_draft_ctx_proj(static_cast<int>(tp.rows))) |
-                    k_step_flag_batch_tree;
-                if (!warm_key(StepGraphKey{tp.rows, hk, StepKind::batch_verify, tflags, tp.slots},
-                              true)) {
-                    return;
-                }
+            for (int rows : {draft::DraftPolicy::k_cascade_bucket_rows, 32}) {
+                solo(rows, StepKind::solo_verify_only, head);
             }
         }
-    }
-    for (StepHeadKind hk :
-         {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk, StepHeadKind::dense_logits}) {
-        if (hk != StepHeadKind::dense_logits && !has_fast_head) continue;
-        for (const WarmPair& p : pairs) {
-            if (hk != StepHeadKind::dense_logits &&
-                static_cast<int>(p.rows) > kernels::head::pruned::k_max_batch_rows) {
-                continue;
-            }
-            if (hk == StepHeadKind::dense_logits && p.rows > p.slots && p.rows > 16) continue;
-            const bool want_ctx = can_overlap_draft_ctx_proj(static_cast<int>(p.rows));
-            for (bool ctx_proj : {true, false}) {
-                if (ctx_proj && !want_ctx) continue;
-                if (!ctx_proj && want_ctx && p.rows != p.slots) continue;
-                const uint8_t flags = current_step_flags(true, false, false, ctx_proj);
-                if (!warm_key(StepGraphKey{p.rows, hk, StepKind::batch_verify, flags, p.slots},
-                              true)) {
-                    return;
-                }
-            }
-        }
-    }
+    });
 }
 
 SlotSampleResult Qwen35Runtime::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
@@ -262,6 +135,27 @@ SlotSampleResult Qwen35Runtime::sample_slot_logits(int32_t slot_id, const SlotSa
     const float* logits =
         state_->dev_batch_logits + static_cast<std::size_t>(slot_id) * model_.vocab_size;
     return state_->sampler.sample_single_logits(slot_id, logits, model_.vocab_size, sampling,
+                                                bitmask_host, bitmask_stride_words, stream_.get());
+}
+
+SlotSampleResult Qwen35Runtime::sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                                  int64_t logits_stride_elems, int row_idx,
+                                                  const SlotSampling& sampling,
+                                                  const uint32_t* bitmask_host,
+                                                  int bitmask_stride_words) {
+    SEPPIA_CHECK(state_->batch_pool_initialized,
+                 "qwen35::sample_logits_row: pool not initialized");
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
+                 "qwen35::sample_logits_row: slot_id out of range");
+    const float* base = logits_dev != nullptr ? logits_dev : state_->dev_batch_logits;
+    const int64_t stride =
+        logits_stride_elems > 0 ? logits_stride_elems : static_cast<int64_t>(model_.vocab_size);
+    SEPPIA_CHECK(base != nullptr && row_idx >= 0, "qwen35::sample_logits_row: invalid logits");
+    flush_pending_gdn_if_needed(stream_.get());
+    wait_step_in_consumed();
+    const float* logits =
+        base + static_cast<std::size_t>(row_idx) * static_cast<std::size_t>(stride);
+    return state_->sampler.sample_single_logits(slot_id, logits, static_cast<int>(stride), sampling,
                                                 bitmask_host, bitmask_stride_words, stream_.get());
 }
 
@@ -315,9 +209,7 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
         const SamplerGraphKey sk = state_->sampler.select_graph_key(
             effective_req, state_->pruned_unembed.ready, supports_s8tc);
         const StepHeadKind head_kind = head_kind_from_sampler(sk);
-        const StepGraphKey key{
-            1, head_kind, StepKind::linear_decode,
-            current_step_flags(true, sk.has_modifiers, sk.has_bitmask), 1};
+        const StepGraphKey key{1, head_kind, StepKind::linear_decode, current_step_flags(true), 1};
         if (head_kind != StepHeadKind::pruned_argmax) {
             state_->sampler.stage_request(effective_req, stream);
         }
@@ -474,7 +366,6 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
         for (int b = 0; b < k_max_active_slots; ++b) in.draft_src_idx[b] = -1;
     }
 
-    if (state_->pending_gdn.solo_active) flush_pending_gdn_if_needed(stream);
     if (state_->pending_gdn.batch_active) {
         for (int pi = 0; pi < state_->pending_gdn.batch_bucket_slots; ++pi) {
             const auto piu = static_cast<std::size_t>(pi);
@@ -754,7 +645,7 @@ std::vector<PrefillResult> Qwen35Runtime::prefill_batch(std::span<const PrefillR
         };
     }
 
-    draft::Drafter* const active_drafter = drafter != nullptr ? drafter : drafter_;
+    draft::Drafter* const active_drafter = drafter;
     run_prefill_chunk(packed_tokens, slices, nullptr, {}, nullptr, any_logits, any_taps,
                       active_drafter);
     return results;
@@ -835,10 +726,22 @@ SpecStats Qwen35Runtime::run_spec_decode(
         (state_->pruned_unembed.ready ||
          kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, k_max_decode_m, k_graph_top_k)) &&
         !has_mods && sp.temperature > 0.0f && sp.top_k >= 1 && sp.top_k <= k_graph_top_k;
-    const bool supports_tree_verify = drafter.supports_tree_mode() && !weights_->embed_on_host &&
-                                      !kv::is_sealed(state_->kv_fmt) && !has_mods &&
-                                      (supports_fast_greedy || supports_fast_topk) &&
-                                      state_->dev_tree_spec != nullptr;
+    const bool supports_dense_tree = !has_mods && state_->dev_batch_logits != nullptr &&
+                                     state_->sampler.head_workspace().scratch != nullptr;
+    const int tree_top_k = (sp.temperature <= 0.0f) ? 1 : sp.top_k;
+    const models::HeadQuery tree_head_query{
+        .m = k_max_decode_m,
+        .top_k = tree_top_k,
+        .pruned_max_m = kernels::head::pruned::k_max_batch_rows,
+        .pruned_max_k = k_graph_top_k,
+        .has_pruned = state_->pruned_unembed.ready,
+        .has_s8tc_q6k = kernels::dense::supports_s8tc_q6k_topk(
+            weights_->lm_head, k_max_decode_m, tree_top_k),
+    };
+    const bool supports_tree_verify =
+        drafter.supports_tree_mode() && !weights_->embed_on_host &&
+        !kv::is_sealed(state_->kv_fmt) && !has_mods && state_->dev_tree_spec != nullptr &&
+        models::supports_graphed_tree_verify(tree_head_query, supports_dense_tree);
     const float tree_temp = (sp.temperature <= 0.0f) ? 1.25f : 1.60f;
     const TreeModeGuard tree_guard{drafter};
     bool tree_mode_enabled = false;
@@ -953,16 +856,132 @@ SpecStats Qwen35Runtime::run_spec_decode(
         }
         const SoloConstraintGate pre_gate = eval_solo_constraint_gate(
             constraint, remaining_gen_tokens, tree_m, k_min_wide_draft_tokens, k_cascade_bucket);
+        if (pre_gate.has_pending_forced) {
+            const int take = std::min({static_cast<int>(constraint->pending_forced_tokens().size()),
+                                       remaining_gen_tokens, remaining_ctx_tokens});
+            if (take > 0) {
+                const PendingForcedStep pf = take_pending_forced_tokens(
+                    constraint, anchor, remaining_gen_tokens, remaining_ctx_tokens, stop_ids);
+                const int forced_tokens = static_cast<int>(pf.emitted.size());
+                const bool sample_post = !pf.hit_stop && forced_tokens < remaining_gen_tokens &&
+                                         (round_pos + forced_tokens) < state_->max_ctx;
+                const int prefill_rows = sample_post ? (forced_tokens + 1) : forced_tokens;
+                if (hook != nullptr && hook->before_round && prefill_rows > max_wide_rows &&
+                    !hook->before_round(round_pos, prefill_rows)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
+                flush_pending_gdn_if_needed(stream);
+                if (hook == nullptr || !hook->before_round) {
+                    ensure_unpaged_kv_pages(round_pos + prefill_rows);
+                }
+                std::vector<int32_t> pages_copy;
+                if (state_->batch_pool_initialized && !state_->host_block_tables.empty()) {
+                    pages_copy = state_->host_block_tables[0];
+                }
+                std::vector<int32_t> prefill_toks;
+                if (sample_post) {
+                    prefill_toks.reserve(static_cast<std::size_t>(forced_tokens + 1));
+                    prefill_toks.push_back(anchor);
+                    prefill_toks.insert(prefill_toks.end(), pf.emitted.begin(), pf.emitted.end());
+                }
+                const PrefillResult pr = prefill(
+                    PrefillRequest{.tokens = sample_post ? std::span<const int32_t>(prefill_toks)
+                                                         : std::span<const int32_t>(pf.feed),
+                                   .start_pos = round_pos,
+                                   .record_taps = need_taps,
+                                   .cancel = cancel,
+                                   .slot_id = 0,
+                                   .page_ids = pages_copy,
+                                   .total_seq_tokens = round_pos + prefill_rows,
+                                   .wants_logits = sample_post},
+                    &drafter);
+                if (pr.cancelled) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
+                state_->sampler.commit_slot_tokens(0, pf.emitted, stream);
+                if (!sample_post) {
+                    pos = round_pos + forced_tokens;
+                    anchor = pf.emitted.back();
+                    stats.generated_tokens += forced_tokens;
+                    ++stats.rounds;
+                    const bool hit_len_f = stats.generated_tokens >= max_new_tokens;
+                    const bool hit_ctx_f = pos >= state_->max_ctx;
+                    const bool hit_cancel_f =
+                        cancel.is_requested() || (on_tokens && !on_tokens(pf.emitted));
+                    stats.drafter_synced = !hit_cancel_f;
+                    stats.finish =
+                        finish_reason_of(hit_cancel_f, pf.hit_stop, hit_len_f, hit_ctx_f);
+                    break;
+                }
+
+                const bool mask_post =
+                    constraint != nullptr && constraint->is_active() &&
+                    constraint->fill_bitmask(state_->host_spec_bitmask.data(), bm_words);
+                const SlotSampling ss_post =
+                    make_slot_sampling(sampling, seed, rng_counter++, has_mods, mask_post);
+                const SlotSampleResult post_res = state_->sampler.sample_single_logits(
+                    0, pr.last_logits_dev, model_.vocab_size, ss_post,
+                    mask_post ? state_->host_spec_bitmask.data() : nullptr, bm_stride, stream);
+                const int32_t post_tok = post_res.token_id;
+                validate_sampled_token(post_tok, model_.vocab_size);
+                if (constraint != nullptr) {
+                    constraint->accept(post_tok);
+                    constraint->commit();
+                }
+
+                std::vector<int32_t> emitted;
+                emitted.reserve(static_cast<std::size_t>(forced_tokens + 1));
+                emitted.insert(emitted.end(), pf.emitted.begin(), pf.emitted.end());
+                emitted.push_back(post_tok);
+
+                pos = round_pos + forced_tokens + 1;
+                anchor = post_tok;
+                stats.generated_tokens += forced_tokens + 1;
+                ++stats.rounds;
+                const bool hit_stop_post = is_stop_token(post_tok, stop_ids);
+                const bool hit_len_post = stats.generated_tokens >= max_new_tokens;
+                const bool hit_ctx_post = pos >= state_->max_ctx;
+                const bool pre_cancel_post = cancel.is_requested();
+                if (pre_cancel_post || hit_stop_post || hit_len_post || hit_ctx_post) {
+                    const bool hit_cancel_post =
+                        pre_cancel_post || (on_tokens && !on_tokens(emitted));
+                    stats.drafter_synced = !hit_cancel_post;
+                    stats.finish = finish_reason_of(hit_cancel_post, hit_stop_post, hit_len_post,
+                                                    hit_ctx_post);
+                    break;
+                }
+                if ((on_tokens && !on_tokens(emitted)) ||
+                    (hook != nullptr && hook->after_round && !hook->after_round(pos, emitted))) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
+                sync_tree_mode(supports_tree_verify &&
+                               !(constraint != nullptr && constraint->is_active()));
+                prop = drafter.propose(anchor, pos, sampling.temperature, next_draft_seed(),
+                                       stream);
+                queue_tree_meta(prop);
+                high_accept_streak = 0;
+                has_prev_sync_time = false;
+                continue;
+            }
+        }
         const WideVerifyPolicy wide_policy{
             .max_decode_m = k_max_decode_m,
             .min_wide_draft_tokens = k_min_wide_draft_tokens,
             .max_wide_draft_tokens = std::min(max_wide_rows - 1, k_max_step_rows - 1),
-            .allow_sampled = supports_fast_topk,
+            .allow_sampled = supports_fast_topk || supports_dense_tree,
         };
         std::array<int32_t, k_max_step_rows> wide_draft{};
-        const bool can_wide = pre_gate.allow_wide && (supports_fast_greedy || supports_fast_topk) &&
-                              !weights_->embed_on_host && !kv::is_sealed(state_->kv_fmt) &&
-                              max_wide_rows > k_max_decode_m;
+        const bool can_wide =
+            pre_gate.allow_wide &&
+            (supports_fast_greedy || supports_fast_topk || supports_dense_tree) &&
+            !weights_->embed_on_host && !kv::is_sealed(state_->kv_fmt) &&
+            max_wide_rows > k_max_decode_m;
         const int wide_k =
             can_wide ? wide_policy.plan(drafter, wide_draft, max_wide_rows, remaining_ctx_tokens,
                                         pre_gate.rem_spec, sp.temperature, constraint)
@@ -1049,8 +1068,14 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const bool use_wide_verify = is_wide || is_cascade;
         const bool use_mega = base_tree_ok && !is_cascade;
         const int wide_proposed = is_wide ? wide_k : 0;
+        if (hook == nullptr || !hook->before_round) {
+            const int round_rows =
+                use_mega ? tree_m : (is_wide ? (wide_k + 1) : (is_cascade ? (cascade_k + 1) : max_verify));
+            ensure_unpaged_kv_pages(round_pos + std::min(remaining_ctx_tokens, round_rows));
+        }
 
         int raw_acc = 1;
+        int round_draft_tokens = 0;
         bool used_solo_deferred = false;
         bool tree_ctx_preproj = false;
         int ctx_preproj_rows = tree_m;
@@ -1058,6 +1083,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const uint16_t* taps_dev = solo_taps_dev;
 
         if (use_mega) {
+            round_draft_tokens = std::max(0, tree_m - 1);
             if (state_->pending_gdn.batch_active) flush_pending_gdn_if_needed(stream);
             const int next_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
             wait_step_in_consumed();
@@ -1094,19 +1120,59 @@ SpecStats Qwen35Runtime::run_spec_decode(
                                            stream));
             }
 
+            const StepHeadKind tree_head =
+                supports_fast_greedy ? StepHeadKind::pruned_argmax
+                                     : (supports_fast_topk ? StepHeadKind::pruned_topk
+                                                           : StepHeadKind::dense_logits);
+            const bool run_mega_graph = (tree_head != StepHeadKind::dense_logits);
             tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(tree_m);
             ctx_preproj_rows = tree_m;
+            const uint8_t tree_flags = static_cast<uint8_t>(
+                current_step_flags(true, false, false, tree_ctx_preproj) | k_step_flag_solo_tree);
             const StepGraphKey key{
                 static_cast<uint8_t>(tree_m),
-                supports_fast_greedy ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk,
-                StepKind::solo_drafter_mega,
-                current_step_flags(true, false, false, tree_ctx_preproj),
+                tree_head,
+                run_mega_graph ? StepKind::solo_drafter_mega : StepKind::solo_verify_only,
+                tree_flags,
                 1,
             };
             const auto verify_t0 = std::chrono::steady_clock::now();
             const model::GraphCaptureResult replay =
                 run_step_graph(key, graphs_enabled_, nullptr, nullptr);
-            if (!state_->step_io.is_mapped) {
+            if (!run_mega_graph) {
+                kernels::head::SamplerRng rng{seed, rng_counter};
+                kernels::head::sample(state_->dev_batch_logits, tree_m, model_.vocab_size,
+                                      model_.vocab_size, sp, rng,
+                                      state_->dev_step_out->argmax_tokens,
+                                      state_->sampler.head_workspace(), stream);
+                rng_counter = rng.counter;
+                kernels::head::verify_accept_tree_greedy(
+                    state_->dev_step_out->argmax_tokens, state_->dev_tree_spec,
+                    &state_->dev_step_out->solo_out.accept, &state_->dev_step_out->tree_commit,
+                    state_->dev_step_out->solo_out.emitted, stream);
+                if (num_taps_ > 0 && state_->dev_taps != nullptr) {
+                    hybrid_ops::compact_rows_u16(state_->dev_taps, num_taps_ * model_.hidden,
+                                                 &state_->dev_step_out->tree_commit, stream);
+                }
+                if (state_->num_full > 0 && !kv::is_sealed(state_->kv_fmt)) {
+                    const int n_full = state_->num_full;
+                    kernels::attn::GqaCompactKv ckv{
+                        .format = state_->kv_fmt,
+                        .pos0 = 0,
+                        .pos_dev = &state_->dev_step_in->solo_args.commit_pos0,
+                        .layers = n_full,
+                        .block_table = state_->dev_block_tables,
+                        .max_pages = state_->max_pages_per_slot,
+                        .shape = kernels::attn::GqaShape{model_.q_heads, model_.kv_heads,
+                                                         model_.head_dim},
+                    };
+                    std::copy_n(state_->k_cache.data(), n_full, ckv.k_cache);
+                    std::copy_n(state_->v_cache.data(), n_full, ckv.v_cache);
+                    std::copy_n(state_->aux_cache.data(), n_full, ckv.aux_cache);
+                    kernels::attn::gqa_compact_kv(ckv, &state_->dev_step_out->tree_commit, stream);
+                }
+            }
+            if (!state_->step_io.is_mapped || !run_mega_graph) {
                 CUDA_CHECK(cudaMemcpyAsync(state_->step_io.out_host(), state_->dev_step_out,
                                            sizeof(StepOutDev), cudaMemcpyDeviceToHost, stream));
             }
@@ -1139,7 +1205,9 @@ SpecStats Qwen35Runtime::run_spec_decode(
                 solo_draft_policy_.observe_spill_miss_rate(
                     weights_->spill_moe->stats().miss_frac_ema);
             }
-            if (!supports_fast_greedy) rng_counter += static_cast<uint64_t>(raw_acc);
+            if (tree_head == StepHeadKind::pruned_topk) {
+                rng_counter += static_cast<uint64_t>(raw_acc);
+            }
             for (int i = 0; i < accepted; ++i) {
                 committed[static_cast<std::size_t>(i)] = out.solo_out.emitted[i];
             }
@@ -1153,6 +1221,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
             used_solo_deferred = true;
         } else if (use_wide_verify) {
             const int k_draft = is_wide ? wide_k : cascade_k;
+            round_draft_tokens = std::max(0, k_draft);
             const int m = k_draft + 1;
             const uint8_t bucket_rows = step_row_bucket_for(m);
             const int exec_rows = static_cast<int>(bucket_rows);
@@ -1176,9 +1245,13 @@ SpecStats Qwen35Runtime::run_spec_decode(
 
             tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(exec_rows);
             ctx_preproj_rows = exec_rows;
+            const StepHeadKind wide_head =
+                supports_fast_greedy ? StepHeadKind::pruned_argmax
+                                     : (supports_fast_topk ? StepHeadKind::pruned_topk
+                                                           : StepHeadKind::dense_logits);
             const StepGraphKey key{
                 bucket_rows,
-                supports_fast_greedy ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk,
+                wide_head,
                 StepKind::solo_verify_only,
                 current_step_flags(true, false, false, tree_ctx_preproj),
                 1,
@@ -1186,11 +1259,17 @@ SpecStats Qwen35Runtime::run_spec_decode(
             const auto verify_t0 = std::chrono::steady_clock::now();
             const model::GraphCaptureResult replay =
                 run_step_graph(key, graphs_enabled_, nullptr, nullptr);
-            if (!supports_fast_greedy) {
+            if (wide_head == StepHeadKind::pruned_topk) {
                 kernels::head::SamplerRng rng{seed, rng_counter};
                 kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals, m,
                                            k_graph_top_k, sp, rng,
                                            state_->dev_step_out->argmax_tokens, stream);
+            } else if (wide_head == StepHeadKind::dense_logits) {
+                kernels::head::SamplerRng rng{seed, rng_counter};
+                kernels::head::sample(state_->dev_batch_logits, m, model_.vocab_size,
+                                      model_.vocab_size, sp, rng,
+                                      state_->dev_step_out->argmax_tokens,
+                                      state_->sampler.head_workspace(), stream);
             }
             if (!state_->step_io.is_mapped || !supports_fast_greedy) {
                 CUDA_CHECK(cudaMemcpyAsync(state_->step_io.out_host()->argmax_tokens,
@@ -1266,6 +1345,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
             }
 
             const int m = k_draft + 1;
+            round_draft_tokens = std::max(0, k_draft);
             const std::span<const int32_t> draft_span(state_->host_draft_tokens,
                                                       static_cast<std::size_t>(k_draft));
             const bool masked =
@@ -1397,13 +1477,14 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const int emit_n = rc.emit_tokens;
         const bool hit_stop = rc.hit_stop;
         const int round_len = rc.round_tokens;
-        if (rc.constraint_truncated && round_len < raw_acc) {
-            if (!used_solo_deferred || !supports_fast_greedy) {
+        if (rc.constraint_truncated && round_len < raw_acc && sp.temperature > 0.0f) {
+            if (!used_solo_deferred || supports_fast_topk) {
                 rng_counter -= static_cast<uint64_t>(raw_acc - round_len);
             }
         }
         const int keep_round_acc = std::max(0, round_len - 1);
         stats.rounds += 1;
+        stats.draft_tokens += round_draft_tokens;
         stats.accepted_tokens += keep_round_acc;
         stats.generated_tokens += emit_n;
 

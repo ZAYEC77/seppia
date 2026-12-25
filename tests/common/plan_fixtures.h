@@ -4,7 +4,7 @@
 #include "models/common/footprint.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/model_config.h"
 
 #include <algorithm>
@@ -83,11 +83,13 @@ inline gpu::DeviceSnapshot make_gpu_by_vram(std::size_t vram_gib, bool is_wddm =
 
 inline gpu::HostSnapshot make_host(std::size_t total_gib = 64, std::size_t avail_gib = 48,
                                    bool is_windows = false, std::size_t commit_avail_gib = 0,
-                                   bool avx2 = true, int cores = 16) noexcept {
+                                   bool avx2 = true, int cores = 16,
+                                   std::size_t pinned_bytes = 0) noexcept {
     gpu::HostSnapshot h{};
     h.mem.total_bytes = total_gib * k_gib;
     h.mem.available_bytes = avail_gib * k_gib;
     h.mem.commit_available_bytes = (commit_avail_gib > 0 ? commit_avail_gib : avail_gib) * k_gib;
+    h.pinned_bytes = pinned_bytes;
     h.pin_limit_bytes = default_host_pin_limit_bytes(h.mem.total_bytes, is_windows);
     h.pin_headroom_bytes = is_windows ? (2 * k_gib) : k_gib;
     h.page_bytes = 4096;
@@ -95,6 +97,16 @@ inline gpu::HostSnapshot make_host(std::size_t total_gib = 64, std::size_t avail
     h.supports_avx2 = avx2;
     h.usable_physical_cores = cores;
     return h;
+}
+
+inline gpu::DeviceSnapshot make_dev_gib(int id, std::size_t total_gib, std::size_t free_gib,
+                                        bool is_wddm = false, bool is_uma = false,
+                                        bool is_blas_prewarmed = true) noexcept {
+    gpu::DeviceSnapshot d = make_device(id, total_gib, free_gib * 1024u, 8, 9, 128, 1008, is_wddm,
+                                        is_uma, false, 0, id != 0);
+    d.is_blas_prewarmed = is_blas_prewarmed;
+    d.facts.has_l2_evict_first = true;
+    return d;
 }
 
 inline ModelFixture make_qwen4_iq4xs() {
@@ -107,13 +119,11 @@ inline ModelFixture make_qwen4_iq4xs() {
     f.fp.embed_bytes = 560 * k_mib;
     f.fp.lm_head_bytes = 420 * k_mib;
     f.fp.lm_head_q6_bytes = 280 * k_mib;
-    f.fp.drafter_bytes = 520 * k_mib;
+    f.fp.drafter.storage = gpu::WorkingSet{520 * k_mib};
     f.fp.vision_bytes = 860 * k_mib;
     f.fp.vision_dynamic_peak_bytes = 1100 * k_mib;
     f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill_peak_bytes = 320 * k_mib;
-    f.fp.graph_overhead_bytes = 96 * k_mib;
-    f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
+    f.fp.prefill = gpu::WorkingSet{320 * k_mib};
     f.fp.bytes_per_slot_state = 224 * k_mib;
     f.fp.has_slot_checkpoints = true;
     f.fp.bytes_per_checkpoint = 224 * k_mib;
@@ -146,12 +156,10 @@ inline ModelFixture make_qwen36_nvfp4() {
     f.fp.static_dense_bytes = 2100 * k_mib;
     f.fp.embed_bytes = 540 * k_mib;
     f.fp.lm_head_bytes = 420 * k_mib;
-    f.fp.drafter_bytes = 500 * k_mib;
+    f.fp.drafter.storage = gpu::WorkingSet{500 * k_mib};
     f.fp.vision_bytes = 720 * k_mib;
     f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill_peak_bytes = 288 * k_mib;
-    f.fp.graph_overhead_bytes = 96 * k_mib;
-    f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
+    f.fp.prefill = gpu::WorkingSet{288 * k_mib};
     f.fp.bytes_per_slot_state = 192 * k_mib;
     f.fp.has_slot_checkpoints = true;
     f.fp.bytes_per_checkpoint = 192 * k_mib;
@@ -193,12 +201,10 @@ inline ModelFixture make_nemochonk_q4kxl() {
     f.fp.static_dense_bytes = 3600 * k_mib;
     f.fp.embed_bytes = 700 * k_mib;
     f.fp.lm_head_bytes = 600 * k_mib;
-    f.fp.drafter_bytes = 512 * k_mib;
+    f.fp.drafter.storage = gpu::WorkingSet{512 * k_mib};
     f.fp.vision_bytes = 900 * k_mib;
     f.fp.decode_scratch_bytes = 160 * k_mib;
-    f.fp.prefill_peak_bytes = 384 * k_mib;
-    f.fp.graph_overhead_bytes = 96 * k_mib;
-    f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
+    f.fp.prefill = gpu::WorkingSet{384 * k_mib};
     f.fp.bytes_per_slot_state = 256 * k_mib;
     f.fp.has_slot_checkpoints = true;
     f.fp.bytes_per_checkpoint = 256 * k_mib;
@@ -234,11 +240,9 @@ inline ModelFixture make_muse_glimmer_bf16() {
     f.fp.static_dense_bytes = 2800 * k_mib;
     f.fp.embed_bytes = 600 * k_mib;
     f.fp.lm_head_bytes = 600 * k_mib;
-    f.fp.drafter_bytes = 1500 * k_mib;
+    f.fp.drafter.storage = gpu::WorkingSet{1500 * k_mib};
     f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill_peak_bytes = 256 * k_mib;
-    f.fp.graph_overhead_bytes = 64 * k_mib;
-    f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
+    f.fp.prefill = gpu::WorkingSet{256 * k_mib};
     f.fp.bytes_per_slot_state = 128 * k_mib;
     f.fp.has_slot_checkpoints = true;
     f.fp.bytes_per_checkpoint = 128 * k_mib;
@@ -277,11 +281,9 @@ inline ModelFixture make_deepseek_v41_flash() {
     f.fp.static_dense_bytes = 2600 * k_mib;
     f.fp.embed_bytes = 512 * k_mib;
     f.fp.lm_head_bytes = 512 * k_mib;
-    f.fp.drafter_bytes = 384 * k_mib;
+    f.fp.drafter.storage = gpu::WorkingSet{384 * k_mib};
     f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill_peak_bytes = 320 * k_mib;
-    f.fp.graph_overhead_bytes = 96 * k_mib;
-    f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
+    f.fp.prefill = gpu::WorkingSet{320 * k_mib};
     f.fp.bytes_per_slot_state = 96 * k_mib;
     f.fp.has_slot_checkpoints = true;
     f.fp.bytes_per_checkpoint = 96 * k_mib;
@@ -297,6 +299,23 @@ inline ModelFixture make_deepseek_v41_flash() {
     }
     f.has_mtp = true;
     f.expected_max_mtp_depth = 3;
+    return f;
+}
+
+inline ModelFixture make_inkling2_mini() {
+    ModelFixture f{};
+    f.name = "Inkling2-Mini";
+    f.cfg = ModelConfig::inkling2_mini();
+    models::fill_gqa_kv_footprints(f.cfg, f.fp, kv::Format::k8v4, true);
+    f.fp.static_dense_bytes = 3200 * k_mib;
+    f.fp.embed_bytes = 480 * k_mib;
+    f.fp.lm_head_bytes = 480 * k_mib;
+    f.fp.drafter.storage = gpu::WorkingSet{320 * k_mib};
+    f.fp.decode_scratch_bytes = 128 * k_mib;
+    f.fp.prefill = gpu::WorkingSet{256 * k_mib};
+    f.fp.bytes_per_slot_state = 128 * k_mib;
+    f.fp.has_slot_checkpoints = true;
+    f.fp.bytes_per_checkpoint = 64 * k_mib;
     return f;
 }
 
@@ -321,8 +340,7 @@ inline ModelFixture make_tiny_4b_vision() {
     f.fp.vision_bytes = 700 * k_mib;
     f.fp.vision_dynamic_peak_bytes = 900 * k_mib;
     f.fp.decode_scratch_bytes = 64 * k_mib;
-    f.fp.prefill_peak_bytes = 192 * k_mib;
-    f.fp.graph_overhead_bytes = 32 * k_mib;
+    f.fp.prefill = gpu::WorkingSet{192 * k_mib};
     f.fp.bytes_per_slot_state = 32 * k_mib;
     f.fp.has_lowbit_gguf_dense = true;
     f.fp.dense_fp8_repack_delta_bytes = 512 * k_mib;

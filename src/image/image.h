@@ -19,7 +19,8 @@ inline constexpr int k_max_tokens = 10609;
 struct Limits {
     int max_tokens = 4096;
     int max_side_px = 16384;
-    std::int64_t max_pixels = std::int64_t(1) << 26;
+    std::int64_t max_pixels = std::int64_t(1) << 25;
+    std::size_t max_decoded_bytes = std::size_t{192} << 20;
     int tile_px = k_tile_px;
     GridSpec grid{};
 };
@@ -49,9 +50,7 @@ struct Image {
 };
 
 [[nodiscard]] inline int tokens(int height_px, int width_px, int tile_px = k_tile_px) noexcept {
-    if (height_px <= 0 || width_px <= 0) return 0;
-    const int step = tile_px > 0 ? tile_px : k_tile_px;
-    return ((height_px + step - 1) / step) * ((width_px + step - 1) / step);
+    return GridSpec{.tile_px = tile_px}.tokens(height_px, width_px);
 }
 
 [[nodiscard]] inline int tokens(int height_px, int width_px, const GridSpec& grid) noexcept {

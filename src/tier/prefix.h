@@ -14,8 +14,13 @@ namespace seppia::tier {
 inline bool is_superseded_by(const Entry& existing, const Entry& incoming) noexcept {
     if (existing.tenant_ns != incoming.tenant_ns) return false;
     if (existing.image_digests != incoming.image_digests) return false;
-    if (existing.tokens.size() > incoming.tokens.size()) return false;
+    if (existing.tokens.size() != incoming.tokens.size()) return false;
     return std::equal(existing.tokens.begin(), existing.tokens.end(), incoming.tokens.begin());
+}
+
+inline bool same_entry(const Entry& a, const Entry& b) noexcept {
+    return is_superseded_by(a, b) && a.runtime_metadata == b.runtime_metadata &&
+           a.drafter_context == b.drafter_context && a.warmed_prefix == b.warmed_prefix;
 }
 
 inline bool image_digests_match_prefix(std::span<const ImageDigest> stored,

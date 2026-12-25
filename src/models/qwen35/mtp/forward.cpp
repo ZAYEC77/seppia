@@ -27,17 +27,7 @@
 namespace seppia::models::qwen35 {
 namespace {
 
-template <class Cache, class Key, class Fn>
-void replay_or_emit(Cache& cache, const Key& key, cudaStream_t s, Fn&& emit_body) {
-    const auto replay = model::capture_or_replay(cache, key, s, emit_body);
-    if (replay.status == model::GraphReplay::fallback) {
-        perf::state().note("mtp_graph_fallback",
-                           replay.error ? replay.error : "qwen35::mtp: graph capture failed");
-        emit_body();
-    }
-    model::record_graph_result(perf::state().spec_graph, replay,
-                               "qwen35::mtp: graph capture failed");
-}
+constexpr const char* k_mtp_graph_fallback_reason = "qwen35::mtp: graph capture failed";
 
 }  // namespace
 
@@ -391,12 +381,11 @@ void MtpDrafter::emit_head(nn::Ctx& c, int rows, int step_idx,
         (!stochastic || top_k <= k_graph_top_k)) {
         if (!c.is_measuring()) {
             if (!stochastic) {
-                kernels::head::pruned::argmax(final_h.data, rows, pu.weights, pu.index, cand_ids,
-                                              pu.ws, c.stream, nullptr, 0.0f);
+                pu.argmax_rows(final_h.data, rows, cand_ids, c.stream, nullptr, 0.0f);
                 if (batched) emit_commit();
             } else {
-                kernels::head::pruned::topk(final_h.data, rows, top_k, pu.weights, pu.index,
-                                            cand_ids, cand_vals, pu.ws, c.stream, nullptr, false);
+                pu.topk_rows(final_h.data, rows, top_k, cand_ids, cand_vals, c.stream, nullptr,
+                             false);
                 emit_commit();
             }
         }
@@ -513,7 +502,8 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
     if (!rt_.weights().embed_on_host && graphs_enabled_) {
         const MtpGraphKey key{MtpGraphMode::propose_full, 0, steps, draft_vocab, nullptr, 1,
                               stochastic};
-        replay_or_emit(draft_graphs_, key, s, [&] {
+        model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
+                              "mtp_graph_fallback", k_mtp_graph_fallback_reason, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             emit_chain(c, steps, pending_h, draft_vocab, stochastic);
         });
@@ -584,8 +574,9 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
                           commit_acc > 0 ? abs_pos0 : chain_pos0, chain_pos0, steps, temperature,
                           seed, stream);
         const MtpGraphKey key{MtpGraphMode::advance_full, commit_acc, steps, draft_vocab, h_rows,
-                              1, stochastic};
-        replay_or_emit(draft_graphs_, key, s, [&] {
+                              1, stochastic, 0, 0, anchor_h.data};
+        model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
+                              "mtp_graph_fallback", k_mtp_graph_fallback_reason, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             if (commit_acc > 0) {
                 emit_kv_only_slot(c, 0, commit_acc, dev_step_stage_->kv_toks, {},
@@ -641,7 +632,8 @@ void MtpDrafter::commit_verified_kv_slot(int32_t slot_id, std::span<const int32_
         auto s = static_cast<cudaStream_t>(stream);
         stage_step_inputs(0, clipped, abs_pos0, abs_pos0, 0, 0.0f, 0ULL, stream);
         const MtpGraphKey key{MtpGraphMode::commit_kv, n, 0, 0, h_rows, 1, false};
-        replay_or_emit(draft_graphs_, key, s, [&] {
+        model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
+                              "mtp_graph_fallback", k_mtp_graph_fallback_reason, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             emit_kv_only_slot(c, 0, n, dev_step_stage_->kv_toks, {},
                               {h_rows, n, rt_.config().hidden}, 0, 0, dev_step_stage_->kv_pos);

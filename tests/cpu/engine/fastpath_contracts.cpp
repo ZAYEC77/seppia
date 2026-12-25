@@ -3,6 +3,7 @@
 #include "engine/fake.h"
 #include "engine/options.h"
 #include "engine/plan.h"
+#include "pool_case.h"
 #include "inkling2_chat_fixture.h"
 #include "models/common/batch.h"
 #include "models/common/head_policy.h"
@@ -31,28 +32,27 @@ namespace {
 using namespace seppia;
 using Json = nlohmann::json;
 
-struct ScopedStrictFastpathReset {
-    bool prev = perf::strict_fastpath();
-    explicit ScopedStrictFastpathReset(bool strict_val) noexcept {
+struct ScopedPerfReset {
+    ScopedPerfReset() noexcept {
         perf::set_console_echo(false);
-        perf::set_strict_fastpath(strict_val);
+        perf::state().reset();
     }
-    ~ScopedStrictFastpathReset() noexcept {
-        perf::set_strict_fastpath(prev);
+    ~ScopedPerfReset() noexcept {
         perf::set_console_echo(true);
         perf::state().reset();
     }
 };
 
 bool strict_emit_throws(const perf::RequestScope& sc, std::string_view expected_substr) {
-    perf::set_strict_fastpath(true);
+    SEPPIA_TEST_CHECK(sc.engine_perf != nullptr);
+    const bool prev = sc.engine_perf->strict_fastpath.exchange(true, std::memory_order_acq_rel);
     bool threw = false;
     try {
         perf::emit(sc, perf::Summary{});
     } catch (const std::runtime_error& e) {
         threw = std::string_view(e.what()).find(expected_substr) != std::string_view::npos;
     }
-    perf::set_strict_fastpath(false);
+    sc.engine_perf->strict_fastpath.store(prev, std::memory_order_release);
     return threw;
 }
 
@@ -98,6 +98,32 @@ void test_registered_model_family_contracts() {
                 });
                 SEPPIA_TEST_THROWS(models::validate_family_plan(fam.id, peer_plan),
                                    std::invalid_argument);
+            }
+            {
+                gpu::MemoryPlan empty_plan{};
+                weights::Policy pol = weights::resolve(weights::DenseFormat::fp8, false, {}, cfg);
+                pol.wproj[0] = weights::DenseFormat::int8;
+                if (fam.caps.supports_per_layer_policy) {
+                    models::validate_family_plan(fam.id, empty_plan, pol,
+                                                 weights::DenseFormat::fp8);
+                } else {
+                    SEPPIA_TEST_THROWS(
+                        models::validate_family_plan(fam.id, empty_plan, pol,
+                                                     weights::DenseFormat::fp8),
+                        std::invalid_argument);
+                }
+                weights::Policy ep_pol =
+                    weights::resolve(weights::DenseFormat::fp8, false, {}, cfg);
+                ep_pol.embed = weights::DenseFormat::int8;
+                if (fam.caps.supports_embed_policy) {
+                    models::validate_family_plan(fam.id, empty_plan, ep_pol,
+                                                 weights::DenseFormat::fp8);
+                } else {
+                    SEPPIA_TEST_THROWS(
+                        models::validate_family_plan(fam.id, empty_plan, ep_pol,
+                                                     weights::DenseFormat::fp8),
+                        std::invalid_argument);
+                }
             }
             ++checked_default_cfgs;
         }
@@ -158,7 +184,7 @@ void test_registered_model_family_contracts() {
 }
 
 void test_mega_graph_head_policy_and_strict_fastpath() {
-    ScopedStrictFastpathReset guard(false);
+    ScopedPerfReset guard;
 
     const models::SoloConstraintGate unconstrained =
         models::eval_solo_constraint_gate(nullptr, 64, 8, 15, 16);
@@ -172,6 +198,109 @@ void test_mega_graph_head_policy_and_strict_fastpath() {
     SEPPIA_TEST_CHECK(!short_rem.allow_mega);
     SEPPIA_TEST_CHECK(!short_rem.allow_wide);
     SEPPIA_TEST_CHECK(!short_rem.allow_cascade);
+
+    {
+        struct ForcedOnlyConstraint final : TokenConstraint {
+            std::array<int32_t, 3> forced{10, 11, 12};
+            std::size_t pos = 0;
+            bool is_active() const noexcept override { return pos < forced.size(); }
+            std::span<const int32_t> pending_forced_tokens() const noexcept override {
+                return pos < forced.size()
+                           ? std::span<const int32_t>(forced.data() + pos, forced.size() - pos)
+                           : std::span<const int32_t>{};
+            }
+            bool fill_bitmask(uint32_t*, int) override { return false; }
+            void accept(int32_t tok) override {
+                if (pos < forced.size() && tok == forced[pos]) ++pos;
+            }
+            bool try_accept(int32_t tok) override {
+                if (pos < forced.size() && tok != forced[pos]) return false;
+                if (pos < forced.size()) ++pos;
+                return true;
+            }
+            int checkpoint() const noexcept override { return static_cast<int>(pos); }
+            void rollback_to(int mark) override { pos = static_cast<std::size_t>(mark); }
+            void commit() override {}
+        };
+        const std::array<int32_t, 1> stops{99};
+        ForcedOnlyConstraint c1;
+        const auto cont = models::take_pending_forced_tokens(&c1, 7, 10, 64, stops);
+        SEPPIA_TEST_EQ(cont.emitted.size(), std::size_t{3});
+        SEPPIA_TEST_CHECK(!cont.hit_stop);
+        SEPPIA_TEST_EQ(cont.feed.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(cont.feed[0], 7);
+        SEPPIA_TEST_EQ(cont.feed[1], 10);
+        SEPPIA_TEST_EQ(cont.feed[2], 11);
+
+        ForcedOnlyConstraint c2;
+        const auto cut_gen = models::take_pending_forced_tokens(&c2, 7, 2, 64, stops);
+        SEPPIA_TEST_EQ(cut_gen.emitted.size(), std::size_t{2});
+        SEPPIA_TEST_CHECK(!cut_gen.hit_stop);
+
+        ForcedOnlyConstraint c3;
+        const std::array<int32_t, 1> stop_mid{11};
+        const auto hit_stop = models::take_pending_forced_tokens(&c3, 7, 10, 64, stop_mid);
+        SEPPIA_TEST_EQ(hit_stop.emitted.size(), std::size_t{2});
+        SEPPIA_TEST_CHECK(hit_stop.hit_stop);
+    }
+
+    {
+        struct BudgetConstraint final : TokenConstraint {
+            int budget = 3;
+            int seen = 0;
+            std::array<int32_t, 2> forced{901, 902};
+            std::size_t forced_pos = 0;
+
+            bool is_active() const noexcept override { return seen >= budget && forced_pos < forced.size(); }
+            bool may_activate_mid_round() const noexcept override { return seen < budget; }
+            bool may_activate_within(int tokens) const noexcept override {
+                return seen < budget && (budget - seen) <= std::max(1, tokens);
+            }
+            int remaining_before_forced_close() const noexcept override {
+                return seen < budget ? (budget - seen) : -1;
+            }
+            std::span<const int32_t> pending_forced_tokens() const noexcept override {
+                if (seen >= budget && forced_pos < forced.size()) {
+                    return std::span<const int32_t>(forced.data() + forced_pos,
+                                                    forced.size() - forced_pos);
+                }
+                return {};
+            }
+            bool fill_bitmask(uint32_t*, int) override { return false; }
+            void accept(int32_t tok) override { (void)try_accept(tok); }
+            bool try_accept(int32_t tok) override {
+                if (seen < budget) {
+                    ++seen;
+                    return true;
+                }
+                if (forced_pos < forced.size()) {
+                    if (tok != forced[forced_pos]) return false;
+                    ++forced_pos;
+                    return true;
+                }
+                return true;
+            }
+            int checkpoint() const noexcept override { return seen * 100 + static_cast<int>(forced_pos); }
+            void rollback_to(int mark) override {
+                seen = mark / 100;
+                forced_pos = static_cast<std::size_t>(mark % 100);
+            }
+            void commit() override {}
+        } bc;
+
+        const auto g_before = models::eval_solo_constraint_gate(&bc, 64, 8, 15, 16);
+        SEPPIA_TEST_EQ(g_before.rem_force, 3);
+        SEPPIA_TEST_EQ(g_before.rem_spec, 3);
+        SEPPIA_TEST_CHECK(!g_before.allow_mega);
+        SEPPIA_TEST_CHECK(!g_before.allow_wide);
+
+        const std::array<int32_t, 5> proposed{5, 6, 7, 8, 9};
+        const auto rc = models::commit_spec_round_tokens(proposed, 64, {}, &bc, false);
+        SEPPIA_TEST_EQ(rc.emit_tokens, 3);
+        SEPPIA_TEST_EQ(rc.round_tokens, 3);
+        SEPPIA_TEST_CHECK(rc.constraint_truncated);
+        SEPPIA_TEST_EQ(bc.pending_forced_tokens().size(), std::size_t{2});
+    }
 
     models::HeadQuery hq{};
     hq.m = 8;
@@ -217,7 +346,7 @@ void test_mega_graph_head_policy_and_strict_fastpath() {
 }
 
 void test_l2_persist_telemetry_strict_flag_and_http_exposure() {
-    ScopedStrictFastpathReset guard(false);
+    ScopedPerfReset guard;
 
     {
         perf::EnginePerf ep{};
@@ -311,11 +440,11 @@ void test_batch_spec_contract_invariants() {
         shrunk.max_slots = 4;
         shrunk.recommended_max_slots = 32;
         SEPPIA_TEST_CHECK(models::validate_batch_spec(shrunk) == nullptr);
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = shrunk;
         in.target_ctx_tokens = 1024;
         in.free_vram_bytes = std::size_t{1} << 30;
-        SEPPIA_TEST_CHECK(plan::pool(in).pool.max_slots <= shrunk.max_slots);
+        SEPPIA_TEST_CHECK(testing::resolve(in).max_slots <= shrunk.max_slots);
     }
     {
         models::BatchSpec bad = ok;
@@ -353,8 +482,61 @@ void test_batch_spec_contract_invariants() {
 }
 
 void test_perf_gates_multithreaded_tsan() {
-    ScopedStrictFastpathReset guard(false);
-    perf::EnginePerf ep{};
+    ScopedPerfReset guard;
+    perf::EnginePerf ep_strict{};
+    perf::EnginePerf ep_relaxed{};
+    ep_strict.strict_fastpath.store(true, std::memory_order_release);
+    ep_relaxed.strict_fastpath.store(false, std::memory_order_release);
+
+    {
+        perf::RequestScope init_strict(&ep_strict);
+        perf::state().decode_graph.hit(false, "disabled by config", false);
+        perf::state().note_engine("auto_embed_host",
+                                  "embeddings placed on pinned host RAM by memory planner",
+                                  perf::NoteSeverity::info);
+        perf::state().note_engine("spill_mode_gpu_fallback",
+                                  "host lacks AVX2/FMA/F16C; using gpu spill mode",
+                                  perf::NoteSeverity::info);
+        SEPPIA_TEST_CHECK(!perf::state().decode_graph.seen.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(ep_strict.decode_graph.seen.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(ep_strict.decode_graph.off.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(!ep_relaxed.decode_graph.seen.load(std::memory_order_acquire));
+        SEPPIA_TEST_EQ(perf::state().engine_note_count("auto_embed_host"), std::size_t{1});
+        SEPPIA_TEST_EQ(perf::state().engine_note_count("spill_mode_gpu_fallback"), std::size_t{1});
+        SEPPIA_TEST_CHECK(perf::format_warnings(init_strict).empty());
+        perf::emit(init_strict, perf::Summary{});
+    }
+
+    {
+        perf::EnginePerf ep_cap{};
+        ep_cap.strict_fastpath.store(true, std::memory_order_release);
+        perf::RequestScope cap_scope(&ep_cap);
+        for (std::size_t i = 0; i <= perf::k_max_perf_note_tags + 4; ++i) {
+            const std::string tag = "info_tag_" + std::to_string(i);
+            perf::state().note_engine(tag.c_str(), "benign planner note",
+                                      perf::NoteSeverity::info);
+        }
+        SEPPIA_TEST_CHECK(perf::format_warnings(cap_scope).empty());
+        perf::emit(cap_scope, perf::Summary{});
+    }
+
+    {
+        perf::RequestScope init_relaxed(&ep_relaxed);
+        perf::state().note_engine("relaxed_engine_only_warn", "simulated relaxed fallback");
+        SEPPIA_TEST_EQ(perf::state().engine_note_count("relaxed_engine_only_warn"), std::size_t{1});
+        SEPPIA_TEST_EQ(ep_strict.engine_note_count("relaxed_engine_only_warn"), std::size_t{0});
+        SEPPIA_TEST_CHECK(perf::format_warnings(init_relaxed).find("relaxed_engine_only_warn") !=
+                          std::string::npos);
+        perf::emit(init_relaxed, perf::Summary{});
+    }
+
+    {
+        perf::RequestScope req_strict(&ep_strict);
+        perf::state().note("decode_graph_fallback", "unexpected runtime capture failure");
+        SEPPIA_TEST_CHECK(perf::format_warnings(req_strict).find("decode_graph_fallback") !=
+                          std::string::npos);
+        SEPPIA_TEST_THROWS(perf::emit(req_strict, perf::Summary{}), std::runtime_error);
+    }
 
     constexpr int k_threads = 8;
     constexpr int k_iters = 64;
@@ -367,11 +549,30 @@ void test_perf_gates_multithreaded_tsan() {
         threads.emplace_back([&, t] {
             try {
                 sync_point.arrive_and_wait();
+                const bool is_strict_engine = (t % 2 == 0);
+                perf::EnginePerf& ep = is_strict_engine ? ep_strict : ep_relaxed;
                 for (int i = 0; i < k_iters; ++i) {
                     perf::RequestScope sc(&ep);
                     const bool active = ((t + i) % 3) != 0;
                     perf::state().record_mega_graph(active, active ? "" : "constraint", false);
                     perf::state().l2_persist.hit((t & 1) == 0, "disabled by profile", false);
+                    if (is_strict_engine) {
+                        perf::state().note_engine("auto_embed_host", "planner choice",
+                                                  perf::NoteSeverity::info);
+                        perf::state().note_engine("spill_mode_gpu_fallback", "boot info",
+                                                  perf::NoteSeverity::info);
+                        if (!perf::format_warnings(sc).empty()) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        perf::emit(sc, perf::Summary{});
+                    } else {
+                        perf::state().note_engine("relaxed_engine_only_warn", "relaxed fallback");
+                        if (perf::format_warnings(sc).find("relaxed_engine_only_warn") ==
+                            std::string::npos) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        perf::emit(sc, perf::Summary{});
+                    }
                     const std::string s = perf::format_summary(sc, perf::Summary{});
                     if (s.find("mega_graph=") == std::string::npos ||
                         s.find("l2_persist=") == std::string::npos) {
@@ -386,8 +587,11 @@ void test_perf_gates_multithreaded_tsan() {
     for (std::thread& th : threads) th.join();
 
     SEPPIA_TEST_EQ(failures.load(std::memory_order_relaxed), 0);
-    SEPPIA_TEST_CHECK(ep.mega_graph.replays.load(std::memory_order_relaxed) > 0);
-    SEPPIA_TEST_CHECK(ep.l2_persist.seen.load(std::memory_order_relaxed));
+    SEPPIA_TEST_CHECK(ep_strict.mega_graph.replays.load(std::memory_order_relaxed) > 0);
+    SEPPIA_TEST_CHECK(ep_relaxed.mega_graph.replays.load(std::memory_order_relaxed) > 0);
+    SEPPIA_TEST_CHECK(ep_strict.l2_persist.seen.load(std::memory_order_relaxed));
+    SEPPIA_TEST_EQ(ep_strict.engine_note_count("relaxed_engine_only_warn"), std::size_t{0});
+    SEPPIA_TEST_EQ(ep_relaxed.engine_note_count("auto_embed_host"), std::size_t{0});
 }
 
 }  // namespace

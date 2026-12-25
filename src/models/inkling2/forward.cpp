@@ -7,6 +7,7 @@
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/topk_lm_head.h"
+#include "models/common/vision_vram.h"
 #include "models/inkling2/kernels/vision/vision.h"
 #include "nn/attn.h"
 #include "nn/head.h"
@@ -198,7 +199,7 @@ void run_prefill_gates(nn::Ctx& c, const dense::GateRows& rows, int num_gates, i
 }  // namespace
 
 const float* Inkling2Runtime::run_step(int m) {
-    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     if (!cfg_.use_cuda_graphs) return run_step_eager(m);
     const int slot = width_slot(m);
     SEPPIA_CHECK(slot >= 0 && width_enabled_[static_cast<std::size_t>(slot)],
@@ -220,7 +221,7 @@ const float* Inkling2Runtime::run_step(int m) {
 }
 
 const float* Inkling2Runtime::run_step_eager(int m) {
-    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     const int slot = width_slot(m);
     SEPPIA_CHECK(slot >= 0 && width_enabled_[static_cast<std::size_t>(slot)],
                  "Inkling2Runtime::run_step_eager: width not enabled");
@@ -231,7 +232,7 @@ const float* Inkling2Runtime::run_step_eager(int m) {
 }
 
 void Inkling2Runtime::run_greedy_step1() {
-    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
     const StepGraphKey key{
         .kind = StepKind::solo_decode,
@@ -277,7 +278,7 @@ void Inkling2Runtime::emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned, in
 
 void Inkling2Runtime::run_topk_step1(int top_k, bool use_pruned, const head::SamplingParams& params,
                                      head::SamplerRng& rng) {
-    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     const Stream s = stream_.get();
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
     const StepGraphKey key{
@@ -1276,8 +1277,8 @@ std::size_t Inkling2Runtime::measure_decode_scratch(int max_m) {
 }
 
 PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
-    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
-    draft::Drafter* active_drafter = drafter != nullptr ? drafter : drafter_;
+    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
+    draft::Drafter* active_drafter = drafter;
     const int total = static_cast<int>(req.tokens.size());
     const int slot_id = req.slot_id;
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
@@ -1310,6 +1311,8 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
                    static_cast<std::size_t>(state_->max_pages_per_slot))
             : nullptr;
 
+    SEPPIA_CHECK(req.images.empty() || vision_ != nullptr,
+                 "inkling2::prefill: images provided but vision encoder is not loaded");
     const bool record_taps = req.record_taps && active_drafter != nullptr &&
                              active_drafter->has_taps() && scratch_->enable_spec;
     std::vector<ChunkImageSpan> chunk_imgs;
@@ -1531,6 +1534,14 @@ void Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualB
     if (!chunk_imgs.empty()) {
         if (vision_ == nullptr) {
             throw std::runtime_error("inkling2: prompt contains images but vision is disabled");
+        }
+        if (cfg_.has_user_vram_limit) {
+            std::vector<PromptImage> active;
+            active.reserve(chunk_imgs.size());
+            for (const auto& ci : chunk_imgs) active.push_back(*ci.img);
+            VisionVramReclaimContext ctx{};
+            ctx.required_floor = cfg_.required_vram_floor();
+            (void)VisionVramGuard::acquire(ctx, vision_encode_scratch_bytes(active));
         }
         encoded_imgs.reserve(chunk_imgs.size());
         for (const ChunkImageSpan& ci : chunk_imgs) {

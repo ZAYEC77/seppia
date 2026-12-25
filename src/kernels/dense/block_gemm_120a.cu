@@ -430,12 +430,15 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
         }
         if (tid >= k_tn && tid < k_tn + k_tm) {
             const int r = tid - k_tn;
-            const int ar = r < m_lim ? (m0 + r) : m0;
-            const uint8_t* sp = g.a_scales +
-                                static_cast<std::size_t>(ar) * static_cast<std::size_t>(sc_cols) +
-                                ks * 4;
-            cp_async4_z_u32(base + C::k_off_a_sc + static_cast<uint32_t>(r * 4), sp,
-                            r < m_lim ? 4 : 0);
+            const uint32_t v =
+                r < m_lim
+                    ? pdl_load_gpu_relaxed_u32(reinterpret_cast<const uint32_t*>(
+                          g.a_scales +
+                          static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(sc_cols) +
+                          ks * 4))
+                    : 0u;
+            *reinterpret_cast<uint32_t*>(smem + stage_off + C::k_off_a_sc +
+                                         static_cast<uint32_t>(r * 4)) = v;
         }
     };
     auto load_stage = [&](int ks, uint32_t stage_off) {
@@ -445,7 +448,6 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
 
     if (0 < n_ks) load_w_stage(0, 0u);
     pdl_wait();
-    pdl_trigger();
     if (0 < n_ks) load_a_stage(0, 0u);
     cp_async_commit();
 #pragma unroll
@@ -554,11 +556,10 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
     cp_async_wait<0>();
     __syncthreads();
 
-    const float* col_scales =
-        (k_fmt == DenseFormat::fp8) ? static_cast<const float*>(g.w_scales) : nullptr;
     store_dense_epilogue<k_tm, C::k_mt, k_epi>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n,
-                                               lane, nullptr, col_scales, 1.0f, g.epi.act_clamp,
+                                               lane, nullptr, nullptr, 1.0f, g.epi.act_clamp,
                                                g.out_bf16);
+    pdl_trigger();
 }
 
 template <int k_tm, DenseEpilogueKind k_epi>
@@ -646,13 +647,16 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
         }
         if (tid >= k_tn && tid < k_tn + k_tm) {
             const int r = tid - k_tn;
-            const int ar = r < m_lim ? (m0 + r) : m0;
-            const uint8_t* sp = g.a_scales +
-                                static_cast<std::size_t>(ar) *
-                                    static_cast<std::size_t>(scale_row_bytes) +
-                                ks * 8;
-            cp_async8_z(base + C::k_off_a_sc + static_cast<uint32_t>(r * 8), sp,
-                        r < m_lim ? 8 : 0);
+            const uint64_t v =
+                r < m_lim
+                    ? pdl_load_gpu_relaxed_u64(reinterpret_cast<const uint64_t*>(
+                          g.a_scales +
+                          static_cast<std::size_t>(m0 + r) *
+                              static_cast<std::size_t>(scale_row_bytes) +
+                          ks * 8))
+                    : 0ull;
+            *reinterpret_cast<uint64_t*>(smem + stage_off + C::k_off_a_sc +
+                                         static_cast<uint32_t>(r * 8)) = v;
         }
     };
     auto load_stage = [&](int ks, uint32_t stage_off) {
@@ -662,7 +666,6 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
 
     if (0 < n_ks) load_w_stage(0, 0u);
     pdl_wait();
-    pdl_trigger();
     if (0 < n_ks) load_a_stage(0, 0u);
     cp_async_commit();
 #pragma unroll
@@ -749,12 +752,13 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
     store_dense_epilogue<k_tm, C::k_mt, k_epi>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n,
                                                lane, g.a_factors, nullptr, g.global_scale,
                                                g.epi.act_clamp, g.out_bf16);
+    pdl_trigger();
 }
 
 template <DenseFormat k_fmt, DenseEpilogueKind k_epi>
 void launch_mxfp8_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
                            const BlockGemmArgs& g) {
-    if (m <= 32) {
+    if (m <= 64) {
         constexpr std::size_t k_smem = static_cast<std::size_t>(Mxfp8GemmCfg<32>::k_smem_bytes);
         const dim3 grid(static_cast<unsigned>((n + k_tn - 1) / k_tn),
                         static_cast<unsigned>((m + 31) / 32));
@@ -805,7 +809,7 @@ void launch_nvfp4_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
 
 bool is_block_gemm_120a_format(DenseFormat fmt) noexcept {
     return fmt == DenseFormat::mxfp8 || fmt == DenseFormat::mxfp8_block32 ||
-           fmt == DenseFormat::fp8_block || fmt == DenseFormat::fp8 || fmt == DenseFormat::nvfp4;
+           fmt == DenseFormat::fp8_block || fmt == DenseFormat::nvfp4;
 }
 
 bool nvfp4_prefers_mx_decode(int rows, int m, int sms) noexcept {
@@ -851,14 +855,12 @@ BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, cons
         if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) {
             return BlockGemm120aPath::none;
         }
-        if (m <= k_max_decode_m) return BlockGemm120aPath::none;
+        if (m <= k_max_batch_decode_m) return BlockGemm120aPath::none;
         if (supports_mxfp8_cublaslt_shape(w, m, facts)) return BlockGemm120aPath::none;
     } else if (w.format == DenseFormat::fp8_block) {
-        if (m <= k_max_decode_m) return BlockGemm120aPath::none;
-    } else {
-        if (m <= k_fp8_a16_max_m || m >= 64) return BlockGemm120aPath::none;
+        if (m <= k_max_batch_decode_m) return BlockGemm120aPath::none;
     }
-    return (m <= 32) ? BlockGemm120aPath::mxfp8_tile32 : BlockGemm120aPath::mxfp8_tile128;
+    return (m <= 64) ? BlockGemm120aPath::mxfp8_tile32 : BlockGemm120aPath::mxfp8_tile128;
 }
 
 bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,
@@ -969,9 +971,6 @@ void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* o
                     return;
                 case DenseFormat::fp8_block:
                     launch_mxfp8_gemm<DenseFormat::fp8_block>(m, w.rows, use_pdl, stream, g);
-                    return;
-                case DenseFormat::fp8:
-                    launch_mxfp8_gemm<DenseFormat::fp8>(m, w.rows, use_pdl, stream, g);
                     return;
                 default:
                     SEPPIA_UNREACHABLE();

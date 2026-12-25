@@ -8,9 +8,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -31,6 +33,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -145,7 +148,7 @@ void AsyncPrefaulter::start(std::vector<PrefaultRange> ranges) {
 
     auto st = std::make_unique<State>();
     constexpr std::size_t k_parallel_min_bytes = std::size_t{256} << 20;
-    const std::size_t hw = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+    const std::size_t hw = static_cast<std::size_t>(std::max(1, effective_cpu_count()));
     const std::size_t n_workers =
         total_bytes >= k_parallel_min_bytes ? std::clamp<std::size_t>(hw / 4, 1, 4) : 1;
     const std::size_t pg = page_size_bytes();
@@ -229,11 +232,61 @@ std::vector<std::byte> read_file(const fs::path& path) {
 
 std::string read_text(const fs::path& path) { return read_stream<std::string>(path); }
 
-std::FILE* open_file_write(const fs::path& path) noexcept {
+std::FILE* open_file_write(const fs::path& path, bool exclusive) noexcept {
 #ifdef _WIN32
-    return ::_wfopen(path.c_str(), L"wb");
+    if (!exclusive) return ::_wfopen(path.c_str(), L"wb");
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return nullptr;
+    const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), 0);
+    if (fd < 0) {
+        (void)CloseHandle(h);
+        return nullptr;
+    }
+    std::FILE* fp = ::_fdopen(fd, "wb");
+    if (!fp) {
+        (void)::_close(fd);
+        return nullptr;
+    }
+    return fp;
 #else
-    return std::fopen(path.c_str(), "wb");
+    const int flags =
+        O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (exclusive ? O_EXCL : O_TRUNC);
+    const int fd = ::open(path.c_str(), flags, 0600);
+    if (fd < 0) return nullptr;
+    std::FILE* fp = ::fdopen(fd, "wb");
+    if (!fp) {
+        (void)::close(fd);
+        return nullptr;
+    }
+    return fp;
+#endif
+}
+
+std::FILE* open_temp_file_exclusive(const fs::path& path) noexcept {
+    return open_file_write(path, true);
+}
+
+void create_dir_private(const fs::path& dir) {
+    if (dir.empty()) throw std::invalid_argument("os::create_dir_private: directory path is empty");
+    std::error_code ec;
+    const bool existed = fs::exists(dir, ec) && !ec;
+    ec.clear();
+    fs::create_directories(dir, ec);
+    if (ec) {
+        throw std::runtime_error("os::create_dir_private: cannot create " + path_utf8(dir) +
+                                 ": " + ec.message());
+    }
+#ifndef _WIN32
+    if (!existed) {
+        struct stat st {};
+        if (::lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            (void)::chmod(dir.c_str(), 0700);
+        }
+    }
+#else
+    (void)existed;
 #endif
 }
 
@@ -250,7 +303,8 @@ void sync_file(std::FILE* fp, const fs::path& path) {
 
 FileHandle open_readonly(const fs::path& path) {
 #ifdef _WIN32
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
@@ -265,6 +319,56 @@ FileHandle open_readonly(const fs::path& path) {
                                  std::generic_category().message(errno));
     }
     return static_cast<FileHandle>(fd);
+#endif
+}
+
+uint64_t FileVersion::fingerprint() const noexcept {
+    const uint64_t values[]{volume, file, size_bytes, static_cast<uint64_t>(change_s),
+                            static_cast<uint64_t>(change_ns), static_cast<uint64_t>(write_s),
+                            static_cast<uint64_t>(write_ns)};
+    return math::fnv1a64(values, sizeof(values));
+}
+
+std::optional<FileVersion> file_version(const fs::path& path) {
+    const auto handle = open_readonly(path);
+    const auto version = file_version(handle);
+    close_file(handle);
+    return version;
+}
+
+std::optional<FileVersion> file_version(FileHandle handle) noexcept {
+#ifdef _WIN32
+    HANDLE file = reinterpret_cast<HANDLE>(handle);
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_BASIC_INFO basic{};
+    if (!GetFileInformationByHandle(file, &info) || GetFileType(file) != FILE_TYPE_DISK ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) {
+        return std::nullopt;
+    }
+    constexpr int64_t k_ticks_per_s = 10000000;
+    return FileVersion{info.dwVolumeSerialNumber,
+                       (uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow,
+                       (uint64_t{info.nFileSizeHigh} << 32) | info.nFileSizeLow,
+                       basic.ChangeTime.QuadPart / k_ticks_per_s,
+                       basic.ChangeTime.QuadPart % k_ticks_per_s * 100,
+                       basic.LastWriteTime.QuadPart / k_ticks_per_s,
+                       basic.LastWriteTime.QuadPart % k_ticks_per_s * 100};
+#else
+    struct stat st {};
+    if (::fstat(static_cast<int>(handle), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        return std::nullopt;
+    }
+#ifdef __APPLE__
+    const auto changed = st.st_ctimespec;
+    const auto written = st.st_mtimespec;
+#else
+    const auto changed = st.st_ctim;
+    const auto written = st.st_mtim;
+#endif
+    return FileVersion{static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+                       static_cast<uint64_t>(st.st_size), changed.tv_sec, changed.tv_nsec,
+                       written.tv_sec, written.tv_nsec};
 #endif
 }
 
@@ -311,7 +415,35 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
                     bool accept_existing_on_race) {
 #ifdef _WIN32
     DWORD err = ERROR_SUCCESS;
+#if defined(FILE_RENAME_FLAG_POSIX_SEMANTICS) && defined(FILE_RENAME_FLAG_REPLACE_IF_EXISTS)
+    auto try_posix_rename = [&]() -> bool {
+        std::error_code abs_ec;
+        const fs::path abs_dst = fs::absolute(final_path, abs_ec);
+        const std::wstring dst = (abs_ec ? final_path : abs_dst).wstring();
+        if (dst.empty()) return false;
+        const std::size_t name_bytes = dst.size() * sizeof(wchar_t);
+        const std::size_t buf_bytes =
+            offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t);
+        std::vector<std::byte> buf(buf_bytes, std::byte{0});
+        HANDLE h = ::CreateFileW(tmp.c_str(), DELETE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+        info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        info->RootDirectory = nullptr;
+        info->FileNameLength = static_cast<DWORD>(name_bytes);
+        std::memcpy(info->FileName, dst.data(), name_bytes);
+        const BOOL ok = ::SetFileInformationByHandle(h, FileRenameInfoEx, info,
+                                                     static_cast<DWORD>(buf.size()));
+        (void)::CloseHandle(h);
+        return ok != 0;
+    };
+#endif
     for (int attempt = 0; attempt < 4; ++attempt) {
+#if defined(FILE_RENAME_FLAG_POSIX_SEMANTICS) && defined(FILE_RENAME_FLAG_REPLACE_IF_EXISTS)
+        if (try_posix_rename()) return;
+#endif
         if (::MoveFileExW(tmp.c_str(), final_path.c_str(),
                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             return;
@@ -340,9 +472,15 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
 
 fs::path unique_temp_path(const fs::path& target) {
     static std::atomic<uint64_t> seq{0};
+    thread_local std::mt19937_64 rng{[] {
+        std::random_device rd;
+        return (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    }()};
     const uint64_t tag = seq.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t nonce = rng();
     fs::path out = target;
-    out += ".tmp." + std::to_string(process_id()) + "." + std::to_string(tag);
+    out += ".tmp." + std::to_string(process_id()) + "." + std::to_string(tag) + "." +
+           hex_u64(nonce);
     return out;
 }
 
@@ -378,7 +516,8 @@ bool DirLock::is_locked() const noexcept {
 void DirLock::unlock() noexcept {
 #ifdef _WIN32
     if (handle_ != nullptr) {
-        (void)ReleaseMutex(static_cast<HANDLE>(handle_));
+        OVERLAPPED ov{};
+        (void)UnlockFileEx(static_cast<HANDLE>(handle_), 0, 1, 0, &ov);
         (void)CloseHandle(static_cast<HANDLE>(handle_));
         handle_ = nullptr;
     }
@@ -394,26 +533,25 @@ void DirLock::unlock() noexcept {
 std::optional<DirLock> DirLock::acquire(const fs::path& dir, bool blocking) {
     if (dir.empty()) throw std::invalid_argument("os::DirLock: directory path is empty");
 #ifdef _WIN32
-    std::error_code ec;
-    const fs::path canon = fs::weakly_canonical(dir, ec);
-    const std::string key = path_utf8(ec ? dir : canon);
-    const std::string suffix = hex_u64(math::fnv1a64(key.data(), key.size()));
-    std::wstring name = L"Local\\seppia_dir_";
-    name.reserve(name.size() + suffix.size());
-    for (char c : suffix) name.push_back(static_cast<wchar_t>(c));
-    HANDLE h = CreateMutexW(nullptr, FALSE, name.c_str());
-    if (h == nullptr) {
-        throw std::runtime_error("os::DirLock: CreateMutexW failed (win32 error " +
-                                 std::to_string(GetLastError()) + ")");
+    const fs::path lock_path = dir / ".seppia.lock";
+    HANDLE h = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("os::DirLock: CreateFileW failed for " + path_utf8(lock_path) +
+                                 " (win32 error " + std::to_string(GetLastError()) + ")");
     }
-    const DWORD wait_res = WaitForSingleObject(h, blocking ? INFINITE : 0);
-    if (wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED) {
+    OVERLAPPED ov{};
+    const DWORD flags =
+        LOCKFILE_EXCLUSIVE_LOCK | (blocking ? DWORD{0} : LOCKFILE_FAIL_IMMEDIATELY);
+    if (LockFileEx(h, flags, 0, 1, 0, &ov)) {
         return DirLock(static_cast<void*>(h));
     }
+    const DWORD err = GetLastError();
     (void)CloseHandle(h);
-    if (!blocking && wait_res == WAIT_TIMEOUT) return std::nullopt;
-    throw std::runtime_error("os::DirLock: WaitForSingleObject failed (win32 error " +
-                             std::to_string(GetLastError()) + ")");
+    if (!blocking && (err == ERROR_LOCK_VIOLATION || err == ERROR_IO_PENDING)) return std::nullopt;
+    throw std::runtime_error("os::DirLock: LockFileEx failed for " + path_utf8(lock_path) +
+                             " (win32 error " + std::to_string(err) + ")");
 #else
     const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {

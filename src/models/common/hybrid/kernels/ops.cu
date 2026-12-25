@@ -10,6 +10,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
+#include "kernels/common/topk.cuh"
 #include "kernels/head/head_device.cuh"
 
 #include <cuda_fp16.h>
@@ -703,12 +704,17 @@ compact_rows_u16_kernel(uint16_t* __restrict__ buf, int row_elems,
     if (n <= 1) return;
     const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (c >= row_elems) return;
-    const std::size_t stride = static_cast<std::size_t>(row_elems);
+    const uint64_t stride = static_cast<uint64_t>(static_cast<uint32_t>(row_elems));
+    const uint64_t col = static_cast<uint64_t>(static_cast<uint32_t>(c));
+    // #pragma unroll 1 prevents sm_120 ptxas 4x-unroll speculative indexed stores past row n-1.
+#pragma unroll 1
     for (int i = 1; i < n; ++i) {
         const int src = static_cast<int>(commit_dev->path[i]);
         if (src != i) {
-            buf[static_cast<std::size_t>(i) * stride + c] =
-                buf[static_cast<std::size_t>(src) * stride + c];
+            const uint64_t dst_off = static_cast<uint64_t>(static_cast<uint32_t>(i)) * stride + col;
+            const uint64_t src_off =
+                static_cast<uint64_t>(static_cast<uint32_t>(src)) * stride + col;
+            buf[dst_off] = buf[src_off];
         }
     }
 }
@@ -722,12 +728,17 @@ compact_batch_rows_u16_kernel(uint16_t* const* __restrict__ bufs_dev, int row_el
     if (c >= row_elems) return;
     uint16_t* const buf = bufs_dev[blockIdx.y];
     if (buf == nullptr) return;
-    const std::size_t stride = static_cast<std::size_t>(row_elems);
+    const uint64_t stride = static_cast<uint64_t>(static_cast<uint32_t>(row_elems));
+    const uint64_t col = static_cast<uint64_t>(static_cast<uint32_t>(c));
+    // #pragma unroll 1 prevents sm_120 ptxas 4x-unroll speculative indexed stores past row n-1.
+#pragma unroll 1
     for (int i = 1; i < n; ++i) {
         const int src = static_cast<int>(commit_dev->path[i]);
         if (src != i) {
-            buf[static_cast<std::size_t>(i) * stride + c] =
-                buf[static_cast<std::size_t>(src) * stride + c];
+            const uint64_t dst_off = static_cast<uint64_t>(static_cast<uint32_t>(i)) * stride + col;
+            const uint64_t src_off =
+                static_cast<uint64_t>(static_cast<uint32_t>(src)) * stride + col;
+            buf[dst_off] = buf[src_off];
         }
     }
 }
@@ -1832,7 +1843,7 @@ verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
     __shared__ float probs[kernels::head::k_max_pruned_topk];
     if (threadIdx.x != 0) return;
     const int n_nodes = tree_spec->num_nodes;
-    const int eff_k = (args->top_k > 0 && args->top_k < row_stride) ? args->top_k : row_stride;
+    const int eff_k = kernels::common::effective_top_k(args->top_k, row_stride);
     const float temperature = args->temperature;
     const float top_p = args->top_p;
     const float min_p = args->min_p;
@@ -2116,10 +2127,10 @@ void mtp_gather_slot_hc(const __nv_bfloat16* pool, const int32_t* slot_ids_dev, 
     CUDA_CHECK(cudaGetLastError());
 }
 
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(64)
 mtp_gather_step_tokens_kernel(const int32_t* __restrict__ draft_tokens_mat, int exec_slots,
                               int stride, int src_step, int32_t* __restrict__ out_step_toks) {
-    const int b = static_cast<int>(threadIdx.x);
+    const int b = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
     if (b < exec_slots) {
         out_step_toks[b] = draft_tokens_mat[b * stride + src_step];
     }
@@ -2128,19 +2139,20 @@ mtp_gather_step_tokens_kernel(const int32_t* __restrict__ draft_tokens_mat, int 
 void mtp_gather_step_tokens(const int32_t* draft_tokens_mat, int exec_slots, int stride,
                             int src_step, int32_t* out_step_toks, cudaStream_t stream) {
     if (exec_slots <= 0) return;
-    SEPPIA_CHECK(draft_tokens_mat != nullptr && out_step_toks != nullptr && exec_slots <= 32 &&
-                     src_step >= 0 && src_step < stride,
+    SEPPIA_CHECK(draft_tokens_mat != nullptr && out_step_toks != nullptr && src_step >= 0 &&
+                     src_step < stride,
                  "hybrid_ops::mtp_gather_step_tokens: invalid arguments");
-    mtp_gather_step_tokens_kernel<<<1, 32, 0, stream>>>(draft_tokens_mat, exec_slots, stride,
-                                                        src_step, out_step_toks);
+    const unsigned blocks = static_cast<unsigned>(math::ceil_div(exec_slots, 64));
+    mtp_gather_step_tokens_kernel<<<blocks, 64, 0, stream>>>(draft_tokens_mat, exec_slots, stride,
+                                                             src_step, out_step_toks);
     CUDA_CHECK(cudaGetLastError());
 }
 
-__global__ void __launch_bounds__(32)
+__global__ void __launch_bounds__(64)
 mtp_scatter_draft_step_tokens_kernel(const int32_t* __restrict__ step_toks, int exec_slots,
                                      int stride, int dst_step,
                                      int32_t* __restrict__ draft_tokens_mat) {
-    const int b = static_cast<int>(threadIdx.x);
+    const int b = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
     if (b < exec_slots) {
         draft_tokens_mat[b * stride + dst_step] = step_toks[b];
     }
@@ -2149,11 +2161,12 @@ mtp_scatter_draft_step_tokens_kernel(const int32_t* __restrict__ step_toks, int 
 void mtp_scatter_draft_step_tokens(const int32_t* step_toks, int exec_slots, int stride,
                                    int dst_step, int32_t* draft_tokens_mat, cudaStream_t stream) {
     if (exec_slots <= 0) return;
-    SEPPIA_CHECK(step_toks != nullptr && draft_tokens_mat != nullptr && exec_slots <= 32 &&
-                     dst_step >= 0 && dst_step < stride,
+    SEPPIA_CHECK(step_toks != nullptr && draft_tokens_mat != nullptr && dst_step >= 0 &&
+                     dst_step < stride,
                  "hybrid_ops::mtp_scatter_draft_step_tokens: invalid arguments");
-    mtp_scatter_draft_step_tokens_kernel<<<1, 32, 0, stream>>>(step_toks, exec_slots, stride,
-                                                               dst_step, draft_tokens_mat);
+    const unsigned blocks = static_cast<unsigned>(math::ceil_div(exec_slots, 64));
+    mtp_scatter_draft_step_tokens_kernel<<<blocks, 64, 0, stream>>>(step_toks, exec_slots, stride,
+                                                                    dst_step, draft_tokens_mat);
     CUDA_CHECK(cudaGetLastError());
 }
 

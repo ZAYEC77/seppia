@@ -17,6 +17,7 @@
 #include "kernels/moe/moe.h"
 #include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
+#include "models/common/kv_resident.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/registry.h"
@@ -45,6 +46,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -61,8 +63,9 @@ class MtpDrafter;
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_nemochonk_max_tree_nodes = 8;
-inline constexpr int k_max_step_rows = 64;
-inline constexpr int k_step_graph_cache_cap = 160;
+inline constexpr int k_max_step_rows = 128;
+static_assert(k_max_step_rows == models::k_max_spec_verify_rows);
+inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr int k_dsa_select_subchunk = 64;
 
 constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
@@ -74,7 +77,11 @@ constexpr uint8_t pick_step_row_bucket(int rows) noexcept {
     if (rows <= 24) return 24;
     if (rows <= 32) return 32;
     if (rows <= 48) return 48;
-    return 64;
+    if (rows <= 64) return 64;
+    if (rows <= 80) return 80;
+    if (rows <= 96) return 96;
+    if (rows <= 112) return 112;
+    return 128;
 }
 
 enum class StepHeadKind : uint8_t {
@@ -97,8 +104,6 @@ enum StepFlags : uint16_t {
     k_step_sparse_dsa = 1u << 1,
     k_step_mtp_sparse = 1u << 2,
     k_step_has_edit = 1u << 3,
-    k_step_has_modifiers = 1u << 4,
-    k_step_has_bitmask = 1u << 5,
     k_step_defer_gdp = 1u << 6,
     k_step_mtp_q4_head = 1u << 7,
     k_step_mtp_early_stop = 1u << 8,
@@ -106,6 +111,7 @@ enum StepFlags : uint16_t {
     k_step_record_taps = 1u << 10,
     k_step_mtp_shortlist_narrow = 1u << 11,
     k_step_mtp_shortlist_128k = 1u << 12,
+    k_step_kv_resident = 1u << 13,
 };
 
 constexpr uint8_t pick_dsa_horizon_bucket(int needed_tokens, int max_ctx) noexcept {
@@ -266,6 +272,7 @@ struct LatentMoeWeights {
     weights::Dense latent_up{};
     const float* routed_norm = nullptr;
     weights::Expert experts{};
+    kernels::moe::ExpertLora expert_lora{};
     kernels::moe::cache::Table cache{};
     int spill_index = -1;
     weights::Dense shared_w1{};
@@ -301,8 +308,10 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     EmbedResidency embed_residency = EmbedResidency::vram;
     std::vector<cuda::PinnedHost> moe_pinned;
-    model::MoeCacheBank moe_cache;
     std::unique_ptr<SpillMoe> spill_moe;
+    model::MoeCacheBank moe_cache;
+    int mtp_spill_index = -1;
+    std::filesystem::path mtp_spill_source_path;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
@@ -353,6 +362,16 @@ struct PrefetchJoinGuard {
     PrefetchJoinGuard& operator=(const PrefetchJoinGuard&) = delete;
 };
 
+struct LatentMoeFork {
+    nn::Tensor<int32_t> idx_raw{};
+    nn::Tensor<int32_t> idx_remap{};
+    nn::Tensor<float> wts{};
+    nn::Tensor<__nv_bfloat16> x_lat{};
+    nn::Tensor<float> lat_out_f32{};
+    std::optional<PrefetchJoinGuard> join_guard;
+    bool use_remapped_idx = false;
+};
+
 struct State {
     kv::Format kv_fmt = kv::Format::fp8;
     int max_ctx = 0;
@@ -364,6 +383,7 @@ struct State {
 
     cuda::Arena kv_fixed_arena;
     cuda::VmmReservoir kv_reservoir;
+    model::KvResident kv_resident;
     cuda::DmaBatch park_dma;
     std::array<cuda::Heap, kv::k_max_full_visits> kv_k_heaps;
     std::array<cuda::Heap, kv::k_max_full_visits> kv_v_heaps;
@@ -534,10 +554,15 @@ class NemochonkRuntime final : public ModelRuntime {
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
     bool has_vision() const noexcept override { return vision_ != nullptr; }
+    bool pruned_unembed_active() const noexcept override {
+        return state_ != nullptr && state_->pruned_unembed.ready;
+    }
     image::GridSpec vision_grid() const noexcept override {
         return vision_grid_spec(vision_ != nullptr ? vision_->config() : weights_->arch.vision);
     }
     bool supports_sliced_vision() const noexcept override { return true; }
+    std::size_t vision_encode_scratch_bytes(
+        std::span<const PromptImage> images) const override;
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override { return weights_->has_embedded_mtp; }
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
@@ -548,31 +573,49 @@ class NemochonkRuntime final : public ModelRuntime {
                                                         const draft::Settings& settings,
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
-    std::size_t finalize_reserve_bytes() const noexcept override;
 
     BatchSpec batch_spec() const noexcept override;
+    std::vector<gpu::Backing> working_arenas() const override {
+        return arena_backings(state_->decode_scratch, state_->prefill_scratch,
+                              state_->prefill_io_arena, state_->prefill_taps_arena);
+    }
     void init_batch_pool(const PoolConfig& cfg) override;
+    void warm_batch_graphs(std::span<const int> slot_buckets,
+                           std::span<const int> verify_row_buckets,
+                           std::size_t vram_floor_bytes = 0) override;
     int grow_kv_pages(int target_pages) override;
     int shrink_kv_pages(int target_pages) override;
 
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
+    void recover() override;
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
     void copy_slot(SlotRef dst, SlotRef src) override;
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override;
+    void invalidate_kv_pages(std::span<const int32_t> page_ids) override;
+    std::size_t host_kv_pages_bytes(std::span<const int32_t> page_ids) const override;
+    void pack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                            std::size_t len_bytes, std::byte* dst) const override;
+    void unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                              std::size_t len_bytes, const std::byte* src) override;
+    KvResidentRuntimeStats kv_resident_stats() const noexcept override;
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
+    SlotSampleResult sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                       int64_t logits_stride_elems, int row_idx,
+                                       const SlotSampling& sampling,
+                                       const uint32_t* bitmask_host = nullptr,
+                                       int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
-    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                           void* dst_dev, std::size_t dst_cap_bytes, std::size_t byte_offset = 0,
-                           Stream aux_stream = nullptr) override;
-    void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                      const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
-                      Stream aux_stream = nullptr) override;
+    void prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
+    bool describe_page_segments(std::span<const int32_t> page_ids,
+                                std::optional<SlotRef> state_slot,
+                                cuda::PackPlan& plan) const override;
+    void finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -582,7 +625,9 @@ class NemochonkRuntime final : public ModelRuntime {
 
     PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;
     bool supports_logprobs() const noexcept override { return true; }
-    bool supports_paged_solo_spec() const noexcept override { return true; }
+    bool supports_paged_solo_spec() const noexcept override {
+        return !(state_ && state_->kv_resident.is_active());
+    }
 
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,
@@ -592,11 +637,20 @@ class NemochonkRuntime final : public ModelRuntime {
                               const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+    bool can_sleep_to_ram() const noexcept override {
+        return weights_ != nullptr && weights_->heap.can_park_to_host();
+    }
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     SpillStats spill_stats() const noexcept override;
+    void bind_expert_dispatch(bool direct) override {
+        step_graphs_.bind_experts(direct, stream_.get());
+    }
+    model::MoeCacheBank* expert_cache() noexcept override {
+        return weights_ ? &weights_->moe_cache : nullptr;
+    }
     ElasticCacheState elastic_cache_state() const noexcept override {
         return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,
                                                                weights_->spill_moe.get())
@@ -617,6 +671,7 @@ class NemochonkRuntime final : public ModelRuntime {
     const RuntimeConfig& runtime_cfg() const noexcept { return cfg_; }
     bool graphs_enabled() const noexcept { return graphs_enabled_; }
     uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
+    std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }  // dead-wiring-ok: test-hook
 
     void flush_pending_gdp_if_needed(Stream s);
     void invalidate_step_graphs() noexcept { step_graphs_.clear(); }
@@ -634,17 +689,17 @@ class NemochonkRuntime final : public ModelRuntime {
 
     void stage_step_in(Stream s);
 
+    void fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
+                         nn::Tensor<const __nv_bfloat16> x_routed, int rows, bool is_prefill,
+                         LatentMoeFork& out);
+
     void run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
                              nn::Tensor<const __nv_bfloat16> x_shared,
                              nn::Tensor<const __nv_bfloat16> x_routed,
                              nn::Tensor<__nv_bfloat16> shared_out,
                              nn::Tensor<__nv_bfloat16> routed_out, int rows, bool is_prefill,
-                             const int32_t* pre_idx_remapped = nullptr,
-                             const float* pre_wts = nullptr,
-                             PrefetchJoinGuard* prefetch_guard = nullptr,
+                             LatentMoeFork* pre = nullptr,
                              const kernels::dense::Q8Scratch* x_shared_q8 = nullptr,
-                             const int32_t* pre_idx_raw = nullptr,
-                             const __nv_bfloat16* pre_x_lat = nullptr,
                              const void* next_dense_weight = nullptr,
                              std::size_t next_dense_bytes = 0);
 
@@ -705,7 +760,7 @@ class NemochonkRuntime final : public ModelRuntime {
     int num_taps_ = 0;
     bool graphs_enabled_ = true;
     std::array<int, 8> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8};
-    model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
+    model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
     uint64_t step_graph_captures_ = 0;
     LayerDumpCallback layer_dump_cb_;
 };

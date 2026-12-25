@@ -189,8 +189,8 @@ void test_hf_config_probe() {
                    kv::Format::fp8);
     SEPPIA_TEST_CHECK(fp.has_slot_checkpoints);
     SEPPIA_TEST_CHECK(fp.bytes_per_checkpoint >= q35::gdn_state_bytes(det.config));
-    SEPPIA_TEST_CHECK(fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)].bytes_per_page > 0);
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::tq4)].bytes_per_page,
+    SEPPIA_TEST_CHECK(fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)].bytes_per_page() > 0);
+    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::tq4)].bytes_per_page(),
                    std::size_t{0});
 }
 
@@ -352,7 +352,7 @@ void test_official_fp8_and_bf16_footprint() {
     SEPPIA_TEST_CHECK(fp_fp8.static_dense_bytes > 0);
     SEPPIA_TEST_CHECK(fp_fp8.lm_head_bytes > 0);
     SEPPIA_TEST_CHECK(
-        fp_fp8.kv_by_format[static_cast<std::size_t>(kv::Format::seal4)].bytes_per_page > 0);
+        fp_fp8.kv_by_format[static_cast<std::size_t>(kv::Format::seal4)].bytes_per_page() > 0);
 
     models::FootprintProbeInput in_bf16 = in_fp8;
     in_bf16.profile.precision.dense = weights::DenseFormat::bf16;
@@ -410,6 +410,14 @@ void test_spilled_moe_split_fill_eligibility() {
     SEPPIA_TEST_CHECK(s8tc_m2 && s8tc_m8 && !s8tc_q6k);
     SEPPIA_TEST_CHECK(
         !q35::use_prefill_moe_path(false, 8, 64, true, 64, 64, cfg.experts, cfg.top_k));
+    SEPPIA_TEST_CHECK(
+        q35::use_prefill_moe_path(false, 64, 32, false, 256, 0, cfg.experts, cfg.top_k, false));
+    SEPPIA_TEST_CHECK(
+        !q35::use_prefill_moe_path(false, 64, 32, false, 256, 0, cfg.experts, cfg.top_k, true));
+    SEPPIA_TEST_CHECK(
+        q35::use_prefill_moe_path(false, 65, 32, false, 256, 0, cfg.experts, cfg.top_k, true));
+    SEPPIA_TEST_CHECK(
+        q35::use_prefill_moe_path(true, 64, 32, false, 256, 0, cfg.experts, cfg.top_k, true));
 
     SEPPIA_TEST_CHECK(
         kernels::moe::can_split_moe_fill(2, 64, cfg.experts, 2, s8tc_m2, true, false));

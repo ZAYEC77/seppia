@@ -13,9 +13,9 @@
 
 namespace seppia::models {
 
-inline constexpr int k_mtp_max_batch_slots = 16;
-inline constexpr int k_mtp_max_neural_slots = 32;
-inline constexpr int k_mtp_max_batch_observe_rows = 64;
+inline constexpr int k_mtp_max_batch_slots = 64;
+inline constexpr int k_mtp_max_neural_slots = 64;
+inline constexpr int k_mtp_max_batch_observe_rows = 128;
 inline constexpr std::size_t k_mtp_pool_align_bytes = 256;
 
 inline draft::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexcept {
@@ -47,6 +47,7 @@ struct MtpGraphKey {
     bool stochastic = false;
     uint16_t flags = 0;
     uint8_t extra_bucket = 0;
+    const void* anchor_taps_ptr = nullptr;
     bool operator==(const MtpGraphKey&) const noexcept = default;
 };
 
@@ -56,6 +57,10 @@ constexpr int bucket_mtp_batch_slots(int active) noexcept {
     if (active <= 4) return 4;
     if (active <= 8) return 8;
     if (active <= 12) return 12;
+    if (active <= 16) return 16;
+    if (active <= 24) return 24;
+    if (active <= 32) return 32;
+    if (active <= 48) return 48;
     return k_mtp_max_batch_slots;
 }
 
@@ -76,6 +81,71 @@ struct MtpPlaneBytes {
 static_assert(std::is_trivially_copyable_v<MtpPlaneBytes> &&
               !std::is_polymorphic_v<MtpPlaneBytes>);
 
+struct MtpRingSizing {
+    int slot0_ctx_tokens = 0;
+    int extra_slot_ctx_tokens = 0;
+    std::size_t extra_vram_budget_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<MtpRingSizing> &&
+              !std::is_polymorphic_v<MtpRingSizing>);
+
+constexpr MtpRingSizing plan_mtp_ring_ctx(int fitted_ctx_tokens, int min_ctx_tokens,
+                                          int page_tokens, std::size_t bytes_per_page,
+                                          std::size_t usable_vram_bytes,
+                                          std::size_t total_vram_bytes,
+                                          int target_extra_slots = 15,
+                                          std::size_t fixed_extra_slot_bytes = 0,
+                                          std::size_t page_table_entry_bytes = 0) noexcept {
+    const int eff_page = page_tokens > 0 ? page_tokens : 16;
+    const int eff_min = math::align_up(std::max(min_ctx_tokens, eff_page), eff_page);
+    const int eff_max = math::align_up(std::max(fitted_ctx_tokens, eff_min), eff_page);
+    const int min_pages = std::max(1, eff_min / eff_page);
+    const int max_pages = std::max(min_pages, eff_max / eff_page);
+
+    if (bytes_per_page == 0 || (usable_vram_bytes == 0 && total_vram_bytes == 0)) {
+        return MtpRingSizing{
+            .slot0_ctx_tokens = max_pages * eff_page,
+            .extra_slot_ctx_tokens = max_pages * eff_page,
+            .extra_vram_budget_bytes = 0,
+        };
+    }
+
+    const std::size_t slot0_budget = usable_vram_bytes / 4u;
+    const std::size_t fit0 = slot0_budget / bytes_per_page;
+    const int slot0_pages = static_cast<int>(
+        std::clamp<std::size_t>(fit0, static_cast<std::size_t>(min_pages),
+                                static_cast<std::size_t>(max_pages)));
+    const std::size_t slot0_bytes = static_cast<std::size_t>(slot0_pages) * bytes_per_page;
+    const std::size_t rem_vram =
+        (usable_vram_bytes > slot0_bytes) ? (usable_vram_bytes - slot0_bytes) : 0u;
+    const std::size_t extra_budget = rem_vram / 3u;
+
+    const int eff_extra_slots = std::max(1, target_extra_slots);
+    const std::size_t per_slot_budget = extra_budget / static_cast<std::size_t>(eff_extra_slots);
+    const std::size_t fixed_aligned =
+        fixed_extra_slot_bytes > 0
+            ? math::align_up(fixed_extra_slot_bytes, k_mtp_pool_align_bytes)
+            : std::size_t{0};
+    const std::size_t block_table_bytes =
+        page_table_entry_bytes > 0
+            ? math::align_up(static_cast<std::size_t>(slot0_pages) * page_table_entry_bytes,
+                             k_mtp_pool_align_bytes)
+            : std::size_t{0};
+    const std::size_t plane_align_slack = 4u * k_mtp_pool_align_bytes;
+    const std::size_t per_slot_fixed = fixed_aligned + block_table_bytes + plane_align_slack;
+    const std::size_t per_slot_kv_budget =
+        (per_slot_budget > per_slot_fixed) ? (per_slot_budget - per_slot_fixed) : 0u;
+    const std::size_t fit_extra = per_slot_kv_budget / bytes_per_page;
+    const int extra_pages = static_cast<int>(
+        std::clamp<std::size_t>(fit_extra, static_cast<std::size_t>(min_pages),
+                                static_cast<std::size_t>(slot0_pages)));
+    return MtpRingSizing{
+        .slot0_ctx_tokens = slot0_pages * eff_page,
+        .extra_slot_ctx_tokens = extra_pages * eff_page,
+        .extra_vram_budget_bytes = extra_budget,
+    };
+}
+
 struct MtpSlotPoolSpec {
     int max_slots = k_mtp_max_neural_slots;
     int min_slots = 2;
@@ -84,7 +154,7 @@ struct MtpSlotPoolSpec {
     MtpPlaneBytes slot0_planes{};
     MtpPlaneBytes extra_planes{};
     std::size_t pending_h_bytes = 0;
-    std::size_t extra_vram_budget_bytes = std::size_t{256} << 20;
+    std::size_t extra_vram_budget_bytes = 0;
     bool paged_kv = false;
     int kv_page_tokens = 16;
 };

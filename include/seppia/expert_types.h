@@ -1,5 +1,7 @@
 #pragma once
 
+#include "seppia/types.h"
+
 #include <cstdint>
 #include <type_traits>
 
@@ -64,6 +66,7 @@ constexpr int w13_rows(GateUpLayout layout, int inter) noexcept {
 enum class ExpertLayout : uint8_t {
     row_major = 0,
     s8tc_16x256 = 1,
+    mxfp4_col_g32 = 2,
 };
 
 enum class MoeAct : uint8_t {
@@ -110,10 +113,6 @@ struct MoeShape {
         if (matches(2048, 512, 256)) return MoeTileSpec::h2048_i512_e256;
         return MoeTileSpec::generic;
     }
-
-    constexpr bool has_fast_tile() const noexcept {
-        return tile_spec() != MoeTileSpec::generic;
-    }
 };
 
 constexpr UpActMode resolve_up_act_mode(GateUpLayout layout, const MoeShape& shape) noexcept {
@@ -148,6 +147,11 @@ struct PrefillMissStage {
     Expert staged_experts{};
     const int32_t* slot_table_dev = nullptr;
     const int32_t* miss_slot_map_dev = nullptr;
+    int wave_slots = 0;
+    int wave_count = 1;
+    void* wave_ctx = nullptr;
+    Expert (*prepare_wave)(void* ctx, int wave_idx, Stream stream) = nullptr;
+    void (*finish_wave)(void* ctx, int wave_idx, Stream stream) = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<MoeShape>);

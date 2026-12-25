@@ -7,13 +7,9 @@
 #include "core/parse.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
-#include "models/deepseek/probe.h"
-#include "models/inkling2/probe.h"
-#include "models/muse_glimmer/probe.h"
-#include "models/nemochonk/probe.h"
-#include "models/qwen35/probe.h"
-#include "models/qwen4/probe.h"
 #include "text/chat.h"
+
+#include "probe_headers.inc"
 
 #include <nlohmann/json.hpp>
 
@@ -117,16 +113,6 @@ struct RegistryState {
     std::mutex mu;
     std::array<RuntimeFactory, k_arch_family_names.size()> factories{};
 };
-static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::muse_glimmer));
-
-int sidecar_drafter_rank(const std::filesystem::path& path) {
-    const std::string lower = parse::ascii_lower(os::path_utf8(path.filename()));
-    if (lower.find("bf16") != std::string::npos) return 0;
-    if (lower.find("f16") != std::string::npos) return 1;
-    if (lower.find("q8_0") != std::string::npos) return 2;
-    if (lower.find("f32") != std::string::npos) return 3;
-    return 4;
-}
 
 std::optional<std::filesystem::path> scan_sidecar_drafter_dir(
     const std::filesystem::path& root, const std::filesystem::path& model_file,
@@ -152,14 +138,14 @@ std::optional<std::filesystem::path> scan_sidecar_drafter_dir(
             }
         }
         const std::string name = parse::ascii_lower(os::path_utf8(candidate.filename()));
-        if (is_file ? checkpoint::is_mtp_sidecar_gguf(name) : (name == "mtp")) {
+        if (checkpoint::is_sidecar_drafter_entry(name, is_file)) {
             matches.push_back(candidate);
         }
     }
 
     std::sort(matches.begin(), matches.end(), [](const fs::path& a, const fs::path& b) {
-        const int rank_a = sidecar_drafter_rank(a);
-        const int rank_b = sidecar_drafter_rank(b);
+        const int rank_a = checkpoint::sidecar_quant_rank(a);
+        const int rank_b = checkpoint::sidecar_quant_rank(b);
         return rank_a != rank_b ? (rank_a < rank_b)
                                 : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
     });
@@ -181,9 +167,7 @@ RegistryState& registry_state() {
 
 std::span<const Family> families() noexcept {
     static const Family k_families[] = {
-        inkling2::family(),
-        qwen4::family(),
-        qwen35::family(),
+#include "probe_entries.inc"
         Family{
             .id = ArchFamily::qwen3,
             .name = "qwen3",
@@ -208,10 +192,8 @@ std::span<const Family> families() noexcept {
             .parse_json = &standard_transformer_json,
             .parse_gguf = &standard_transformer_gguf,
         },
-        deepseek::family(),
-        nemochonk::family(),
-        muse_glimmer::family(),
     };
+    static_assert(std::size(k_families) + 1 == k_arch_family_names.size());
     return k_families;
 }
 
@@ -229,6 +211,11 @@ const Family* probe_family(std::string_view arch_name) noexcept {
         if (fam.matches_arch != nullptr && fam.matches_arch(low)) return &fam;
     }
     return nullptr;
+}
+
+bool has_runtime(ArchFamily id) noexcept {
+    const Family* fam = find_family(id);
+    return fam != nullptr && fam->caps.has_runtime;
 }
 
 ArchFamily classify_arch(std::string_view name) noexcept {
@@ -260,59 +247,84 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
         return out;
     }
 
-    if (const Family* def = find_family(ArchFamily::inkling2)) {
-        out.family = def->id;
-        out.arch_name = std::string(def->name);
-        if (def->default_config != nullptr) out.config = def->default_config();
-    }
     return out;
 }
 
 std::optional<std::filesystem::path> discover_sidecar_drafter(
     ArchFamily family, const std::filesystem::path& model_path) {
-    namespace fs = std::filesystem;
     if (model_path.empty()) return std::nullopt;
     const Family* fam = find_family(family);
     if (fam == nullptr || fam->drafter_for_path == nullptr) return std::nullopt;
 
-    fs::path resolved = model_path;
-    try {
-        resolved = checkpoint::resolve_model_path(model_path);
-    } catch (...) {
-    }
-    std::error_code ec;
-    fs::path abs = fs::weakly_canonical(resolved, ec);
-    if (ec || abs.empty()) {
-        ec.clear();
-        abs = fs::absolute(resolved, ec).lexically_normal();
-    }
-    const bool is_file = fs::is_regular_file(abs, ec);
-    ec.clear();
-    const fs::path model_file = is_file ? abs : fs::path{};
-    fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
-    ec.clear();
-    if (dir.empty()) dir = fs::current_path(ec);
-    if (dir.empty()) return std::nullopt;
+    const checkpoint::SidecarSearchDirs dirs = checkpoint::sidecar_search_dirs(model_path);
+    if (dirs.primary_dir.empty()) return std::nullopt;
 
-    if (auto found = scan_sidecar_drafter_dir(dir, model_file, *fam)) return found;
-    if (dir.has_parent_path() && dir.parent_path() != dir) {
-        if (auto found = scan_sidecar_drafter_dir(dir.parent_path(), model_file, *fam)) {
+    if (auto found = scan_sidecar_drafter_dir(dirs.primary_dir, dirs.model_file, *fam)) {
+        return found;
+    }
+    if (!dirs.parent_dir.empty()) {
+        if (auto found = scan_sidecar_drafter_dir(dirs.parent_dir, dirs.model_file, *fam)) {
             return found;
         }
     }
     return std::nullopt;
 }
 
-gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in) {
-    FootprintProbeInput eff = in;
-    if (eff.config.hidden == 0) eff.config = detected.config;
-    if (const Family* fam = find_family(detected.family);
-        fam != nullptr && fam->probe_footprint != nullptr) {
-        return fam->probe_footprint(eff);
+VisionSource resolve_vision(ArchFamily family, const FootprintProbeInput& in) {
+    if (in.profile.vision_mode == gpu::VisionMode::off) return {};
+    const auto* fam = find_family(family);
+    if (!fam || !fam->probe_vision) {
+        if (in.vision_path) throw std::invalid_argument("model does not support vision");
+        return {};
     }
-    return probe_standard_footprint(eff.model_path, eff.config, eff.profile, eff.loras,
-                                    eff.vision_path, eff.ple_path, eff.drafter_path,
-                                    eff.has_drafter, eff.use_pruned_unembed);
+    const auto inspect = [&](const std::filesystem::path& path, bool optional = false) -> VisionSource {
+        checkpoint::Bundle bundle;
+        try {
+            bundle = checkpoint::Bundle(path);
+        } catch (const std::runtime_error&) {
+            if (optional) return {};
+            throw;
+        }
+        const auto layout = fam->probe_vision(bundle, in);
+        if (!layout.resident_bytes) return {};
+        const auto fmt = in.profile.precision.vision;
+        if (fmt != gpu::VisionFormat::auto_pick && fmt != layout.format) {
+            throw std::invalid_argument("requested vision format unsupported by model");
+        }
+        return {path, layout};
+    };
+    if (in.vision_path) {
+        if (in.vision_path->empty()) throw std::invalid_argument("empty vision path");
+        auto source = inspect(*in.vision_path);
+        if (!source.path) throw std::invalid_argument("incompatible vision checkpoint");
+        return source;
+    }
+    if (in.model_path.empty()) return {};
+    const auto model = checkpoint::resolve_model_path(in.model_path);
+    if (auto source = inspect(model); source.path) return source;
+    for (const auto& candidate :
+         checkpoint::discover_sidecar_ggufs(model, &checkpoint::is_mmproj_gguf, true)) {
+        if (auto source = inspect(candidate, true); source.path) return source;
+    }
+    return {};
+}
+
+gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in) {
+    FootprintProbeInput effective = in;
+    if (effective.config.hidden == 0) effective.config = detected.config;
+    return probe_footprint(detected, effective, resolve_vision(detected.family, effective));
+}
+
+gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in,
+                                    const VisionSource& vision) {
+    const Family* fam = find_family(detected.family);
+    SEPPIA_CHECK(fam != nullptr && fam->probe_footprint != nullptr,
+                 "no memory layout provider registered for model family");
+    gpu::ModelFootprint fp = fam->probe_footprint(in);
+    fp.supports_tier_parking = fam->caps.supports_tier_parking;
+    fp.vision_bytes = vision.layout.resident_bytes;
+    fp.vision_dynamic_peak_bytes = vision.layout.stage_bytes;
+    return fp;
 }
 
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {
@@ -348,10 +360,39 @@ void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan) {
     }
 }
 
+void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
+                          const weights::Policy& policy, weights::DenseFormat base_dense) {
+    validate_family_plan(family, plan);
+    const Family* fam = find_family(family);
+    if (fam == nullptr) return;
+    if (!fam->caps.supports_quant_override_dir && policy.quant_override_dir.has_value() &&
+        !policy.quant_override_dir->empty()) {
+        throw std::invalid_argument(std::string(fam->name) +
+                                    ": --quant-override-dir is not supported on this model family");
+    }
+    if (!fam->caps.supports_embed_policy && policy.embed != weights::DenseFormat::bf16) {
+        throw std::invalid_argument(
+            std::string(fam->name) +
+            ": --layer-policy embed override is not supported on this model family");
+    }
+    if (!fam->caps.supports_per_layer_policy) {
+        const auto has_override = [&](const std::vector<weights::DenseFormat>& fmts) {
+            return std::any_of(fmts.begin(), fmts.end(),
+                               [&](weights::DenseFormat f) { return f != base_dense; });
+        };
+        if (has_override(policy.wproj) || has_override(policy.wo)) {
+            throw std::invalid_argument(
+                std::string(fam->name) +
+                ": per-layer --layer-policy overrides are not supported on this model family "
+                "(only head:<fmt> is supported)");
+        }
+    }
+}
+
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     const DetectedModel detected = detect_model(cfg.model_path);
     RuntimeFactory fn = nullptr;
-    {
+    if (has_runtime(detected.family)) {
         const auto idx = static_cast<std::size_t>(detected.family);
         auto& st = registry_state();
         std::lock_guard lock(st.mu);
@@ -364,7 +405,28 @@ std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan ed
     }
     RuntimeConfig effective = cfg;
     if (effective.model.hidden == 0) effective.model = detected.config;
-    validate_family_plan(detected.family, effective.memory_plan);
+    if (effective.vision_mode != gpu::VisionMode::off && !effective.vision_layout) {
+        FootprintProbeInput in{};
+        in.model_path = effective.model_path;
+        in.vision_path = effective.vision_path;
+        in.config = effective.model;
+        in.profile = effective.profile;
+        in.profile.vision_mode = effective.vision_mode;
+        in.facts = effective.facts;
+        const auto source = resolve_vision(detected.family, in);
+        if (!source.path && effective.is_vision_explicit) {
+            throw std::invalid_argument("requested vision unavailable: no compatible checkpoint");
+        }
+        effective.vision_path = source.path;
+        if (source.path) {
+            effective.vision_layout = source.layout;
+            effective.profile.precision.vision = source.layout.format;
+        } else {
+            effective.vision_mode = gpu::VisionMode::off;
+        }
+    }
+    validate_family_plan(detected.family, effective.memory_plan, effective.policy,
+                         effective.profile.precision.dense);
     return fn(effective, std::move(edit_plan));
 }
 

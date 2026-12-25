@@ -141,25 +141,62 @@ __device__ __forceinline__ void gqa_tc_stage_q_row(uint16_t* s_q, int r, int q_l
 }
 
 template <class Tag, int HeadDim = k_gqa_head_dim>
-__device__ __forceinline__ void gqa_tc_qk_score(const uint16_t* s_k, const uint16_t* s_q,
-                                                int lane, float (&s)[4]) {
+__device__ __forceinline__ void gqa_tc_qk_quarter(const uint16_t* s_k, const uint16_t* s_q,
+                                                  int lane, int q_idx, float (&acc)[4]) {
     constexpr int k_dch = HeadDim / 8;
-    s[0] = s[1] = s[2] = s[3] = 0.0f;
-#pragma unroll 4
-    for (int kk = 0; kk < k_dch / 2; ++kk) {
+    constexpr int k_ksub = HeadDim / 64;
+    acc[0] = acc[1] = acc[2] = acc[3] = 0.0f;
+#pragma unroll 1
+    for (int k_sub = 0; k_sub < k_ksub; ++k_sub) {
+        const int kk = q_idx * k_ksub + k_sub;
         uint32_t ka[4];
         ldmatrix_x4(ka, s_k + swizzle_chunk<k_dch>(lane & 15, kk * 2 + (lane >> 4)));
         uint32_t qb[2];
         ldmatrix_x2(qb, s_q + swizzle_chunk<k_dch>(lane & 7, kk * 2 + ((lane >> 3) & 1)));
         if constexpr (Tag::k_kind == GqaKvKind::bf16) {
-            mma_m16n8k16_bf16(s, ka, qb[0], qb[1]);
+            mma_m16n8k16_bf16(acc, ka, qb[0], qb[1]);
         } else {
-            mma_m16n8k16_f16(s, ka, qb[0], qb[1]);
+            mma_m16n8k16_f16(acc, ka, qb[0], qb[1]);
         }
     }
 }
 
-template <int HeadDim = k_gqa_head_dim>
+template <class Tag, int HeadDim = k_gqa_head_dim, bool TreeOrder = false>
+__device__ __forceinline__ void gqa_tc_qk_score(const uint16_t* s_k, const uint16_t* s_q,
+                                                int lane, float (&s)[4]) {
+    if constexpr (!TreeOrder) {
+        constexpr int k_dch = HeadDim / 8;
+        s[0] = s[1] = s[2] = s[3] = 0.0f;
+#pragma unroll 4
+        for (int kk = 0; kk < k_dch / 2; ++kk) {
+            uint32_t ka[4];
+            ldmatrix_x4(ka, s_k + swizzle_chunk<k_dch>(lane & 15, kk * 2 + (lane >> 4)));
+            uint32_t qb[2];
+            ldmatrix_x2(qb, s_q + swizzle_chunk<k_dch>(lane & 7, kk * 2 + ((lane >> 3) & 1)));
+            if constexpr (Tag::k_kind == GqaKvKind::bf16) {
+                mma_m16n8k16_bf16(s, ka, qb[0], qb[1]);
+            } else {
+                mma_m16n8k16_f16(s, ka, qb[0], qb[1]);
+            }
+        }
+    } else {
+        s[0] = s[1] = s[2] = s[3] = 0.0f;
+#pragma unroll 1
+        for (int half = 0; half < 2; ++half) {
+            float p0[4];
+            float p1[4];
+            gqa_tc_qk_quarter<Tag, HeadDim>(s_k, s_q, lane, half * 2 + 0, p0);
+            gqa_tc_qk_quarter<Tag, HeadDim>(s_k, s_q, lane, half * 2 + 1, p1);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float h = p0[i] + p1[i];
+                s[i] = (half == 0) ? h : (s[i] + h);
+            }
+        }
+    }
+}
+
+template <int HeadDim = k_gqa_head_dim, bool ReduceLPerTile = false>
 __device__ __forceinline__ void gqa_tc_softmax_step(float (&s)[4], bool v0, bool v1,
                                                     float scale_log2e, float& m0, float& m1,
                                                     float& l0, float& l1,
@@ -185,8 +222,10 @@ __device__ __forceinline__ void gqa_tc_softmax_step(float (&s)[4], bool v0, bool
     const float a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
     m0 = rm0;
     m1 = rm1;
-    l0 *= a0;
-    l1 *= a1;
+    if constexpr (!ReduceLPerTile) {
+        l0 *= a0;
+        l1 *= a1;
+    }
     if (__any_sync(0xFFFFFFFFu, a0 != 1.0f || a1 != 1.0f)) {
 #pragma unroll
         for (int dt = 0; dt < HeadDim / 16; ++dt) {
@@ -201,10 +240,23 @@ __device__ __forceinline__ void gqa_tc_softmax_step(float (&s)[4], bool v0, bool
     const float p1_v = ex2_approx_ftz(s[1] - mref1);
     const float p2_v = ex2_approx_ftz(s[2] - mref0);
     const float p3_v = ex2_approx_ftz(s[3] - mref1);
-    l0 += p0_v + p2_v;
-    l1 += p1_v + p3_v;
     pb0 = movmatrix_x1(pack_f16x2(p0_v, p1_v));
     pb1 = movmatrix_x1(pack_f16x2(p2_v, p3_v));
+    if constexpr (ReduceLPerTile) {
+        float l_add0 = p0_v + p2_v;
+        float l_add1 = p1_v + p3_v;
+        l_add0 += __shfl_xor_sync(0xFFFFFFFFu, l_add0, 16);
+        l_add0 += __shfl_xor_sync(0xFFFFFFFFu, l_add0, 8);
+        l_add0 += __shfl_xor_sync(0xFFFFFFFFu, l_add0, 4);
+        l_add1 += __shfl_xor_sync(0xFFFFFFFFu, l_add1, 16);
+        l_add1 += __shfl_xor_sync(0xFFFFFFFFu, l_add1, 8);
+        l_add1 += __shfl_xor_sync(0xFFFFFFFFu, l_add1, 4);
+        l0 = fmaf(l0, a0, l_add0);
+        l1 = fmaf(l1, a1, l_add1);
+    } else {
+        l0 += p0_v + p2_v;
+        l1 += p1_v + p3_v;
+    }
 }
 
 template <bool ConvertBf16, int HeadDim = k_gqa_head_dim>
@@ -277,14 +329,15 @@ __device__ __forceinline__ void stage_tc_coop_seal2_quad_kv(
     }
 }
 
-template <class Tag, int HeadDim = k_gqa_head_dim>
+template <class Tag, int HeadDim = k_gqa_head_dim, bool HasResTable = false>
 __device__ __forceinline__ void stage_tc_coop_kv_cta(
     uint16_t* s_k, uint16_t* s_v, const int* __restrict__ s_tok, const void* __restrict__ k_cache,
     const void* __restrict__ v_cache, const void* __restrict__ aux_cache,
     const void* __restrict__ k_sink, const void* __restrict__ v_sink,
     const void* __restrict__ k_win, const void* __restrict__ v_win, int kv_heads, int g,
     int boundary, const uint16_t* s_lut, int tid, int warp, int lane,
-    const int32_t* __restrict__ block_table = nullptr, int max_pages = 0) {
+    const int32_t* __restrict__ block_table = nullptr, int max_pages = 0,
+    const int32_t* __restrict__ res_table = nullptr, int res_table_pages = 0) {
     constexpr int k_dch = HeadDim / 8;
     constexpr int k_d16 = HeadDim / 16;
     constexpr int k_halves = HeadDim / 128;
@@ -310,12 +363,15 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
             uint4 rv = make_uint4(0u, 0u, 0u, 0u);
             float2 sc = make_float2(0.0f, 0.0f);
             if (tok >= 0) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                const std::size_t off = tok_h * HeadDim + c * 16;
-                rk = __ldg(reinterpret_cast<const uint4*>(k_ptr + off));
-                rv = __ldg(reinterpret_cast<const uint4*>(v_ptr + off));
-                sc = __ldg(a_ptr + tok_h);
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    const std::size_t off = tok_h * HeadDim + c * 16;
+                    rk = __ldg(reinterpret_cast<const uint4*>(k_ptr + off));
+                    rv = __ldg(reinterpret_cast<const uint4*>(v_ptr + off));
+                    sc = __ldg(a_ptr + tok_h);
+                }
             }
             gqa_tc_store_fp8x16_f16<HeadDim>(s_k, row, c, rk, sc.x);
             gqa_tc_store_fp8x16_f16<HeadDim>(s_v, row, c, rv, sc.y);
@@ -342,14 +398,17 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
             uint16_t sk = 0u;
             uint16_t sv = 0u;
             if (tok >= 0) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                const std::size_t off = tok_h * HeadDim + c * 16;
-                const std::size_t a_off = tok_h * (2 * k_i8_grps) + (c >> 1);
-                rk = __ldg(reinterpret_cast<const uint4*>(k_ptr + off));
-                rv = __ldg(reinterpret_cast<const uint4*>(v_ptr + off));
-                sk = __ldg(a_ptr + a_off);
-                sv = __ldg(a_ptr + a_off + k_i8_grps);
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    const std::size_t off = tok_h * HeadDim + c * 16;
+                    const std::size_t a_off = tok_h * (2 * k_i8_grps) + (c >> 1);
+                    rk = __ldg(reinterpret_cast<const uint4*>(k_ptr + off));
+                    rv = __ldg(reinterpret_cast<const uint4*>(v_ptr + off));
+                    sk = __ldg(a_ptr + a_off);
+                    sv = __ldg(a_ptr + a_off + k_i8_grps);
+                }
             }
             gqa_tc_store_i8x16_f16<HeadDim>(s_k, row, c, rk, sk);
             gqa_tc_store_i8x16_f16<HeadDim>(s_v, row, c, rv, sv);
@@ -376,12 +435,16 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
                 if (tok >= 0) {
                     const bool from_ov =
                         ((tok & k_gqa_ring_overlay_bit) != 0) && k_ov != nullptr && v_ov != nullptr;
-                    const int ptok = from_ov ? (tok & ~k_gqa_ring_overlay_bit)
-                                             : gqa_map_tok(block_table, max_pages, tok);
-                    const std::size_t off =
-                        (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim + lane * 8;
-                    rk = __ldg(reinterpret_cast<const uint4*>((from_ov ? k_ov : k_ptr) + off));
-                    rv = __ldg(reinterpret_cast<const uint4*>((from_ov ? v_ov : v_ptr) + off));
+                    const int ptok =
+                        from_ov ? (tok & ~k_gqa_ring_overlay_bit)
+                                : gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                               res_table_pages, tok);
+                    if (!HasResTable || ptok >= 0) {
+                        const std::size_t off =
+                            (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim + lane * 8;
+                        rk = __ldg(reinterpret_cast<const uint4*>((from_ov ? k_ov : k_ptr) + off));
+                        rv = __ldg(reinterpret_cast<const uint4*>((from_ov ? v_ov : v_ptr) + off));
+                    }
                 }
                 *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_dch>(row, lane)) = rk;
                 gqa_tc_store_bf16x8_as_f16<256>(s_v, row, lane, rv);
@@ -391,12 +454,16 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
                 if (tok >= 0) {
                     const bool from_ov =
                         ((tok & k_gqa_ring_overlay_bit) != 0) && k_ov != nullptr && v_ov != nullptr;
-                    const int ptok = from_ov ? (tok & ~k_gqa_ring_overlay_bit)
-                                             : gqa_map_tok(block_table, max_pages, tok);
-                    const std::size_t off =
-                        (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim + lane * 4;
-                    rk = __ldg(reinterpret_cast<const uint2*>((from_ov ? k_ov : k_ptr) + off));
-                    rv = __ldg(reinterpret_cast<const uint2*>((from_ov ? v_ov : v_ptr) + off));
+                    const int ptok =
+                        from_ov ? (tok & ~k_gqa_ring_overlay_bit)
+                                : gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                               res_table_pages, tok);
+                    if (!HasResTable || ptok >= 0) {
+                        const std::size_t off =
+                            (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim + lane * 4;
+                        rk = __ldg(reinterpret_cast<const uint2*>((from_ov ? k_ov : k_ptr) + off));
+                        rv = __ldg(reinterpret_cast<const uint2*>((from_ov ? v_ov : v_ptr) + off));
+                    }
                 }
                 const int c0 = lane >> 1;
                 const int h0 = (lane & 1) << 2;
@@ -519,128 +586,150 @@ __device__ __forceinline__ int gqa_coop_eff_splits(int splits, int ctx_len, int6
     return (splits <= 1 || n_tiles <= 1) ? 1 : min(splits, n_tiles);
 }
 
-template <class Tag, bool IsV, int HeadDim = k_gqa_head_dim>
-__device__ __forceinline__ void stage_tc_dense_kv_cta(
-    uint16_t* dst, const void* __restrict__ cache, const void* __restrict__ aux_cache,
-    const void* __restrict__ sink, const void* __restrict__ win, int kv_heads, int g, int t0,
-    int s_hi, int boundary, const uint16_t* s_lut, int tid, int warp, int lane,
-    const int32_t* __restrict__ block_table = nullptr, int max_pages = 0, bool ring_mode = false,
-    int64_t p0 = 0, int window = 0) {
+template <class Tag, bool IsV, int HeadDim = k_gqa_head_dim, bool HasResTable = false>
+__device__ __forceinline__ void issue_tc_dense_kv_async(
+    uint16_t* dst, const void* __restrict__ cache, const void* __restrict__ win, int kv_heads,
+    int g, int t0, int s_hi, int tid, const int32_t* __restrict__ block_table = nullptr,
+    int max_pages = 0, bool ring_mode = false, int64_t p0 = 0, int window = 0,
+    const int32_t* __restrict__ res_table = nullptr, int res_table_pages = 0) {
     constexpr int k_dch = HeadDim / 8;
     constexpr int k_d16 = HeadDim / 16;
-    constexpr int k_i8_grps = HeadDim / k_gqa_i8_group;
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
-        (void)aux_cache;
-        (void)sink;
-        (void)boundary;
-        (void)s_lut;
-        (void)warp;
-        (void)lane;
         const auto* const ptr = static_cast<const uint16_t*>(cache);
         const auto* const ov_ptr =
             (ring_mode && win != nullptr) ? static_cast<const uint16_t*>(win) : nullptr;
         const int p0_i = static_cast<int>(p0);
-        if constexpr (IsV) {
 #pragma unroll
-            for (int u = 0; u < (k_dm_tile * k_dch) / k_dm_nt; ++u) {
-                const int id = tid + u * k_dm_nt;
-                const int row = id / k_dch;
-                const int c = id % k_dch;
-                const int tok = t0 + row;
-                uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-                if (tok >= 0 && tok < s_hi) {
-                    const bool from_ov = (ov_ptr != nullptr && tok >= p0_i);
-                    const int ptok = from_ov
-                                         ? (tok - p0_i)
-                                         : (ring_mode ? (tok % window)
-                                                      : gqa_map_tok(block_table, max_pages, tok));
-                    raw = __ldg(reinterpret_cast<const uint4*>(
-                        (from_ov ? ov_ptr : ptr) +
-                        (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim + c * 8));
+        for (int u = 0; u < (k_dm_tile * k_dch) / k_dm_nt; ++u) {
+            const int id = tid + u * k_dm_nt;
+            const int row = id / k_dch;
+            const int c = id % k_dch;
+            const int tok = t0 + row;
+            bool valid = (tok >= 0 && tok < s_hi);
+            const bool from_ov = valid && (ov_ptr != nullptr && tok >= p0_i);
+            int ptok = 0;
+            if (valid) {
+                ptok = from_ov ? (tok - p0_i)
+                               : (ring_mode ? (tok % window)
+                                            : gqa_map_tok_res<HasResTable>(block_table, max_pages,
+                                                                           res_table,
+                                                                           res_table_pages, tok));
+                if (HasResTable && !from_ov && !ring_mode && ptok < 0) valid = false;
+            }
+            const uint16_t* const src =
+                valid ? ((from_ov ? ov_ptr : ptr) +
+                         (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim + c * 8)
+                      : ptr;
+            cp_async16(dst + swizzle_chunk<k_dch>(row, c), src, valid ? 16 : 0);
+        }
+    } else if constexpr (Tag::k_kind == GqaKvKind::fp8 || Tag::k_kind == GqaKvKind::int8) {
+        (void)win;
+        (void)ring_mode;
+        (void)p0;
+        (void)window;
+        const auto* const ptr = static_cast<const uint8_t*>(cache);
+        if (tid < k_dm_tile * k_d16) {
+            const int row = tid / k_d16;
+            const int c = tid % k_d16;
+            const int tok = t0 + row;
+            bool valid = (tok >= 0 && tok < s_hi);
+            const uint8_t* src = ptr;
+            if (valid) {
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    src = ptr + tok_h * HeadDim + c * 16;
+                } else {
+                    valid = false;
                 }
-                gqa_tc_store_bf16x8_as_f16<HeadDim>(dst, row, c, raw);
             }
-        } else {
-#pragma unroll
-            for (int u = 0; u < (k_dm_tile * k_dch) / k_dm_nt; ++u) {
-                const int id = tid + u * k_dm_nt;
-                const int row = id / k_dch;
-                const int c = id % k_dch;
-                const int tok = t0 + row;
-                const bool valid = (tok >= 0 && tok < s_hi);
-                const int bytes = valid ? 16 : 0;
-                const bool from_ov = valid && (ov_ptr != nullptr && tok >= p0_i);
-                const int ptok =
-                    !valid ? 0
-                           : (from_ov ? (tok - p0_i)
-                                      : (ring_mode ? (tok % window)
-                                                   : gqa_map_tok(block_table, max_pages, tok)));
-                const uint16_t* const src =
-                    (from_ov ? ov_ptr : ptr) +
-                    (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim + c * 8;
-                cp_async16(dst + swizzle_chunk<k_dch>(row, c), src, bytes);
-            }
+            cp_async16(reinterpret_cast<uint8_t*>(dst) + tid * 16, src, valid ? 16 : 0);
         }
-    } else if constexpr (Tag::k_kind == GqaKvKind::fp8) {
-        (void)sink;
-        (void)win;
-        (void)boundary;
-        (void)s_lut;
-        (void)warp;
-        (void)lane;
-        const auto* const ptr = static_cast<const uint8_t*>(cache);
+    }
+}
+
+template <class Tag, bool IsV, int HeadDim = k_gqa_head_dim, bool HasResTable = false>
+__device__ __forceinline__ void unpack_tc_dense_kv_smem(
+    uint16_t* dst, const void* __restrict__ aux_cache, int kv_heads, int g, int t0, int s_hi,
+    int tid, const int32_t* __restrict__ block_table = nullptr, int max_pages = 0,
+    const int32_t* __restrict__ res_table = nullptr, int res_table_pages = 0) {
+    constexpr int k_d16 = HeadDim / 16;
+    constexpr int k_i8_grps = HeadDim / k_gqa_i8_group;
+    if constexpr (Tag::k_kind == GqaKvKind::fp8) {
         const auto* const a_ptr = static_cast<const float2*>(aux_cache);
-        if (tid < k_dm_tile * k_d16) {
-            const int row = tid / k_d16;
-            const int c = tid % k_d16;
+        uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+        float sc = 0.0f;
+        const bool active = (tid < k_dm_tile * k_d16);
+        const int row = tid / k_d16;
+        const int c = tid % k_d16;
+        if (active) {
+            raw = *(reinterpret_cast<const uint4*>(dst) + tid);
             const int tok = t0 + row;
-            uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-            float sc = 0.0f;
-            if (tok < s_hi) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                raw = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * HeadDim + c * 16));
-                const float2 s2 = __ldg(a_ptr + tok_h);
-                sc = IsV ? s2.y : s2.x;
+            if (tok >= 0 && tok < s_hi) {
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    const float2 s2 = __ldg(a_ptr + tok_h);
+                    sc = IsV ? s2.y : s2.x;
+                }
             }
-            gqa_tc_store_fp8x16_f16<HeadDim>(dst, row, c, raw, sc);
         }
+        __syncthreads();
+        if (active) gqa_tc_store_fp8x16_f16<HeadDim>(dst, row, c, raw, sc);
     } else if constexpr (Tag::k_kind == GqaKvKind::int8) {
-        (void)sink;
-        (void)win;
-        (void)boundary;
-        (void)s_lut;
-        (void)warp;
-        (void)lane;
-        const auto* const ptr = static_cast<const uint8_t*>(cache);
         const auto* const a_ptr = static_cast<const uint16_t*>(aux_cache);
-        if (tid < k_dm_tile * k_d16) {
-            const int row = tid / k_d16;
-            const int c = tid % k_d16;
+        uint4 raw = make_uint4(0u, 0u, 0u, 0u);
+        uint16_t sc = 0u;
+        const bool active = (tid < k_dm_tile * k_d16);
+        const int row = tid / k_d16;
+        const int c = tid % k_d16;
+        if (active) {
+            raw = *(reinterpret_cast<const uint4*>(dst) + tid);
             const int tok = t0 + row;
-            uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-            uint16_t sc = 0u;
-            if (tok < s_hi) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                raw = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * HeadDim + c * 16));
-                sc = __ldg(a_ptr + tok_h * (2 * k_i8_grps) + (IsV ? k_i8_grps : 0) + (c >> 1));
+            if (tok >= 0 && tok < s_hi) {
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    sc = __ldg(a_ptr + tok_h * (2 * k_i8_grps) + (IsV ? k_i8_grps : 0) + (c >> 1));
+                }
             }
-            gqa_tc_store_i8x16_f16<HeadDim>(dst, row, c, raw, sc);
         }
+        __syncthreads();
+        if (active) gqa_tc_store_i8x16_f16<HeadDim>(dst, row, c, raw, sc);
     } else {
+        (void)dst;
+        (void)aux_cache;
+        (void)kv_heads;
+        (void)g;
+        (void)t0;
+        (void)s_hi;
         (void)tid;
-        int cached_bi = -1;
-        float mu0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float mu1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        (void)block_table;
+        (void)max_pages;
+        (void)res_table;
+        (void)res_table_pages;
+    }
+}
+
+template <class Tag, bool IsV, int HeadDim = k_gqa_head_dim>
+__device__ __forceinline__ void stage_tc_dense_seal_kv_cta(
+    uint16_t* dst, const void* __restrict__ cache, const void* __restrict__ aux_cache,
+    const void* __restrict__ sink, const void* __restrict__ win, int kv_heads, int g, int t0,
+    int s_hi, int boundary, const uint16_t* s_lut, int warp, int lane,
+    const int32_t* __restrict__ block_table = nullptr, int max_pages = 0) {
+    int cached_bi = -1;
+    float mu0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float mu1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-        for (int step = 0; step < k_dm_tile / k_dm_nw; ++step) {
-            const int row = step * k_dm_nw + warp;
-            const int tok = (t0 + row < s_hi) ? (t0 + row) : -1;
-            gqa_tc_load_seal_row<Tag, IsV, HeadDim>(dst, row, cache, aux_cache, sink, win, kv_heads,
-                                                    g, tok, boundary, s_lut, lane, cached_bi, mu0,
-                                                    mu1, block_table, max_pages);
-        }
+    for (int step = 0; step < k_dm_tile / k_dm_nw; ++step) {
+        const int row = step * k_dm_nw + warp;
+        const int tok = (t0 + row < s_hi) ? (t0 + row) : -1;
+        gqa_tc_load_seal_row<Tag, IsV, HeadDim>(dst, row, cache, aux_cache, sink, win, kv_heads, g,
+                                                tok, boundary, s_lut, lane, cached_bi, mu0, mu1,
+                                                block_table, max_pages);
     }
 }
 

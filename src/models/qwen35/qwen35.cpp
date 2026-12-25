@@ -5,11 +5,13 @@
 
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
+#include "models/common/vision_vram.h"
 #include "models/common/weight_layout.h"
 
 #include <cuda_runtime.h>
@@ -31,33 +33,12 @@ std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan 
 }
 
 void report_cache(const Weights& w, Stream stream) noexcept {
-    if (stream == nullptr) return;
-    kernels::moe::cache::Stats sum{};
-    int layers = 0;
+    std::vector<const kernels::moe::cache::Stats*> stat_ptrs;
+    stat_ptrs.reserve(w.layers.size());
     for (const LayerWeights& lw : w.layers) {
-        if (!lw.moe.cache.is_backed()) continue;
-        kernels::moe::cache::Stats s{};
-        if (cudaMemcpyAsync(&s, lw.moe.cache.stats, sizeof(s), cudaMemcpyDeviceToHost, stream) !=
-            cudaSuccess) {
-            (void)cudaGetLastError();
-            return;
-        }
-        cuda::drain_teardown(stream);
-        sum.hits += s.hits;
-        sum.misses += s.misses;
-        ++layers;
+        if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
     }
-    const unsigned long long loads = sum.hits + sum.misses;
-    if (layers == 0 || loads == 0) return;
-    char msg[192];
-    std::snprintf(msg, sizeof(msg),
-                  "qwen35: moe-cache hit rate %.1f%% (%llu hits, %llu misses, %d layers)",
-                  100.0 * static_cast<double>(sum.hits) / static_cast<double>(loads), sum.hits,
-                  sum.misses, layers);
-    try {
-        log::info(msg);
-    } catch (...) {
-    }
+    model::report_moe_cache_stats("qwen35", stat_ptrs, stream);
 }
 
 struct EncodedImage {
@@ -97,15 +78,6 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             }
         }
     }
-    if (cfg_.policy.quant_override_dir.has_value() && !cfg_.policy.quant_override_dir->empty()) {
-        throw std::invalid_argument(
-            "qwen35: --quant-override-dir is not supported on Qwen3.5 models");
-    }
-    if (cfg_.policy.embed != weights::DenseFormat::bf16) {
-        throw std::invalid_argument(
-            "qwen35: --layer-policy embed override is not supported on Qwen3.5 models");
-    }
-
     state_->kv_fmt = require_kv_format(cfg_.profile.precision.kv);
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
@@ -128,33 +100,24 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
 
     if (cfg_.vision_mode != gpu::VisionMode::off) {
-        std::optional<std::filesystem::path> vpath = cfg_.vision_path;
-        if (!vpath.has_value()) vpath = vision::find_vision_weights(cfg_.model_path);
-        if (vpath.has_value()) {
-            const bool allow_resident = (cfg_.vision_mode == gpu::VisionMode::resident);
+        if (cfg_.vision_path) {
             vision_ = std::make_unique<vision::VitMergerEncoder>(
-                *vpath, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
-                stream_.get(), allow_resident);
+                *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths,
+                cfg_.profile.precision.vision, stream_.get(),
+                cfg_.vision_mode == gpu::VisionMode::resident,
+                vision::VitMergerConfig::standard_27l(), cfg_.vision_layout);
+        } else if (cfg_.is_vision_explicit) {
+            throw std::invalid_argument(
+                "qwen35: explicit vision mode requested without vision weights");
         }
     }
 
-    const gpu::Paths& paths = cfg_.profile.precision.paths;
-    auto& ps = perf::state();
-    ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
-    const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
-    ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
-        ps.prefill_gemm_pin.hit(true);
-    } else if (gpu::prefers_pinned_prefill_gemm(cfg_.facts)) {
-        ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
-    }
     const bool has_s8tc_moe = std::any_of(
         weights_->layers.begin(), weights_->layers.end(), [](const LayerWeights& lw) noexcept {
             return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
                    lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
         });
-    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
-                   "bf16 dequant MMA", false);
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, has_s8tc_moe, true);
 }
 
 Qwen35Runtime::~Qwen35Runtime() noexcept {
@@ -245,7 +208,11 @@ int Qwen35Runtime::prefill_chunk_cap() const noexcept {
     if (state_ != nullptr && state_->prefill_chunk_cap > 0) {
         return state_->prefill_chunk_cap;
     }
-    return resolve_finalize_prefill_chunk(build_finalize_reserve_input());
+    const int planned = cfg_.memory_plan.pool.prefill_chunk_tokens > 0
+                            ? cfg_.memory_plan.pool.prefill_chunk_tokens
+                            : cfg_.profile.prefill_chunk_tokens;
+    const int requested = planned > 0 ? planned : 2048;
+    return std::max(1, std::min(requested, std::max(1, max_ctx_tokens())));
 }
 
 bool Qwen35Runtime::can_overlap_draft_ctx_proj(int rows) const noexcept {
@@ -287,7 +254,13 @@ void Qwen35Runtime::set_l2_window_suspended(bool suspend) noexcept {
 
 void Qwen35Runtime::ensure_pool_initialized() {
     if (state_->batch_pool_initialized) return;
-    finalize_ctx_and_graphs(std::max(16, cfg_.max_ctx_tokens));
+    const int pt = kernels::attn::k_kv_page_tokens;
+    const int pages = math::ceil_div(std::max(16, cfg_.max_ctx_tokens), pt);
+    PoolConfig pool{};
+    pool.max_slots = 1;
+    pool.reserved_kv_pages = pages;
+    pool.initial_kv_pages = pages;
+    init_batch_pool(pool);
 }
 
 void Qwen35Runtime::ensure_taps_capacity(int rows, int slots) {
@@ -387,18 +360,17 @@ model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key,
         return model::GraphCaptureResult{model::GraphReplay::fallback, nullptr};
     }
     const model::GraphCaptureResult res = model::capture_or_replay(step_graphs_, key, stream, emit);
-    if (res.status == model::GraphReplay::fallback) {
-        perf::state().note("decode_graph_fallback",
-                           res.error ? res.error : "qwen35: step graph capture failed");
+    const bool fb = (res.status == model::GraphReplay::fallback);
+    const char* const fb_reason = res.error ? res.error : "qwen35: step graph capture failed";
+    if (fb) {
+        perf::state().note("decode_graph_fallback", fb_reason);
         emit();
     }
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->after_graph_launch(stream);
         state_->pending_spill_settle_rows = static_cast<int>(key.bucket_rows);
     }
-    model::record_graph_result(metric, res);
-    const bool fb = (res.status == model::GraphReplay::fallback);
-    const char* const fb_reason = res.error ? res.error : "capture_fallback";
+    model::record_graph_result(metric, res, fb_reason);
     if (key.mode == StepKind::solo_drafter_mega) {
         perf::state().record_mega_graph(!fb, fb ? fb_reason : nullptr, fb);
     }
@@ -421,6 +393,7 @@ void Qwen35Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
 const float* Qwen35Runtime::run_step(int m) {
     ensure_pool_initialized();
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen35::run_step: invalid width");
+    ensure_unpaged_kv_pages(last_input_pos_ + m);
     Stream stream = stream_.get();
     flush_pending_gdn_if_needed(stream);
     wait_step_in_consumed();
@@ -456,6 +429,7 @@ const float* Qwen35Runtime::run_step_eager(int m) {
 
 void Qwen35Runtime::run_greedy_step1() {
     ensure_pool_initialized();
+    ensure_unpaged_kv_pages(last_input_pos_ + 1);
     Stream stream = stream_.get();
     flush_pending_gdn_if_needed(stream);
     wait_step_in_consumed();
@@ -507,12 +481,15 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
     } else {
         SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + total <= state_->max_ctx,
                      "qwen35::prefill: prompt exceeds max_ctx_tokens");
+        ensure_unpaged_kv_pages(req.start_pos + total);
     }
     if (req.start_pos == 0) reset_slot(slot_id);
 
     const int32_t* bt = state_->dev_block_tables +
                         static_cast<std::size_t>(slot_id) * state_->max_pages_per_slot;
     const bool has_images = !req.images.empty();
+    SEPPIA_CHECK(!has_images || vision_ != nullptr,
+                 "qwen35::prefill: images provided but vision encoder is not loaded");
     const int full_len = req.start_pos + total;
     const int32_t img_pad_id = model_.ple_image_token_id > 0 ? model_.ple_image_token_id
                                                              : k_image_placeholder_token_id;
@@ -520,10 +497,36 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
     std::vector<int32_t> mrope_thw;
     std::vector<EncodedImage> encoded_imgs;
     if (has_images) {
+        const std::vector<PromptImage> active_imgs =
+            filter_active_prompt_images(req.images, vision_grid(), req.start_pos, full_len);
+        VisionVramGuard vis_guard;
+        if (!active_imgs.empty() && vision_ != nullptr) {
+            VisionVramReclaimContext vis_ctx{};
+            vis_ctx.required_floor = cfg_.required_vram_floor();
+            vis_ctx.stream = stream;
+            vis_ctx.reservoir = &state_->vmm_reservoir;
+            vis_ctx.spill_moe = weights_->spill_moe.get();
+            vis_ctx.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
+            vis_ctx.release_prefill_scratch = [&]() {
+                state_->prefill_scratch = cuda::Arena{};
+                state_->prefill_scratch_cap_bytes = 0;
+                state_->prefill_scratch_hwm = 0;
+                state_->prefill_measured_kv_len = 0;
+            };
+            vis_guard = VisionVramGuard::acquire(vis_ctx, vision_encode_scratch_bytes(active_imgs));
+        }
         mrope_thw.resize(static_cast<std::size_t>(full_len) * 3u);
-        int p = 0;
+        const bool incremental_imgs =
+            req.start_pos > 0 &&
+            std::all_of(req.images.begin(), req.images.end(),
+                        [&](const PromptImage& im) noexcept { return im.token_pos >= req.start_pos; });
+        int c_pos = incremental_imgs ? req.start_pos : 0;
+        int p = incremental_imgs
+                    ? static_cast<int>(static_cast<int64_t>(req.start_pos) +
+                                       state_->rope_pos_delta[static_cast<std::size_t>(slot_id)])
+                    : 0;
         std::size_t img_idx = 0;
-        for (int c_pos = 0; c_pos < full_len;) {
+        for (; c_pos < full_len;) {
             if (img_idx < req.images.size() && c_pos == req.images[img_idx].token_pos) {
                 const PromptImage& im = req.images[img_idx++];
                 const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);
@@ -536,8 +539,6 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
                     mrope_thw[off + 2] = p + j % nx;
                 }
                 if (c_pos + n_im > req.start_pos && c_pos < full_len) {
-                    SEPPIA_CHECK(vision_ != nullptr,
-                                 "qwen35::prefill: prompt contains images but vision is disabled");
                     encoded_imgs.push_back(EncodedImage{
                         .begin = c_pos,
                         .end = c_pos + n_im,
@@ -552,6 +553,7 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
                 ++c_pos;
             }
         }
+        vis_guard.release();
         state_->rope_pos_delta[static_cast<std::size_t>(slot_id)] =
             static_cast<int64_t>(p) - static_cast<int64_t>(full_len);
     } else if (req.start_pos == 0) {
@@ -563,7 +565,7 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
         draft::sanitize_tokens(req.tokens, sanitized, img_pad_id);
     }
 
-    draft::Drafter* const active_drafter = drafter != nullptr ? drafter : drafter_;
+    draft::Drafter* const active_drafter = drafter;
     const int chunk_cap = prefill_chunk_cap();
     SpillMoe::PrefillGuard spill_guard;
     struct SpillPrefillBind {
@@ -578,10 +580,30 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
             weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
             state_->pending_spill_settle_rows = 0;
         }
-        spill_guard = weights_->spill_moe->begin_prefill(total, 0, stream);
+        const int est_chunk = std::min(total, std::max(64, chunk_cap));
+        const int est_kv_len = req.start_pos + total;
+        const std::size_t est_scratch = measure_prefill_scratch_bytes(est_chunk, est_kv_len);
+        const std::size_t cur_scratch = state_->prefill_scratch.capacity_bytes();
+        const std::size_t need_extra =
+            est_scratch > cur_scratch ? (est_scratch - cur_scratch) : std::size_t{0};
+        const std::size_t stream_bytes_per_tok =
+            static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+        spill_guard = weights_->spill_moe->begin_prefill(total, need_extra, stream, est_chunk,
+                                                         stream_bytes_per_tok);
         if (spill_guard.is_staged()) {
             state_->active_spill_prefill = &spill_guard;
             spill_bind.st = state_.get();
+            if (const auto vram_info = cuda::try_device_vram_info()) {
+                const std::size_t avail =
+                    vram_info->free_bytes + state_->prefill_scratch.capacity_bytes();
+                constexpr std::size_t k_headroom = std::size_t{64} << 20;
+                const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
+                while (eff_chunk_cap > 128 &&
+                       measure_prefill_scratch_bytes(std::min(total, eff_chunk_cap), est_kv_len) >
+                           budget) {
+                    eff_chunk_cap = std::max(128, eff_chunk_cap / 2);
+                }
+            }
         } else {
             eff_chunk_cap = std::min(
                 chunk_cap, std::min(k_spill_tile_nt, 128 / std::max(1, model_.top_k)));

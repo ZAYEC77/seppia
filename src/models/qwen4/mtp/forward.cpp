@@ -46,11 +46,7 @@ float topk_peak_prob(const float* vals, int k) noexcept {
     return 1.0f / sum;
 }
 
-template <class Cache, class Key, class Fn>
-void replay_or_emit(Cache& cache, const Key& key, cudaStream_t s, Fn&& emit_body) {
-    const auto replay = model::capture_or_replay(cache, key, s, emit_body);
-    if (replay.status == model::GraphReplay::fallback) emit_body();
-}
+constexpr const char* k_mtp_graph_fallback_reason = "qwen4::mtp: graph capture failed";
 
 }  // namespace
 
@@ -616,7 +612,8 @@ draft::Proposal MtpDrafter::propose(int32_t anchor_token, int token_pos, float t
         const MtpGraphKey key{
             adaptive ? MtpGraphMode::propose_d1 : MtpGraphMode::propose_full, 0, init_steps,
             draft_vocab, nullptr, 1, stochastic};
-        replay_or_emit(draft_graphs_, key, s, [&] {
+        model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
+                              "mtp_graph_fallback", k_mtp_graph_fallback_reason, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             emit_chain(c, 0, init_steps, pending_hc, draft_vocab, stochastic);
         });
@@ -672,8 +669,9 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
         const int init_steps = adaptive ? 1 : steps;
         const MtpGraphKey key{
             adaptive ? MtpGraphMode::advance_d1 : MtpGraphMode::advance_full, commit_acc,
-            init_steps, draft_vocab, hc_rows, 1, stochastic};
-        replay_or_emit(draft_graphs_, key, s, [&] {
+            init_steps, draft_vocab, hc_rows, 1, stochastic, 0, 0, anchor_hc.data};
+        model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
+                              "mtp_graph_fallback", k_mtp_graph_fallback_reason, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             if (commit_acc > 0) {
                 emit_kv_only_slot(c, 0, commit_acc, dev_step_stage_->kv_toks, {},
@@ -719,7 +717,8 @@ int MtpDrafter::run_adaptive_tail(int steps, int draft_vocab, bool stochastic, f
         if (cum_prob < tau_) break;
         const MtpGraphKey kj{MtpGraphMode::tail_after_d1, j, 1, draft_vocab, nullptr, 1,
                              stochastic};
-        replay_or_emit(draft_graphs_, kj, s, [&] {
+        model::replay_or_emit(draft_graphs_, kj, s, perf::state().spec_graph,
+                              "mtp_graph_fallback", k_mtp_graph_fallback_reason, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             emit_chain(c, j, j + 1, cur_hc, draft_vocab, stochastic);
         });
@@ -758,8 +757,10 @@ int32_t MtpDrafter::run_d1_step(int32_t anchor_token, std::span<const int32_t> k
     };
     const bool stable_taps = (taps_key == nullptr || taps_key == rt_.state_->dev_hc_mid);
     if (!rt_.weights_->embed_on_host && graphs_enabled_ && !split_kv && stable_taps) {
-        const MtpGraphKey key{mode, staged_acc, 1, draft_vocab, taps_key, 1, stochastic};
-        replay_or_emit(draft_graphs_, key, s, emit_body);
+        MtpGraphKey key{mode, staged_acc, 1, draft_vocab, taps_key, 1, stochastic, 0, 0};
+        key.anchor_taps_ptr = first_hc_in.data;
+        model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
+                              "mtp_graph_fallback", k_mtp_graph_fallback_reason, emit_body);
     } else if (!rt_.weights_->embed_on_host) {
         emit_body();
     } else {
@@ -811,10 +812,13 @@ int32_t MtpDrafter::advance_d1(std::span<const int32_t> verified_tokens,
     const int accepted = static_cast<int>(verified_tokens.size()) - 1;
     const int abs_pos0 = first_verified_pos - 1;
     const int chain_pos0 = abs_pos0 + accepted;
-    SEPPIA_CHECK(slot0_window().contains(chain_pos0),
-                 "qwen4::mtp::advance_d1: anchor cell out of range");
-
-    const int commit_acc = slot0_window().contains(abs_pos0) ? accepted : 0;
+    int commit_acc = accepted;
+    if (chain_pos0 >= 0 && !slot0_window().contains(chain_pos0)) {
+        slot0_window().reanchor_at(chain_pos0);
+        commit_acc = 0;
+    } else if (commit_acc > 0 && !slot0_window().contains(abs_pos0)) {
+        commit_acc = 0;
+    }
     const int steps = std::min(max_steps_, slot0_window().remaining_from(chain_pos0));
     const int hd = hc_dim();
     const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev);
@@ -848,7 +852,8 @@ draft::Proposal MtpDrafter::continue_after_d1(int abs_pos0, bool stochastic, flo
             } else {
                 const MtpGraphKey key{MtpGraphMode::tail_after_d1, 0, steps, draft_vocab, nullptr,
                                       1, stochastic};
-                replay_or_emit(draft_graphs_, key, s, [&] {
+                model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
+                              "mtp_graph_fallback", k_mtp_graph_fallback_reason, [&] {
                     nn::Ctx c =
                         nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
                     emit_chain(c, 1, steps, cur_hc, draft_vocab, stochastic);
@@ -928,7 +933,8 @@ void MtpDrafter::commit_verified_kv_slot(int32_t slot_id, std::span<const int32_
         auto s = static_cast<cudaStream_t>(stream);
         stage_step_inputs(0, clipped, abs_pos0, abs_pos0, 0, 0.0f, 0ULL, stream);
         const MtpGraphKey key{MtpGraphMode::commit_kv, n, 0, 0, hc_rows, 1, false};
-        replay_or_emit(draft_graphs_, key, s, [&] {
+        model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
+                              "mtp_graph_fallback", k_mtp_graph_fallback_reason, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
             emit_kv_only_slot(c, 0, n, dev_step_stage_->kv_toks, {}, {hc_rows, n, hc_dim}, 0, 0,
                               dev_step_stage_->kv_pos);

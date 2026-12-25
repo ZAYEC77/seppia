@@ -26,6 +26,7 @@ class MockState:
         self.lock = threading.Lock()
         self.serial_exec_lock = threading.Lock()
         self.in_flight = 0
+        self.active_flags: list[list[bool]] = []
         self.saw_concurrent = False
         self.prompt_calls: dict[str, int] = {}
         self.post_batch_hit = False
@@ -110,10 +111,15 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
             digest = hashlib.sha1(digest_input.encode("utf-8")).hexdigest()[:12]
             is_vision = len(image_urls) > 0
 
+            req_flag = [False]
+            req_released = False
             with state.lock:
                 state.in_flight += 1
+                state.active_flags.append(req_flag)
                 concurrent = state.in_flight > 1
                 if concurrent:
+                    for active in state.active_flags:
+                        active[0] = True
                     state.saw_concurrent = True
                     if is_vision:
                         state.vision_concurrent_seen = True
@@ -154,6 +160,8 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                     "near_tie_bool_lp",
                     "near_tie_micro_0001",
                     "repeat_micro_tie",
+                    "repeat_cache_shift_tie",
+                    "repeat_cache_shift_drift",
                     "post_batch_micro_tie",
                     "logprobs_unsupported",
                     "vision_repeat_drift",
@@ -162,13 +170,18 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                     "vision_concurrent_fail",
                     "vision_post_text_drift",
                 ) and not (state.mode in ("post_batch_crash", "post_batch_micro_tie") and after_batch):
-                    time.sleep(0.015)
+                    time.sleep(0.05)
                     with state.lock:
-                        if state.in_flight > 1:
+                        if state.in_flight > 1 or req_flag[0]:
                             concurrent = True
+                            for active in state.active_flags:
+                                active[0] = True
                             state.saw_concurrent = True
                             if is_vision:
                                 state.vision_concurrent_seen = True
+                        after_batch = state.saw_concurrent and not concurrent
+                        if after_batch:
+                            state.post_batch_hit = True
                 if state.mode == "vision_multi_fail" and len(image_urls) >= 2:
                     self._send_json(500, {"error": "multi-image encoder error"})
                     return
@@ -281,6 +294,23 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                                 _tok_row(" tail", -0.02, [(" tail", -0.02)]),
                             ]
                         }
+                elif state.mode in ("repeat_cache_shift_tie", "repeat_cache_shift_drift"):
+                    prefix_tok = "ok "
+                    if not concurrent and call_num == 2:
+                        chosen = "beta"
+                    elif state.mode == "repeat_cache_shift_drift" and not concurrent and call_num == 4:
+                        chosen = "gamma"
+                    else:
+                        chosen = "alpha"
+                    text = f"{prefix_tok}{chosen} tail"
+                    if req.get("logprobs"):
+                        logprobs_obj = {
+                            "content": [
+                                _tok_row(prefix_tok, -0.01, [(prefix_tok, -0.01)]),
+                                _tok_row(chosen, -0.5, [("alpha", -0.5), ("beta", -0.52)]),
+                                _tok_row(" tail", -0.02, [(" tail", -0.02)]),
+                            ]
+                        }
                 elif state.mode == "post_batch_micro_tie":
                     prefix_tok = "ok "
                     chosen = "beta" if after_batch else "alpha"
@@ -340,8 +370,15 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                         reuse_mode = "none"
                     elif state.mode == "kv_reuse_none_stat" and (is_single_followup or is_alt_followup):
                         reuse_mode = "none"
+                    if state.mode in ("repeat_cache_shift_tie", "repeat_cache_shift_drift") and not concurrent:
+                        cached_toks = {1: 0, 2: 160, 3: 176}.get(call_num, 176)
                     state.seen_prefixes.append(prompt)
                     state.last_reuse = reuse_mode
+                with state.lock:
+                    if req_flag in state.active_flags:
+                        state.active_flags.remove(req_flag)
+                    state.in_flight -= 1
+                    req_released = True
                 self._send_json(
                     200,
                     {
@@ -355,8 +392,11 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                     },
                 )
             finally:
-                with state.lock:
-                    state.in_flight -= 1
+                if not req_released:
+                    with state.lock:
+                        if req_flag in state.active_flags:
+                            state.active_flags.remove(req_flag)
+                        state.in_flight -= 1
 
     class _LargeBacklogHTTPServer(ThreadingHTTPServer):
         request_queue_size = 64
@@ -921,6 +961,307 @@ def test_kv_reuse_single_and_alternating() -> None:
             s.server_close()
 
 
+def test_strict_perf_spec_covers_decode_na_and_allow_fallback_note() -> None:
+    def run_check(gates: dict, allowed: set[str] | None = None) -> tuple[bool, list[str]]:
+        failures: list[str] = []
+        kwargs = {
+            "expect_mega_graph": False,
+            "expect_l2_persist": False,
+            "failures": failures,
+        }
+        if allowed is not None:
+            kwargs["allowed_fallback_notes"] = allowed
+        ok = csi._check_strict_perf({"perf_gates": gates}, **kwargs)
+        return ok, failures
+
+    ok, fails = run_check(
+        {"decode_graph": "N/A", "spec_graph": "ON(replays=12)", "fallback_notes": []}
+    )
+    assert ok and not fails, (ok, fails)
+
+    ok, fails = run_check(
+        {"decode_graph": "N/A", "spec_graph": "OFF(eager)", "fallback_notes": []}
+    )
+    assert not ok and any("decode_graph" in f for f in fails), (ok, fails)
+
+    ok, fails = run_check(
+        {"decode_graph": "N/A", "spec_graph": "N/A", "fallback_notes": []}
+    )
+    assert not ok and any("decode_graph" in f for f in fails), (ok, fails)
+
+    ok, fails = run_check(
+        {"decode_graph": "OFF(eager)", "spec_graph": "ON(replays=12)", "fallback_notes": []}
+    )
+    assert not ok and any("decode_graph" in f for f in fails), (ok, fails)
+
+    notes_allowed = {
+        "decode_graph": "ON(replays=4)",
+        "spec_graph": "ON(replays=8)",
+        "fallback_notes": [{"tag": "auto_embed_host", "count": 1}],
+    }
+    ok, fails = run_check(notes_allowed, allowed={"auto_embed_host"})
+    assert ok and not fails, (ok, fails)
+
+    notes_unlisted = {
+        "decode_graph": "ON(replays=4)",
+        "spec_graph": "ON(replays=8)",
+        "fallback_notes": [
+            {"tag": "auto_embed_host", "count": 1},
+            {"tag": "batch_graph_bypass", "count": 2},
+        ],
+    }
+    ok, fails = run_check(notes_unlisted, allowed={"auto_embed_host"})
+    assert not ok and any("batch_graph_bypass" in f for f in fails), (ok, fails)
+
+
+def test_symmetric_bf16_zero_nat_tie_when_lp_matches_batch() -> None:
+    def _row(tok: str, lp: float, alts: list[tuple[str, float]]) -> dict:
+        return {
+            "token": tok,
+            "logprob": lp,
+            "top_logprobs": [{"token": t, "logprob": v} for t, v in alts],
+        }
+
+    lp_payload = {
+        "text": "ok alpha tail",
+        "logprobs": [
+            _row("ok ", -0.01, [("ok ", -0.01), ("no ", -5.0)]),
+            _row("alpha", -0.50, [("alpha", -0.50), ("beta", -0.50)]),
+            _row(" tail", -0.01, [(" tail", -0.01), (" end", -5.0)]),
+        ],
+    }
+
+    failures: list[str] = []
+    ok, info = csi._check_batch_equal(
+        "slot0",
+        {"text": "ok beta tail", "finish_reason": "stop"},
+        {"text": "ok alpha tail", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures,
+    )
+    assert ok and not failures and info is not None, (ok, failures, info)
+    assert info["gap_nats"] == 0.0, info
+
+    bad_lp = {
+        "text": "ok alpha tail",
+        "logprobs": [
+            _row("ok ", -0.01, [("ok ", -0.01), ("no ", -5.0)]),
+            _row("alpha", -0.50, [("alpha", -0.50), ("beta", -0.90)]),
+            _row(" tail", -0.01, [(" tail", -0.01), (" end", -5.0)]),
+        ],
+    }
+    failures_gap: list[str] = []
+    ok_gap, _ = csi._check_batch_equal(
+        "slot0",
+        {"text": "ok beta tail", "finish_reason": "stop"},
+        {"text": "ok alpha tail", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: bad_lp,
+        failures=failures_gap,
+    )
+    assert not ok_gap and failures_gap, (ok_gap, failures_gap)
+
+    failures_out: list[str] = []
+    ok_out, _ = csi._check_batch_equal(
+        "slot0",
+        {"text": "ok gamma tail", "finish_reason": "stop"},
+        {"text": "ok alpha tail", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures_out,
+    )
+    assert not ok_out and failures_out, (ok_out, failures_out)
+
+    failures_same: list[str] = []
+    ok_same, _ = csi._check_batch_equal(
+        "slot0",
+        {"text": "ok beta foo", "finish_reason": "stop"},
+        {"text": "ok beta bar", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures_same,
+    )
+    assert not ok_same and failures_same, (ok_same, failures_same)
+
+
+def test_tekken_think_tag_logprob_tie_alignment() -> None:
+    def _row(tok: str, lp: float, alts: list[tuple[str, float]]) -> dict:
+        return {
+            "token": tok,
+            "logprob": lp,
+            "top_logprobs": [{"token": t, "logprob": v} for t, v in alts],
+        }
+
+    lp_payload = {
+        "text": "<think> decide</think>42",
+        "logprobs": [
+            _row("[THINK]", -0.001, [("[THINK]", -0.001), (" ", -7.0)]),
+            _row(" decide", -1.2131, [(" decide", -1.2131), (" think", -1.3381)]),
+            _row("[/THINK]", -0.001, [("[/THINK]", -0.001), (" ", -7.0)]),
+            _row("42", -0.001, [("42", -0.001), ("43", -7.0)]),
+        ],
+    }
+
+    failures: list[str] = []
+    ok, info = csi._check_batch_equal(
+        "slot_math",
+        {"text": "<think> decide</think>42", "finish_reason": "stop"},
+        {"text": "<think> think</think>42", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures,
+    )
+    assert ok and not failures and info is not None, (ok, failures, info)
+    assert abs(info["gap_nats"] - 0.125) < 1e-4, info
+
+
+def test_think_end_stripped_whitespace_logprob_alignment() -> None:
+    def _row(tok: str, lp: float, alts: list[tuple[str, float]]) -> dict:
+        return {
+            "token": tok,
+            "logprob": lp,
+            "top_logprobs": [{"token": t, "logprob": v} for t, v in alts],
+        }
+
+    lp_payload = {
+        "text": "<think>ok</think>{\"k\":1}",
+        "logprobs": [
+            _row("ok", -0.001, [("ok", -0.001), ("no", -7.0)]),
+            _row("\n", -0.001, [("\n", -0.001), (" ", -7.0)]),
+            _row("</think>", -0.001, [("</think>", -0.001), (" ", -7.0)]),
+            _row("\n\n", -0.001, [("\n\n", -0.001), ("\n", -7.0)]),
+            _row("{\"k\":", -0.001, [("{\"k\":", -0.001), ("{\"x\":", -7.0)]),
+            _row("1}", -0.68, [("1}", -0.68), ("2}", -0.71)]),
+        ],
+    }
+    failures: list[str] = []
+    ok, info = csi._check_batch_equal(
+        "slot_json",
+        {"text": "<think>ok</think>{\"k\":1}", "finish_reason": "stop"},
+        {"text": "<think>ok</think>{\"k\":2}", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures,
+    )
+    assert ok and not failures and info is not None, (ok, failures, info)
+    assert abs(info["gap_nats"] - 0.03) < 1e-4, info
+
+
+def test_repeat_cache_shift_tie_and_drift() -> None:
+    srv, url, _ = _start_mock("repeat_cache_shift_tie")
+    try:
+        rep = csi.run_identity_suite(url, concurrency=2, run_long_prompt=False)
+        assert rep["passed"] and rep["checks"]["repeat"] == "PASS", rep
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    srv2, url2, _ = _start_mock("repeat_cache_shift_drift")
+    try:
+        rep2 = csi.run_identity_suite(url2, concurrency=2, run_long_prompt=False)
+        assert not rep2["passed"] and rep2["checks"]["repeat"] == "FAIL", rep2
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+
+
+def test_recipient_header_think_logprob_alignment() -> None:
+    def _row(tok: str, lp: float, tops: list[tuple[str, float]]) -> dict[str, Any]:
+        return {
+            "token": tok,
+            "logprob": lp,
+            "top_logprobs": [{"token": t, "logprob": p} for t, p in tops],
+        }
+
+    lp_payload = {
+        "text": "<think>We need to define convention:</think>",
+        "logprobs": [
+            _row("<|channel>", -0.001, [("<|channel>", -0.001)]),
+            _row("thought", -0.001, [("thought", -0.001)]),
+            _row("\n", -0.001, [("\n", -0.001)]),
+            _row("We need to define ", -0.01, [("We need to define ", -0.01)]),
+            _row("convention:", -0.50, [("convention:", -0.50), ("what", -0.51)]),
+        ],
+    }
+    failures: list[str] = []
+    ok, info = csi._check_batch_equal(
+        "repeat[code]",
+        {"text": "<think>We need to define convention:</think>", "finish_reason": "length"},
+        {"text": "<think>We need to define what</think>", "finish_reason": "length"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures,
+    )
+    assert ok and not failures and info is not None, (ok, failures, info)
+    assert abs(info["gap_nats"] - 0.01) < 1e-4, info
+
+    # Muse-Glimmer style recipient_header with content="" (all tokens inside <think>...</think>),
+    # including a header token ("to") that would falsely prefix-match body ("to define ...").
+    mg_lp = {
+        "text": "<think>to define convention: fib(0)=</think>",
+        "logprobs": [
+            _row("", -0.001, [("", -0.001)]),
+            _row(" ", -0.001, [(" ", -0.001)]),
+            _row("to", -0.001, [("to", -0.001)]),
+            _row("=", -0.001, [("=", -0.001)]),
+            _row("self", -0.001, [("self", -0.001)]),
+            _row(" constrain", -0.001, [(" constrain", -0.001)]),
+            _row("=", -0.001, [("=", -0.001)]),
+            _row("none", -0.001, [("none", -0.001)]),
+            _row("<|message|>", -0.001, [("<|message|>", -0.001)]),
+            _row("to", -0.01, [("to", -0.01)]),
+            _row(" define", -0.01, [(" define", -0.01)]),
+            _row(" convention", -0.52, [(" convention", -0.52), (" what", -0.56)]),
+            _row(": fib(0)=", -0.01, [(": fib(0)=", -0.01)]),
+        ],
+    }
+    failures_mg: list[str] = []
+    ok_mg, info_mg = csi._check_batch_equal(
+        "repeat[code]",
+        {"text": "<think>to define convention: fib(0)=</think>", "finish_reason": "length"},
+        {"text": "<think>to define what is n-th?</think>", "finish_reason": "length"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: mg_lp,
+        failures=failures_mg,
+    )
+    assert ok_mg and not failures_mg and info_mg is not None, (ok_mg, failures_mg, info_mg)
+    assert abs(info_mg["gap_nats"] - 0.04) < 1e-4, info_mg
+
+    # Real divergence (> max_logprob_gap) under the same recipient_header must still fail with logprob gap (not text mismatch).
+    mg_lp_wide = {
+        "text": mg_lp["text"],
+        "logprobs": [
+            (
+                _row(" convention", -0.52, [(" convention", -0.52), (" what", -0.95)])
+                if r["token"] == " convention"
+                else r
+            )
+            for r in mg_lp["logprobs"]
+        ],
+    }
+    failures_wide: list[str] = []
+    ok_wide, info_wide = csi._check_batch_equal(
+        "repeat[code]",
+        {"text": "<think>to define convention: fib(0)=</think>", "finish_reason": "length"},
+        {"text": "<think>to define what is n-th?</think>", "finish_reason": "length"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: mg_lp_wide,
+        failures=failures_wide,
+    )
+    assert not ok_wide and info_wide is None and failures_wide, (ok_wide, info_wide, failures_wide)
+    assert "logprob gap 0.4300 nats" in failures_wide[0], failures_wide
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -934,7 +1275,13 @@ def main() -> int:
     test_adversarial_logprob_margin_edge_cases()
     test_vision_png_and_suite()
     test_kv_reuse_single_and_alternating()
-    print("PASS test_check_serve_identity (12/12)")
+    test_strict_perf_spec_covers_decode_na_and_allow_fallback_note()
+    test_symmetric_bf16_zero_nat_tie_when_lp_matches_batch()
+    test_tekken_think_tag_logprob_tie_alignment()
+    test_think_end_stripped_whitespace_logprob_alignment()
+    test_repeat_cache_shift_tie_and_drift()
+    test_recipient_header_think_logprob_alignment()
+    print("PASS test_check_serve_identity (18/18)")
     return 0
 
 

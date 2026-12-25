@@ -146,6 +146,47 @@ Json perf_gates_json(const PerfGates& g) {
     };
 }
 
+Json memory_map_json(const MemoryMap& map) {
+    Json tiers = Json::array();
+    for (const MemoryTierBudget& t : map.tiers) {
+        tiers.push_back(Json{
+            {"tier", std::string(name_of(t.tier))},
+            {"label", t.label},
+            {"total_bytes", t.total_bytes},
+            {"used_bytes", t.used_bytes},
+            {"budget_cap_bytes", t.budget_cap_bytes},
+            {"floor_bytes", t.floor_bytes},
+            {"pinned_bytes", t.pinned_bytes},
+        });
+    }
+    Json segments = Json::array();
+    for (const MemorySegment& seg : map.segments) {
+        segments.push_back(Json{
+            {"tier", std::string(name_of(seg.tier))},
+            {"kind", seg.kind},
+            {"owner", seg.owner},
+            {"label", seg.label},
+            {"used_bytes", seg.used_bytes},
+            {"reserved_bytes", seg.reserved_bytes},
+            {"slots_used", seg.slots_used},
+            {"slots_max", seg.slots_max},
+        });
+    }
+    Json layers = Json::array();
+    for (const LayerResidency& lr : map.layers) {
+        layers.push_back(Json{
+            {"l", lr.layer_idx},
+            {"gpu", lr.gpu_slots},
+            {"total", lr.total_slots},
+        });
+    }
+    return Json{
+        {"tiers", std::move(tiers)},
+        {"segments", std::move(segments)},
+        {"layers", std::move(layers)},
+    };
+}
+
 }  // namespace
 
 void MinMaxBucket::observe(const RequestRecord& r) noexcept {
@@ -232,7 +273,10 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q,
           {"mapped_pages", s.kv_mapped_pages},
           {"reserved_pages", s.kv_reserved_pages},
           {"used_tokens", s.used_ctx_tokens},
-          {"max_tokens", s.max_ctx_tokens}}},
+          {"max_tokens", s.max_ctx_tokens},
+          {"resident_active", s.kv_resident_active},
+          {"resident_pages", s.kv_resident_pages},
+          {"resident_hit_pct", s.kv_resident_hit_pct}}},
         {"live",
          {{"prefill_tok_s", s.live_prefill_tok_s},
           {"decode_tok_s", s.live_decode_tok_s}}},
@@ -247,10 +291,12 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q,
           {"workspace_bytes", s.drafter_workspace_bytes}}},
         {"edit", std::string(edit::name_of(s.edit_kind))},
         {"has_vision", s.has_vision},
+        {"pruned_unembed_active", s.pruned_unembed_active},
         {"batch",
          {{"current", s.batch_size_current},
           {"max", std::max(1, s.batch_size_max)}}},
         {"preemptions", s.preemptions},
+        {"parked_requests", s.parked_requests},
         {"perf_gates", perf_gates_json(s.perf_gates)},
         {"spill",
          {{"active", s.spill.is_active},
@@ -260,10 +306,13 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q,
           {"promotions", s.spill.promotions},
           {"crossover_tokens", s.spill.crossover_tokens},
           {"miss_frac_ema", s.spill.miss_frac_ema},
+          {"measured_pcie_gbps", s.spill.measured_pcie_gbps},
+          {"off_gpu_expert_bytes", s.spill.off_gpu_expert_bytes},
           {"elastic_layers", s.spill.elastic_layers},
           {"spilled_layers", s.spill.spilled_layers},
           {"min_layer_live_slots", s.spill.min_layer_live_slots},
           {"max_layer_slots", s.spill.max_layer_slots}}},
+        {"memory_map", memory_map_json(s.memory_map)},
         {"active_loras", std::move(loras)},
         {"parking",
          {{"host", tier_usage_json(s.parking.host)},
@@ -338,13 +387,15 @@ StatsHistory::~StatsHistory() noexcept {
 
 void StatsHistory::start_sampler(std::function<HistorySample()> sample_fn, int interval_ms) {
     if (capacity_ == 0 || !sample_fn) return;
-    stop_sampler();
-    interval_ms_ = std::max(10, interval_ms);
+    std::lock_guard lifecycle_lk(sampler_lifecycle_mu_);
+    stop_sampler_locked();
+    const int clamped_ms = std::max(10, interval_ms);
+    interval_ms_.store(clamped_ms, std::memory_order_release);
     {
         std::lock_guard lk(sampler_mu_);
         stop_sampler_ = false;
     }
-    sampler_thread_ = std::thread([this, fn = std::move(sample_fn), ms = interval_ms_] {
+    sampler_thread_ = std::thread([this, fn = std::move(sample_fn), ms = clamped_ms] {
         std::unique_lock lk(sampler_mu_);
         while (!stop_sampler_) {
             lk.unlock();
@@ -370,6 +421,11 @@ void StatsHistory::start_sampler(std::function<HistorySample()> sample_fn, int i
 }
 
 void StatsHistory::stop_sampler() noexcept {
+    std::lock_guard lifecycle_lk(sampler_lifecycle_mu_);
+    stop_sampler_locked();
+}
+
+void StatsHistory::stop_sampler_locked() noexcept {
     {
         std::lock_guard lk(sampler_mu_);
         stop_sampler_ = true;

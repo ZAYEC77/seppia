@@ -1,0 +1,51 @@
+#pragma once
+
+#include <cstddef>
+
+namespace seppia {
+namespace vram {
+
+inline constexpr std::size_t k_size_max = static_cast<std::size_t>(-1);
+
+constexpr std::size_t sat_add(std::size_t a, std::size_t b) noexcept {
+    return a > k_size_max - b ? k_size_max : a + b;
+}
+
+constexpr std::size_t sat_sub(std::size_t a, std::size_t b) noexcept {
+    return a > b ? a - b : static_cast<std::size_t>(0);
+}
+
+constexpr std::size_t usable_with_floor(std::size_t free_bytes, std::size_t floor_bytes,
+                                        std::size_t cap_bytes, std::size_t fixed_bytes = 0,
+                                        std::size_t owned_bytes = 0) noexcept {
+    const std::size_t physical = sat_sub(free_bytes, floor_bytes);
+    const std::size_t remaining = cap_bytes ? sat_sub(cap_bytes, owned_bytes) : physical;
+    return sat_sub(physical < remaining ? physical : remaining, fixed_bytes);
+}
+
+constexpr std::size_t phase_peak(std::size_t transient, std::size_t scratch,
+                                 std::size_t initial_kv) noexcept {
+    const std::size_t steady = sat_add(scratch, initial_kv);
+    return transient > steady ? transient : steady;
+}
+
+constexpr bool fits(std::size_t budget, std::size_t weights, std::size_t experts,
+                    std::size_t runtime, std::size_t shared_host) noexcept {
+    return weights <= budget && experts <= budget - weights &&
+           runtime <= budget - weights - experts &&
+           shared_host <= budget - weights - experts - runtime;
+}
+
+}  // namespace vram
+
+namespace gpu {
+
+inline constexpr int k_kv_grow_steady_tokens = 8192;
+
+constexpr std::size_t unbacked_growth_bytes(std::size_t target, std::size_t mapped,
+                                            std::size_t reclaimable) noexcept {
+    return vram::sat_sub(vram::sat_sub(target, mapped), reclaimable);
+}
+
+}  // namespace gpu
+}  // namespace seppia

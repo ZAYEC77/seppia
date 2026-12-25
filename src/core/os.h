@@ -31,6 +31,16 @@ inline constexpr bool k_is_windows = true;
 inline constexpr bool k_is_windows = false;
 #endif
 
+#if defined(__linux__)
+inline constexpr bool k_is_linux = true;
+#else
+inline constexpr bool k_is_linux = false;
+#endif
+
+bool is_wsl() noexcept;
+
+inline bool is_wddm_host() noexcept { return k_is_windows || is_wsl(); }
+
 using FileHandle = std::intptr_t;
 inline constexpr FileHandle k_invalid_file = -1;
 
@@ -83,6 +93,21 @@ std::vector<ResolvedAddr> resolve_host(std::string_view host, uint16_t port);
 bool wait_socket(SocketHandle fd, bool want_read, bool want_write, int timeout_ms) noexcept;
 SocketHandle connect_tcp_ip(std::string_view ip_literal, uint16_t port, int timeout_ms);
 int recommended_reactor_shards() noexcept;
+std::string format_http_host_port(std::string_view host, int port);
+
+namespace detail {
+
+inline constexpr int k_max_tls_renegotiations_per_read = 8;
+
+struct TlsRenegotiateBudget {
+    int count = 0;
+
+    bool try_consume() noexcept { return ++count <= k_max_tls_renegotiations_per_read; }
+};
+
+bool verify_loopback_peer_match(SocketHandle reader, SocketHandle writer) noexcept;
+
+}  // namespace detail
 
 class TlsStream {
   public:
@@ -148,6 +173,22 @@ class SignalWaiter {
 
 bool supports_vmm_ram_parking() noexcept;
 
+struct FileVersion {
+    uint64_t volume;
+    uint64_t file;
+    uint64_t size_bytes;
+    int64_t change_s;
+    int64_t change_ns;
+    int64_t write_s;
+    int64_t write_ns;
+
+    uint64_t fingerprint() const noexcept;
+    bool operator==(const FileVersion&) const noexcept = default;
+};
+
+std::optional<FileVersion> file_version(FileHandle handle) noexcept;
+std::optional<FileVersion> file_version(const std::filesystem::path& path);
+
 struct DirectReadOp {
     std::size_t aligned_offset_bytes = 0;
     void* aligned_dst = nullptr;
@@ -168,6 +209,7 @@ class MappedFile {
     const std::byte* data() const noexcept { return data_; }
     std::size_t size() const noexcept { return size_; }
     bool empty() const noexcept { return size_ == 0; }
+    FileVersion version() const noexcept;
     const std::filesystem::path& path() const noexcept { return path_; }
 
     void advise_sequential() const noexcept;
@@ -263,7 +305,9 @@ class AsyncPrefaulter {
 std::vector<std::byte> read_file(const std::filesystem::path& path);
 std::string read_text(const std::filesystem::path& path);
 
-std::FILE* open_file_write(const std::filesystem::path& path) noexcept;
+std::FILE* open_file_write(const std::filesystem::path& path, bool exclusive = false) noexcept;
+std::FILE* open_temp_file_exclusive(const std::filesystem::path& path) noexcept;
+void create_dir_private(const std::filesystem::path& dir);
 void sync_file(std::FILE* fp, const std::filesystem::path& path);
 
 FileHandle open_readonly(const std::filesystem::path& path);
@@ -311,7 +355,7 @@ void free_aligned(void* ptr) noexcept;
 void* alloc_host(std::size_t bytes);
 void* alloc_host_huge(std::size_t bytes);
 bool has_translating_gpu_iommu() noexcept;
-void free_host(void* ptr, std::size_t bytes) noexcept;
+bool free_host(void* ptr, std::size_t bytes) noexcept;
 void* reserve_host(std::size_t bytes);
 void commit_host(void* base, std::size_t offset_bytes, std::size_t bytes);
 void decommit_host(void* base, std::size_t offset_bytes, std::size_t bytes) noexcept;
@@ -321,14 +365,68 @@ void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept;
 void prefetch_read(const void* ptr) noexcept;
 std::size_t page_size_bytes() noexcept;
 
+struct HostCapacity {
+    HostMemInfo memory;
+    std::optional<std::size_t> cgroup_available_bytes;
+    std::size_t pin_limit_bytes = 0;
+    std::size_t pin_headroom_bytes = 0;
+};
+
+HostCapacity host_capacity() noexcept;
 HostMemInfo host_mem_info() noexcept;
 std::size_t host_pin_limit_bytes() noexcept;
 bool has_host_pin_limit_override() noexcept;
 std::size_t host_pin_headroom_bytes() noexcept;
+std::optional<std::size_t> windows_dxgi_non_local_budget_bytes(
+    const std::array<char, 8>& luid, uint32_t node_mask) noexcept;
 void trim_working_set(std::size_t min_reclaimable_bytes = 0) noexcept;
 void trim_heap() noexcept;
 
 namespace detail {
+
+bool is_wsl_osrelease(std::string_view osrelease) noexcept;
+
+constexpr bool supports_vmm_ram_parking(bool is_linux, bool is_wsl) noexcept {
+    return is_linux && !is_wsl;
+}
+
+inline constexpr std::size_t k_cma_free_adjust_threshold_bytes = std::size_t{256} << 20;
+
+struct CmaMemInfo {
+    std::size_t total_bytes = 0;
+    std::size_t free_bytes = 0;
+    bool has_total = false;
+};
+
+CmaMemInfo parse_proc_meminfo_cma_bytes(std::string_view meminfo) noexcept;
+
+constexpr std::size_t effective_linux_cma_free_bytes(const CmaMemInfo& cma) noexcept {
+    return cma.has_total ? std::min(cma.free_bytes, cma.total_bytes) : cma.free_bytes;
+}
+
+constexpr std::size_t apply_linux_cma_free_adjustment(std::size_t avail_bytes,
+                                                      std::size_t cma_free_bytes) noexcept {
+    if (cma_free_bytes < k_cma_free_adjust_threshold_bytes) return avail_bytes;
+    return avail_bytes > cma_free_bytes ? avail_bytes - cma_free_bytes : std::size_t{0};
+}
+
+constexpr std::size_t apply_linux_cma_free_adjustment(std::size_t avail_bytes,
+                                                      const CmaMemInfo& cma) noexcept {
+    return apply_linux_cma_free_adjustment(avail_bytes, effective_linux_cma_free_bytes(cma));
+}
+
+constexpr std::size_t pin_limit_base_bytes(std::size_t total_bytes,
+                                           std::size_t cma_total_bytes) noexcept {
+    return total_bytes > cma_total_bytes ? total_bytes - cma_total_bytes : std::size_t{0};
+}
+
+constexpr std::size_t windows_commit_available_bytes(std::size_t avail_pagefile_bytes,
+                                                     std::size_t growth_bytes,
+                                                     bool /*live*/) noexcept {
+    return growth_bytes > std::numeric_limits<std::size_t>::max() - avail_pagefile_bytes
+               ? std::numeric_limits<std::size_t>::max()
+               : avail_pagefile_bytes + growth_bytes;
+}
 
 struct CgroupMemCap {
     std::size_t limit_bytes = std::numeric_limits<std::size_t>::max();
@@ -341,6 +439,11 @@ CgroupMemCap read_cgroup_v1_mem(
     const std::filesystem::path& proc_cgroup_path, const std::filesystem::path& cgroup_root,
     std::size_t host_total_bytes = std::numeric_limits<std::size_t>::max()) noexcept;
 HostMemInfo clamp_cgroup_mem(HostMemInfo info, const CgroupMemCap& cg) noexcept;
+HostCapacity finalize_host_capacity(HostMemInfo info, const CgroupMemCap& cg,
+                                    std::size_t cma_total_bytes, std::size_t ram_cap_bytes,
+                                    std::optional<std::size_t> pin_limit_override_bytes,
+                                    std::optional<std::size_t> pin_headroom_override_bytes,
+                                    bool live, bool wddm_host) noexcept;
 
 inline constexpr std::size_t k_pagefile_reserve_bytes = std::size_t{4} << 30;
 
@@ -356,6 +459,31 @@ std::size_t pagefile_growth_bytes(std::span<const Pagefile> files) noexcept;
 
 bool is_translating_iommu_type(std::string_view type) noexcept;
 bool sysfs_gpu_has_translating_iommu(const std::filesystem::path& sysfs_pci_root) noexcept;
+
+uint64_t direct_writer_sync_count() noexcept;
+
+int read_cgroup_cpu_quota(const std::filesystem::path& proc_cgroup_path,
+                          const std::filesystem::path& cgroup_root) noexcept;
+
+struct WinGroupMask {
+    uint16_t group = 0;
+    uint64_t mask = 0;
+};
+
+struct WinNumaNodeRecord {
+    int node_number = 0;
+    std::vector<WinGroupMask> group_masks;
+};
+
+struct WinCacheRecord {
+    std::size_t size_bytes = 0;
+    std::vector<WinGroupMask> group_masks;
+};
+
+struct WinCoreRecord {
+    uint8_t efficiency_class = 0;
+    std::vector<WinGroupMask> group_masks;
+};
 
 }  // namespace detail
 
@@ -392,6 +520,7 @@ struct CpuFeatures {
     bool has_avx2 = false;
     bool has_f16c = false;
     bool has_fma = false;
+    bool has_avx_vnni = false;
     bool has_avx512f = false;
     bool has_avx512bw = false;
     bool has_avx512vl = false;
@@ -420,10 +549,26 @@ struct CpuTopology {
 
 CpuFeatures probe_cpu_features() noexcept;
 CpuTopology probe_cpu_topology() noexcept;
+int effective_cpu_count() noexcept;
 int pci_device_numa_node(std::string_view pci_bus_id) noexcept;
 std::size_t numa_node_free_bytes(int numa_node) noexcept;
 bool is_numa_node_allowed(int numa_node) noexcept;
 bool pin_current_thread(std::span<const int> cpu_ids) noexcept;
+
+namespace detail {
+
+CpuFeatures decode_cpu_features(uint32_t max_leaf, const std::array<uint32_t, 4>& r1,
+                                uint64_t xcr0, const std::array<uint32_t, 4>& r7_0,
+                                const std::array<uint32_t, 4>& r7_1) noexcept;
+
+CpuTopology build_win_cpu_topology(std::span<const WinNumaNodeRecord> numa_nodes,
+                                   std::span<const WinCacheRecord> l3_caches,
+                                   std::span<const WinCoreRecord> cores,
+                                   std::span<const WinGroupMask> allowed_groups = {}) noexcept;
+bool is_win_numa_node_allowed(int numa_node, std::span<const WinNumaNodeRecord> numa_nodes,
+                              std::span<const WinGroupMask> process_groups) noexcept;
+
+}  // namespace detail
 
 inline void cpu_relax() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -467,6 +612,7 @@ bool enable_utf8_output() noexcept;
 std::filesystem::path home_dir();
 
 std::string env_var(const char* name);
+bool has_env(const char* name) noexcept;
 void set_env(const char* name, const char* value);
 void unset_env(const char* name);
 

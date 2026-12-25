@@ -96,6 +96,66 @@ std::wstring win_env_wide(const wchar_t* name) {
 
 }  // namespace
 
+namespace detail {
+
+bool is_wsl_osrelease(std::string_view osrelease) noexcept {
+    auto ascii_lower = [](char ch) noexcept -> char {
+        return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+    };
+    auto contains_icase = [&](std::string_view needle) noexcept -> bool {
+        if (needle.empty() || osrelease.size() < needle.size()) return false;
+        const std::size_t last = osrelease.size() - needle.size();
+        for (std::size_t i = 0; i <= last; ++i) {
+            bool match = true;
+            for (std::size_t j = 0; j < needle.size(); ++j) {
+                if (ascii_lower(osrelease[i + j]) != needle[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        return false;
+    };
+    return contains_icase("microsoft") || contains_icase("wsl");
+}
+
+}  // namespace detail
+
+bool is_wsl() noexcept {
+    static const bool cached = []() noexcept -> bool {
+#ifdef _WIN32
+        char sim_buf[8]{};
+        const DWORD sim_len =
+            GetEnvironmentVariableA("SEPPIA_SIMULATE_WSL2", sim_buf, sizeof(sim_buf));
+        return sim_len == 1 && sim_buf[0] == '1';
+#else
+        if (const char* sim = std::getenv("SEPPIA_SIMULATE_WSL2");
+            sim != nullptr && sim[0] == '1' && sim[1] == '\0') {
+            return true;
+        }
+#if defined(__linux__)
+        if (::access("/dev/dxg", F_OK) == 0) return true;
+        const int fd = ::open("/proc/sys/kernel/osrelease", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[256]{};
+            ssize_t n = 0;
+            do {
+                n = ::read(fd, buf, sizeof(buf));
+            } while (n < 0 && errno == EINTR);
+            ::close(fd);
+            if (n > 0) {
+                return detail::is_wsl_osrelease(
+                    std::string_view(buf, static_cast<std::size_t>(n)));
+            }
+        }
+#endif
+        return false;
+#endif
+    }();
+    return cached;
+}
+
 void* open_library(std::initializer_list<const char*> names) noexcept {
     for (const char* name : names) {
         if (!name || !*name) continue;
@@ -397,17 +457,27 @@ std::string env_var(const char* name) {
 #ifdef _WIN32
     const std::wstring wname = win_utf8_to_wide(name);
     if (wname.empty()) return {};
-    wchar_t* buf = nullptr;
-    std::size_t len = 0;
-    if (_wdupenv_s(&buf, &len, wname.c_str()) != 0 || !buf) return {};
-    struct FreeGuard {
-        wchar_t* ptr = nullptr;
-        ~FreeGuard() noexcept { std::free(ptr); }
-    } guard{buf};
-    return win_wide_to_utf8(guard.ptr);
+    return win_wide_to_utf8(win_env_wide(wname.c_str()));
 #else
     const char* val = std::getenv(name);
     return val ? std::string(val) : std::string{};
+#endif
+}
+
+bool has_env(const char* name) noexcept {  // dead-wiring-ok: test-hook
+    if (!name || !*name) return false;
+#ifdef _WIN32
+    try {
+        const std::wstring wname = win_utf8_to_wide(name);
+        if (wname.empty()) return false;
+        SetLastError(ERROR_SUCCESS);
+        const DWORD cap = GetEnvironmentVariableW(wname.c_str(), nullptr, 0);
+        return cap > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+    } catch (...) {
+        return false;
+    }
+#else
+    return std::getenv(name) != nullptr;
 #endif
 }
 
@@ -416,8 +486,12 @@ void set_env(const char* name, const char* value) {
 #ifdef _WIN32
     const std::wstring wname = win_utf8_to_wide(name);
     if (wname.empty()) return;
-    const std::wstring wval = value ? win_utf8_to_wide(value) : std::wstring{};
-    _wputenv_s(wname.c_str(), wval.c_str());
+    if (value != nullptr) {
+        const std::wstring wval = win_utf8_to_wide(value);
+        (void)SetEnvironmentVariableW(wname.c_str(), wval.c_str());
+    } else {
+        (void)SetEnvironmentVariableW(wname.c_str(), nullptr);
+    }
 #else
     if (value != nullptr) {
         ::setenv(name, value, 1);
@@ -432,7 +506,7 @@ void unset_env(const char* name) {
 #ifdef _WIN32
     const std::wstring wname = win_utf8_to_wide(name);
     if (wname.empty()) return;
-    _wputenv_s(wname.c_str(), L"");
+    (void)SetEnvironmentVariableW(wname.c_str(), nullptr);
 #else
     ::unsetenv(name);
 #endif
@@ -495,12 +569,16 @@ std::atomic<bool> g_sig_flag{false};
 
 #ifdef _WIN32
 std::atomic<void*> g_sig_event{nullptr};
+std::atomic<int> g_sig_in_flight{0};
+static_assert(std::atomic<int>::is_always_lock_free);
 
 void win_crt_signal_handler(int) noexcept {
     g_sig_flag.store(true, std::memory_order_release);
-    if (void* ev = g_sig_event.load(std::memory_order_acquire)) {
+    g_sig_in_flight.fetch_add(1, std::memory_order_seq_cst);
+    if (void* ev = g_sig_event.load(std::memory_order_seq_cst)) {
         (void)SetEvent(static_cast<HANDLE>(ev));
     }
+    g_sig_in_flight.fetch_sub(1, std::memory_order_release);
 }
 
 BOOL WINAPI win_console_ctrl_handler(DWORD) noexcept {
@@ -509,15 +587,19 @@ BOOL WINAPI win_console_ctrl_handler(DWORD) noexcept {
 }
 #else
 std::atomic<int> g_sig_write_fd{-1};
+std::atomic<int> g_sig_in_flight{0};
+static_assert(std::atomic<int>::is_always_lock_free);
 
 void posix_signal_handler(int) noexcept {
     g_sig_flag.store(true, std::memory_order_release);
-    const int fd = g_sig_write_fd.load(std::memory_order_acquire);
+    g_sig_in_flight.fetch_add(1, std::memory_order_seq_cst);
+    const int fd = g_sig_write_fd.load(std::memory_order_seq_cst);
     if (fd >= 0) {
         const char ch = 's';
         const ssize_t r = ::write(fd, &ch, 1);
         (void)r;
     }
+    g_sig_in_flight.fetch_sub(1, std::memory_order_release);
 }
 #endif
 
@@ -546,7 +628,8 @@ struct SignalWaiter::Impl {
         (void)std::signal(SIGINT, prev_sigint);
         (void)std::signal(SIGTERM, prev_sigterm);
         if (ctrl_installed) (void)SetConsoleCtrlHandler(win_console_ctrl_handler, FALSE);
-        g_sig_event.store(nullptr, std::memory_order_release);
+        g_sig_event.store(nullptr, std::memory_order_seq_cst);
+        while (g_sig_in_flight.load(std::memory_order_seq_cst) > 0) cpu_relax();
         if (event != nullptr) CloseHandle(event);
     }
 
@@ -561,10 +644,15 @@ struct SignalWaiter::Impl {
 
     void trigger() noexcept {
         g_sig_flag.store(true, std::memory_order_release);
-        if (event != nullptr) (void)SetEvent(event);
+        g_sig_in_flight.fetch_add(1, std::memory_order_seq_cst);
+        if (void* ev = g_sig_event.load(std::memory_order_seq_cst)) {
+            (void)SetEvent(static_cast<HANDLE>(ev));
+        }
+        g_sig_in_flight.fetch_sub(1, std::memory_order_release);
     }
 #else
     int pipe_fd[2] = {-1, -1};
+    std::atomic<int> local_write_fd{-1};
     struct sigaction prev_sigint{};
     struct sigaction prev_sigterm{};
     bool installed = false;
@@ -587,6 +675,7 @@ struct SignalWaiter::Impl {
         }
 #endif
         g_sig_flag.store(false, std::memory_order_release);
+        local_write_fd.store(pipe_fd[1], std::memory_order_release);
         g_sig_write_fd.store(pipe_fd[1], std::memory_order_release);
         (void)std::signal(SIGPIPE, SIG_IGN);
         struct sigaction sa{};
@@ -604,18 +693,34 @@ struct SignalWaiter::Impl {
             (void)::sigaction(SIGINT, &prev_sigint, nullptr);
             (void)::sigaction(SIGTERM, &prev_sigterm, nullptr);
         }
-        g_sig_write_fd.store(-1, std::memory_order_release);
+        g_sig_write_fd.store(-1, std::memory_order_seq_cst);
+        local_write_fd.store(-1, std::memory_order_seq_cst);
+        while (g_sig_in_flight.load(std::memory_order_seq_cst) > 0) cpu_relax();
         if (pipe_fd[0] >= 0) ::close(pipe_fd[0]);
         if (pipe_fd[1] >= 0) ::close(pipe_fd[1]);
     }
 
     bool wait(int timeout_ms) noexcept {
         if (g_sig_flag.load(std::memory_order_acquire)) return true;
+        const bool has_deadline = timeout_ms > 0;
+        const auto deadline = has_deadline
+                                  ? (std::chrono::steady_clock::now() +
+                                     std::chrono::milliseconds(timeout_ms))
+                                  : std::chrono::steady_clock::time_point{};
         pollfd pfd{pipe_fd[0], POLLIN, 0};
         for (;;) {
-            const int n = ::poll(&pfd, 1, timeout_ms);
+            int remaining_ms = timeout_ms;
+            if (has_deadline) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return g_sig_flag.load(std::memory_order_acquire);
+                const auto remaining =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                remaining_ms = static_cast<int>(std::max<int64_t>(1, remaining));
+            }
+            const int n = ::poll(&pfd, 1, remaining_ms);
             if (n < 0 && errno == EINTR) {
                 if (g_sig_flag.load(std::memory_order_acquire)) return true;
+                if (timeout_ms == 0) return false;
                 continue;
             }
             if (n > 0) {
@@ -632,11 +737,14 @@ struct SignalWaiter::Impl {
 
     void trigger() noexcept {
         g_sig_flag.store(true, std::memory_order_release);
-        if (pipe_fd[1] >= 0) {
+        g_sig_in_flight.fetch_add(1, std::memory_order_seq_cst);
+        const int fd = local_write_fd.load(std::memory_order_seq_cst);
+        if (fd >= 0) {
             const char ch = 's';
-            const ssize_t r = ::write(pipe_fd[1], &ch, 1);
+            const ssize_t r = ::write(fd, &ch, 1);
             (void)r;
         }
+        g_sig_in_flight.fetch_sub(1, std::memory_order_release);
     }
 #endif
 };

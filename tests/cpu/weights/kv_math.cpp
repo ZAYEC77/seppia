@@ -1,7 +1,7 @@
 #include "models/common/footprint.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -193,11 +193,11 @@ void test_sealkv_specs_and_geometry() {
     const std::size_t free_bytes = std::size_t{6500} << 20;
     const std::size_t margin_bytes = std::size_t{320} << 20;
     const gpu::KvFormatFootprint seal2_fp{
-        .page_tokens = 16,
-        .bytes_per_page = kv::total_bytes(kv::Format::seal2, 16),
-        .fixed_bytes = kv::fixed_bytes(kv::Format::seal2),
+        16, kv::total_bytes(kv::Format::seal2, 16), kv::fixed_bytes(kv::Format::seal2),
     };
-    const int fitted = gpu::largest_context(free_bytes - margin_bytes, seal2_fp, 1500000);
+    const int cap_pages = 1 + (1500000 - 1) / seal2_fp.page_tokens;
+    const int fitted_pages = seal2_fp.fitting_pages(free_bytes - margin_bytes, cap_pages);
+    const int fitted = fitted_pages == cap_pages ? 1500000 : fitted_pages * seal2_fp.page_tokens;
     SEPPIA_TEST_CHECK(fitted >= 1200000);
     SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::seal2, fitted) + kv::fixed_bytes(kv::Format::seal2) <=
                       free_bytes - margin_bytes);
@@ -245,11 +245,13 @@ void test_mla_compressed_latent_kv_sizing() {
     models::fill_mla_kv_footprints(mla, fp, kv::Format::fp8, true);
     const auto& fp8_slot = fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
     SEPPIA_TEST_EQ(fp8_slot.page_tokens, 64);
-    SEPPIA_TEST_EQ(fp8_slot.bytes_per_page, std::size_t{61} * std::size_t{920 * 64});
+    SEPPIA_TEST_EQ(fp8_slot.bytes_per_page(), std::size_t{61} * std::size_t{920 * 64});
     SEPPIA_TEST_EQ(fp8_slot.fixed_bytes, std::size_t{0});
 
     const std::size_t vram_56g = std::size_t{56} << 30;
-    const int max_ctx = gpu::largest_context(vram_56g, fp8_slot, 2000000);
+    const int mla_cap_pages = 1 + (2000000 - 1) / fp8_slot.page_tokens;
+    const int max_ctx_pages = fp8_slot.fitting_pages(vram_56g, mla_cap_pages);
+    const int max_ctx = max_ctx_pages == mla_cap_pages ? 2000000 : max_ctx_pages * fp8_slot.page_tokens;
     SEPPIA_TEST_CHECK(max_ctx >= 1048576);
 }
 

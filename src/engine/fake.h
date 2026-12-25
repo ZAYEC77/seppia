@@ -48,10 +48,12 @@ class FakeEngine final : public Engine {
         std::array<int, 4> checkpoint_splits{0, 0, 0, 0};
         int checkpoint_split_count = 0;
         uint64_t tenant_ns = 0;
+        bool cache_parkable = true;
         int yielded_tokens = 0;
         FinishReason finish = FinishReason::stop;
         bool cancelled = false;
         bool done = false;
+        bool cache_prompt = true;
     };
 
     explicit FakeEngine(FakeConfig config = {});
@@ -78,6 +80,7 @@ class FakeEngine final : public Engine {
     int max_batch() const noexcept override;
     bool set_max_batch_limit(int max_batch) noexcept override;
     LiveStats live_stats() const override;
+    MemoryMap memory_map() const override;
 
     GenerateStats generate(
         const Prompt& prompt, int max_new_tokens, const Sampling& sampling,

@@ -1,14 +1,21 @@
 #include "test_gpu_utils.h"
 
+#include "core/arena.h"
+#include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
+#include "kernels/head/pruned_unembed.h"
+#include "models/common/hybrid.h"
 #include "models/common/sampler.h"
 #include "models/common/spec/round.h"
 #include "models/inkling2/arch.h"
+#include "nn/head.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <string_view>
 #include <vector>
@@ -139,6 +146,158 @@ std::vector<double> probs_oracle(const float* logits, int n, const head::Samplin
         for (double& v : pr) v /= kept;
     }
     return pr;
+}
+
+void test_active_topk_graph(const GpuContext& ctx, bool fast) {
+    using models::hybrid_ops::SoloStepArgs;
+    constexpr int m = 8;
+    constexpr int rows = 257;
+    constexpr int cols = 512;
+    constexpr int stride = head::pruned::k_max_top_k;
+    std::vector<uint8_t> qs(sz(rows, cols));
+    for (int r = 0; r < rows; ++r) {
+        std::fill_n(qs.data() + sz(r, cols), cols, static_cast<uint8_t>((r / 2) % 113 - 56));
+    }
+    const DeviceArray<uint8_t> data(qs);
+    const DeviceArray<uint16_t> scales(std::vector<uint16_t>(sz(rows, cols / 32), 0x3800));
+    weights::Dense w{};
+    w.data = data.get();
+    w.scales = scales.get();
+    w.rows = rows;
+    w.cols = cols;
+    w.format = weights::DenseFormat::q8_0;
+    std::vector<float> x(sz(m, cols), 1.0f / cols);
+    x[0] = 1.5f / cols;
+    std::fill_n(x.data() + sz(5, cols), cols, -1.0f / cols);
+    std::fill_n(x.data() + sz(6, cols), cols, -0.0f);
+    x[sz(7, cols)] = std::numeric_limits<float>::quiet_NaN();
+    const DeviceArray<uint16_t> input(to_bf16(x));
+    DeviceArray<uint8_t> index(head::pruned::index_bytes(rows, cols).total_bytes);
+    DeviceArray<uint8_t> scratch(head::pruned::workspace_bytes(m, rows));
+    auto idx = head::pruned::bind_index(index.get(), index.bytes(), rows, cols, ctx.facts.sms,
+                                        head::pruned::default_mma_mode(ctx.facts.cc_major));
+    const head::pruned::Workspace ws{scratch.get(), scratch.bytes()};
+    head::pruned::build(w, idx, ctx.stream.get());
+    ctx.sync();
+
+    auto chain = kernels::make_linear_tree_spec(m);
+    for (int i = 1; i < m; ++i) chain.tokens[i] = 224;
+    const DeviceArray<kernels::TreeSpec> spec(std::vector<kernels::TreeSpec>{chain});
+    DeviceArray<SoloStepArgs> args(1);
+    cuda::PinnedHost staged(sizeof(SoloStepArgs));
+    const void* mapped = staged.device_ptr();
+    cuda::Event consumed = cuda::Event::create();
+    struct Output {
+        DeviceArray<int32_t> ids{sz(m, stride)};
+        DeviceArray<float> vals{sz(m, stride)};
+        DeviceArray<head::pruned::Stats> stats{1};
+        DeviceArray<head::AcceptResult> accept{1};
+        DeviceArray<kernels::TreeCommit> commit{1};
+        DeviceArray<int32_t> emitted{m};
+    } full, prefix;
+    DeviceArray<int32_t> packed_ids(sz(m, stride));
+    DeviceArray<float> packed_vals(sz(m, stride));
+    bool reduced = false;
+    for (const bool rounded : {false, true}) {
+        const auto verify = [&](Output& out, const int32_t* limit) {
+            head::pruned::topk(input.get(), m, stride, w, idx, out.ids.get(), out.vals.get(), ws,
+                                ctx.stream.get(), out.stats.get(), rounded, limit);
+        };
+        const bool capture_input = rounded && mapped != nullptr;
+        cuda::Graph graph;
+        graph.capture(ctx.stream.get(), [&] {
+            if (capture_input) {
+                CUDA_CHECK(cudaMemcpyAsync(args.get(), mapped, sizeof(SoloStepArgs),
+                                           cudaMemcpyDefault, ctx.stream.get()));
+                consumed.record_external(ctx.stream.get());
+            }
+            verify(full, nullptr);
+            verify(prefix, &args.get()->top_k);
+            models::hybrid_ops::verify_accept_tree_topk_dev(
+                prefix.ids.get(), prefix.vals.get(), stride, spec.get(), args.get(),
+                prefix.accept.get(), prefix.commit.get(), prefix.emitted.get(), ctx.stream.get());
+        });
+        graph.instantiate(ctx.stream.get());
+        for (int i = -2; i <= stride; ++i) {
+            if (fast && i != -2 && i != 0 && i != 1 && i != 20 && i != stride) continue;
+            SoloStepArgs a{};
+            a.top_k = i < 1 ? (i == -2 ? stride + 1 : i)
+                            : (i % 2 == 0 ? stride + 1 - i / 2 : (i + 1) / 2);
+            a.rng_seed = 42u + static_cast<uint64_t>(i + 2);
+            a.rng_counter = rounded ? ~uint64_t{3} : a.rng_seed * 17;
+            a.temperature = 0.85f;
+            a.top_p = rounded ? 0.95f : 1.0f;
+            a.min_p = rounded ? 0.01f : 0.0f;
+            a.softcap = rounded ? 30.0f : 0.0f;
+            std::memcpy(staged.data(), &a, sizeof(a));
+            if (!capture_input) {
+                CUDA_CHECK(cudaMemcpyAsync(args.get(), staged.data(), sizeof(a),
+                                           cudaMemcpyHostToDevice, ctx.stream.get()));
+                consumed.record(ctx.stream.get());
+            }
+            prefix.ids.poison(rounded ? 0x00 : 0xFF, ctx.stream.get());
+            prefix.vals.poison(rounded ? 0x7F : 0xFF, ctx.stream.get());
+            graph.launch(ctx.stream.get());
+            cuda::sync_stage(consumed);
+            std::memset(staged.data(), 0xFF, sizeof(a));
+            const int k = a.top_k >= 1 && a.top_k <= stride ? a.top_k : stride;
+            CUDA_CHECK(cudaMemcpy2DAsync(packed_ids.get(), sz(k) * sizeof(int32_t), full.ids.get(),
+                                         stride * sizeof(int32_t), sz(k) * sizeof(int32_t), m,
+                                         cudaMemcpyDeviceToDevice, ctx.stream.get()));
+            CUDA_CHECK(cudaMemcpy2DAsync(packed_vals.get(), sz(k) * sizeof(float), full.vals.get(),
+                                         stride * sizeof(float), sz(k) * sizeof(float), m,
+                                         cudaMemcpyDeviceToDevice, ctx.stream.get()));
+            head::verify_accept_tree_topk(
+                packed_ids.get(), packed_vals.get(), k, spec.get(),
+                {a.temperature, k, a.top_p, a.softcap, a.min_p}, a.rng_seed, a.rng_counter,
+                full.accept.get(), full.commit.get(), full.emitted.get(), ctx.stream.get());
+            ctx.sync();
+            const auto full_ids = full.ids.download();
+            const auto ids = prefix.ids.download();
+            const auto full_vals = full.vals.download();
+            const auto vals = prefix.vals.download();
+            SEPPIA_TEST_EQ(ids[0], 224);
+            SEPPIA_TEST_EQ(vals[0], rounded ? 28.0f : 28.0f * (1.0f + 0.5f / cols));
+            if (k > 1) SEPPIA_TEST_EQ(ids[1], 225);
+            for (int j = 0; j < k; ++j) {
+                SEPPIA_TEST_EQ(ids[sz(6, stride) + sz(j)], j);
+                SEPPIA_TEST_EQ(std::bit_cast<uint32_t>(vals[sz(6, stride) + sz(j)]), 0u);
+                SEPPIA_TEST_EQ(ids[sz(7, stride) + sz(j)], -1);
+                SEPPIA_TEST_EQ(vals[sz(7, stride) + sz(j)], -std::numeric_limits<float>::infinity());
+            }
+            for (int row = 0; row < m; ++row) {
+                for (int j = 0; j < stride; ++j) {
+                    const auto off = sz(row, stride) + sz(j);
+                    SEPPIA_TEST_EQ(ids[off], j < k ? full_ids[off] : (rounded ? 0 : -1));
+                    const uint32_t bits = std::bit_cast<uint32_t>(full_vals[off]);
+                    const uint32_t tail = rounded ? 0x7F7F7F7Fu : 0xFFFFFFFFu;
+                    SEPPIA_TEST_EQ(std::bit_cast<uint32_t>(vals[off]), j < k ? bits : tail);
+                }
+            }
+            const auto ref = full.accept.download()[0];
+            const auto actual = prefix.accept.download()[0];
+            const auto a_path = full.commit.download()[0];
+            const auto b_path = prefix.commit.download()[0];
+            const auto a_tokens = full.emitted.download();
+            const auto b_tokens = prefix.emitted.download();
+            SEPPIA_TEST_EQ(actual.accepted, ref.accepted);
+            SEPPIA_TEST_EQ(actual.next, ref.next);
+            SEPPIA_TEST_EQ(b_path.count, a_path.count);
+            SEPPIA_TEST_EQ(b_path.count, actual.accepted + 1);
+            if (k == 1) SEPPIA_TEST_EQ(actual.accepted, 5);
+            for (int j = 0; j < b_path.count; ++j) {
+                SEPPIA_TEST_EQ(b_path.path[j], a_path.path[j]);
+                SEPPIA_TEST_EQ(b_tokens[sz(j)], a_tokens[sz(j)]);
+            }
+            const auto before = full.stats.download()[0];
+            const auto after = prefix.stats.download()[0];
+            SEPPIA_TEST_CHECK(after.surv3_rows <= before.surv3_rows);
+            SEPPIA_TEST_CHECK(after.surv4_rows <= before.surv4_rows);
+            reduced |= after.surv4_rows < before.surv4_rows;
+        }
+    }
+    SEPPIA_TEST_CHECK(reduced);
+    std::printf("PASS active_topk_graph K=1..64, invalid limits, ties, NaN, RNG and commits\n");
 }
 
 bool test_argmax(const GpuContext& ctx, Rng& rng) {
@@ -1451,7 +1610,7 @@ bool test_verify_coupled_slots_tree(GpuContext& ctx) {
     return ok;
 }
 
-bool test_sample_slots_fast_65k_graph(const GpuContext& ctx) {
+bool test_sample_slots_fast_65k_graph(const GpuContext& ctx, bool fast) {
     constexpr int k_slots = 4;
     constexpr int k_v = 65536;
     std::vector<float> h_logits(static_cast<std::size_t>(k_slots) * k_v, -5.0f);
@@ -1492,7 +1651,8 @@ bool test_sample_slots_fast_65k_graph(const GpuContext& ctx) {
 
     bool ok = true;
     int32_t ref_tok1 = -1;
-    for (int r = 0; r < 3; ++r) {
+    const int reps = fast ? 1 : 3;
+    for (int r = 0; r < reps; ++r) {
         graph.launch(ctx.stream.get());
         ctx.sync();
         const auto tok = d_tok.download();
@@ -1550,7 +1710,7 @@ bool test_v26_all_zero_bitmask_and_padded_vocab_poison(const GpuContext& ctx) {
                      hws.view(), ctx.stream.get());
         ctx.sync();
         const int32_t got = d_out.download()[0];
-        ok &= (got >= 0 && got < k_v);
+        ok &= (got == -1);
     }
     std::printf("%s v26_all_zero_bitmask_and_padded_vocab_poison\n", ok ? "PASS" : "FAIL");
     return ok;
@@ -1781,6 +1941,269 @@ bool test_verify_accept_64_rows_and_tree(GpuContext& ctx) {
     return ok;
 }
 
+bool test_wave_r6a_extreme_temp_and_all_neg_inf(GpuContext& ctx, bool fast) {
+    bool ok = true;
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const std::vector<float> tiny_temps =
+        fast ? std::vector<float>{1e-9f, std::numeric_limits<float>::denorm_min()}
+             : std::vector<float>{1e-9f, 1e-38f, 1e-40f, std::numeric_limits<float>::denorm_min()};
+
+    for (int vocab : (fast ? std::vector<int>{256} : std::vector<int>{256, 65536})) {
+        HeadWs hws(2);
+        std::vector<float> h_logits(static_cast<std::size_t>(vocab), -2.0f);
+        h_logits[17] = 5.0f;
+        h_logits[42] = 5.0f;
+        h_logits[100] = 4.9999f;
+        DeviceArray<float> d_logits(h_logits);
+        DeviceArray<int32_t> d_out(1);
+        DeviceArray<float> d_probs(static_cast<std::size_t>(vocab));
+
+        std::vector<kernels::SlotInput> h_slot{
+            {.slot_id = 0, .token_id = 1, .seq_tokens = 1, .draft_tokens = 0, .offset_rows = 0}};
+        DeviceArray<kernels::SlotInput> d_slot(h_slot);
+        DeviceArray<kernels::SlotError> d_err(1);
+
+        for (float temp : tiny_temps) {
+            head::SamplerRng rng{12345ULL, 7ULL};
+            head::SamplingParams sp{temp, 8, 0.9f, 0.0f, 0.05f};
+            head::sample(d_logits.get(), 1, vocab, vocab, sp, rng, d_out.get(), hws.view(),
+                         ctx.stream.get());
+            head::sampling_probs(d_logits.get(), 1, vocab, vocab, sp, d_probs.get(), hws.view(),
+                                 ctx.stream.get());
+            std::vector<head::SlotSampling> h_ss(1);
+            h_ss[0].params = sp;
+            h_ss[0].rng_seed = 777ULL;
+            h_ss[0].rng_counter = 3ULL;
+            DeviceArray<head::SlotSampling> d_ss(h_ss);
+            DeviceArray<int32_t> d_slot_out(1), d_slot_acc(1);
+            head::sample_slots(d_logits.get(), 1, vocab, vocab, d_slot.get(), d_ss.get(), nullptr,
+                               0, d_slot_out.get(), d_slot_acc.get(), d_err.get(), hws.view(),
+                               ctx.stream.get());
+            ctx.sync();
+            ok &= (d_out.download()[0] == 17);
+            ok &= (d_slot_out.download()[0] == 17);
+            ok &= (d_err.download()[0] == kernels::SlotError::none);
+            const auto probs = d_probs.download();
+            double sum = 0.0;
+            for (float p : probs) {
+                ok &= (std::isfinite(p) && p >= 0.0f);
+                sum += p;
+            }
+            ok &= (std::abs(sum - 1.0) < 1e-3);
+        }
+
+        std::vector<float> h_ninf(static_cast<std::size_t>(vocab), ninf);
+        DeviceArray<float> d_ninf(h_ninf);
+        DeviceArray<int32_t> d_arg(1), d_smp(1), d_sl(1);
+        head::SamplerRng rng{555ULL, 0ULL};
+        head::argmax(d_ninf.get(), 1, vocab, vocab, d_arg.get(), hws.view(), ctx.stream.get());
+        head::sample(d_ninf.get(), 1, vocab, vocab, {0.8f, 0, 1.0f, 0.0f}, rng, d_smp.get(),
+                     hws.view(), ctx.stream.get());
+        std::vector<head::SlotSampling> h_ss(1);
+        h_ss[0].params = {0.8f, 0, 1.0f, 0.0f};
+        h_ss[0].rng_seed = 999ULL;
+        DeviceArray<head::SlotSampling> d_ss(h_ss);
+        DeviceArray<int32_t> d_sl_acc(1);
+        head::sample_slots(d_ninf.get(), 1, vocab, vocab, d_slot.get(), d_ss.get(), nullptr, 0,
+                           d_sl.get(), d_sl_acc.get(), d_err.get(), hws.view(), ctx.stream.get());
+        ctx.sync();
+        ok &= (d_arg.download()[0] == -1);
+        ok &= (d_smp.download()[0] == -1);
+        ok &= (d_sl.download()[0] == -1);
+
+        for (head::SamplingParams sp : {head::SamplingParams{0.8f, 0, 1.0f, 0.0f},
+                                        head::SamplingParams{0.8f, 16, 0.9f, 0.0f, 0.05f}}) {
+            d_probs.poison_nan(ctx.stream.get());
+            head::sampling_probs(d_ninf.get(), 1, vocab, vocab, sp, d_probs.get(), hws.view(),
+                                 ctx.stream.get());
+            ctx.sync();
+            for (float p : d_probs.download()) ok &= (p == 0.0f);
+        }
+    }
+
+    {
+        constexpr int k_top = 8;
+        std::vector<int32_t> ids{17, 42, 5, 9, 11, 13, 19, 23};
+        std::vector<float> vals_tie{5.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f, 0.0f, -1.0f};
+        std::vector<float> vals_ninf(k_top, ninf);
+        DeviceArray<int32_t> d_ids(ids), d_out(1);
+        DeviceArray<float> d_vtie(vals_tie), d_vninf(vals_ninf);
+        for (float temp : tiny_temps) {
+            head::SamplerRng sr{42ULL, 1ULL};
+            head::sample_topk(d_ids.get(), d_vtie.get(), 1, k_top, {temp, k_top, 0.9f, 0.0f}, sr,
+                              d_out.get(), ctx.stream.get());
+            ctx.sync();
+            ok &= (d_out.download()[0] == 17);
+        }
+        head::SamplerRng sr_ninf{42ULL, 1ULL};
+        head::sample_topk(d_ids.get(), d_vninf.get(), 1, k_top, {0.8f, k_top, 0.9f, 0.0f}, sr_ninf,
+                          d_out.get(), ctx.stream.get());
+        ctx.sync();
+        ok &= (d_out.download()[0] == -1);
+
+        constexpr int k_v = 256;
+        HeadWs hws(4);
+        VerifyWs vws(4, k_v);
+        std::vector<float> h_vl(static_cast<std::size_t>(2 * k_v), -5.0f);
+        h_vl[17] = 5.0f;
+        h_vl[42] = 5.0f;
+        h_vl[k_v + 17] = 5.0f;
+        h_vl[k_v + 42] = 5.0f;
+        DeviceArray<float> d_vl(h_vl);
+        DeviceArray<int32_t> d_draft(std::vector<int32_t>{17}), d_cnt(std::vector<int32_t>{1});
+        DeviceArray<head::AcceptResult> d_ar(1);
+        draft::Proposal prop{};
+        prop.mode = draft::Mode::greedy_only;
+        prop.tokens_dev = d_draft.get();
+        prop.count_dev = d_cnt.get();
+        prop.max_tokens = 1;
+        for (float temp : tiny_temps) {
+            head::SamplerRng sr{101ULL, 0ULL};
+            head::verify_accept(d_vl.get(), 2, k_v, k_v, prop, {temp, 8, 0.9f, 0.0f}, sr,
+                                vws.view(), d_ar.get(), hws.view(), ctx.stream.get());
+            ctx.sync();
+            const auto ar = d_ar.download()[0];
+            ok &= (ar.accepted == 1 && ar.next == 17);
+        }
+    }
+
+    std::printf("%s wave_r6a_extreme_temp_and_all_neg_inf\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool test_lm_head_vocab_strip_rows256(const GpuContext& ctx, Rng& rng, bool fast) {
+    const int rows = fast ? 136 : 256;
+    const int vocab_strip_test = fast ? (16384 + 128) : (16384 + 257);
+    constexpr int k_hidden = 256;
+    constexpr std::size_t k_blas_ws_bytes = std::size_t{4} << 20;
+
+    std::vector<__nv_bfloat16> h_x(sz(rows, k_hidden));
+    std::vector<__nv_bfloat16> h_w(sz(vocab_strip_test, k_hidden));
+    for (auto& v : h_x) v = __float2bfloat16_rn(static_cast<float>(0.35 * rng.normal()));
+    for (auto& v : h_w) v = __float2bfloat16_rn(static_cast<float>(0.25 * rng.normal()));
+
+    DeviceArray<__nv_bfloat16> d_x(h_x), d_w_bf16(h_w);
+    DeviceArray<uint8_t> d_w_fp8(sz(vocab_strip_test, k_hidden));
+    DeviceArray<float> d_sc_fp8(vocab_strip_test);
+    kernels::dense::quantize_fp8_rows(d_w_bf16.get(), vocab_strip_test, k_hidden, d_w_fp8.get(),
+                                      d_sc_fp8.get(), ctx.stream.get());
+
+    DeviceArray<uint8_t> d_w_q8(sz(vocab_strip_test, k_hidden / 32) * 34u);
+    kernels::dense::pack_bf16_to_q8_0(d_w_bf16.get(), vocab_strip_test, k_hidden, d_w_q8.get(),
+                                      ctx.stream.get());
+
+    DeviceArray<uint8_t> d_w_i8(fast ? 0 : sz(vocab_strip_test, k_hidden));
+    DeviceArray<float> d_sc_i8(fast ? 0 : sz(vocab_strip_test));
+    DeviceArray<uint8_t> d_w_q4_s8tc(
+        fast ? 0
+             : kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q4_0, vocab_strip_test,
+                                                 k_hidden));
+    DeviceArray<int32_t> d_row_map(fast ? 0 : sz(vocab_strip_test));
+    if (!fast) {
+        kernels::dense::quantize_int8_rows(d_w_bf16.get(), vocab_strip_test, k_hidden,
+                                           d_w_i8.get(), d_sc_i8.get(), ctx.stream.get());
+
+        weights::Dense w_bf_desc{};
+        w_bf_desc.data = d_w_bf16.get();
+        w_bf_desc.rows = vocab_strip_test;
+        w_bf_desc.cols = k_hidden;
+        w_bf_desc.format = weights::DenseFormat::bf16;
+        kernels::dense::pack_dense_to_q4_0_s8tc_chunked(w_bf_desc, d_w_q4_s8tc.get(),
+                                                        ctx.stream.get());
+
+        std::vector<int32_t> h_row_map(sz(vocab_strip_test));
+        for (int r = 0; r < vocab_strip_test; ++r) {
+            h_row_map[sz(r)] = vocab_strip_test - 1 - r;
+        }
+        d_row_map.upload(h_row_map);
+    }
+    ctx.sync();
+
+    struct HeadStripCase {
+        const char* name;
+        weights::Dense w;
+    };
+    std::vector<HeadStripCase> cases{
+        {"fp8",
+         {.data = d_w_fp8.get(),
+          .scales = d_sc_fp8.get(),
+          .rows = vocab_strip_test,
+          .cols = k_hidden,
+          .format = weights::DenseFormat::fp8}},
+        {"q8_0",
+         {.data = d_w_q8.get(),
+          .rows = vocab_strip_test,
+          .cols = k_hidden,
+          .format = weights::DenseFormat::q8_0}},
+    };
+    if (!fast) {
+        cases.push_back({"int8",
+                         {.data = d_w_i8.get(),
+                          .scales = d_sc_i8.get(),
+                          .rows = vocab_strip_test,
+                          .cols = k_hidden,
+                          .format = weights::DenseFormat::int8}});
+        cases.push_back({"q4_0_s8tc",
+                         {.data = d_w_q4_s8tc.get(),
+                          .rows = vocab_strip_test,
+                          .cols = k_hidden,
+                          .format = weights::DenseFormat::q4_0,
+                          .layout = weights::DenseLayout::s8tc_16x32}});
+        cases.push_back({"int8_row_map",
+                         {.data = d_w_i8.get(),
+                          .scales = d_sc_i8.get(),
+                          .row_map = d_row_map.get(),
+                          .rows = vocab_strip_test,
+                          .cols = k_hidden,
+                          .format = weights::DenseFormat::int8}});
+    }
+
+    const std::size_t full_dequant_bytes =
+        sz(vocab_strip_test, k_hidden) * sizeof(__nv_bfloat16);
+    const std::size_t max_strip_scratch_bytes =
+        sz(16384, k_hidden) * sizeof(__nv_bfloat16) + k_blas_ws_bytes + 4096u;
+    DeviceArray<__nv_bfloat16> d_ref_w(sz(vocab_strip_test, k_hidden));
+    DeviceArray<float> d_got(sz(rows, vocab_strip_test));
+    DeviceArray<float> d_ref(sz(rows, vocab_strip_test));
+    DeviceArray<uint8_t> d_blas_ws(k_blas_ws_bytes);
+
+    bool ok = true;
+    for (const HeadStripCase& tc : cases) {
+        const nn::HeadPath path = nn::pick_head_path(
+            tc.w, rows, ctx.facts, ctx.paths, kernels::blas::supports_mxfp8_gemm());
+        SEPPIA_TEST_EQ(path, nn::HeadPath::bf16_dequant);
+
+        const nn::LmHead head{tc.w, &ctx.facts, &ctx.paths, k_blas_ws_bytes};
+        nn::Ctx mc = nn::Ctx::measure();
+        head.forward(mc, {nullptr, rows, k_hidden}, {nullptr, rows, vocab_strip_test});
+        SEPPIA_TEST_CHECK(mc.total_bytes() < full_dequant_bytes + k_blas_ws_bytes);
+        SEPPIA_TEST_CHECK(mc.total_bytes() <= max_strip_scratch_bytes);
+
+        cuda::Arena scratch(mc.total_bytes());
+        nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), ctx.stream.get());
+        head.forward(c, {d_x.get(), rows, k_hidden},
+                     {d_got.get(), rows, vocab_strip_test});
+
+        kernels::dense::dequant_rows(tc.w, d_ref_w.get(), ctx.stream.get());
+        kernels::blas::bf16_gemm(d_x.get(), k_hidden, d_ref_w.get(), k_hidden, d_ref.get(),
+                                 vocab_strip_test, true, rows, vocab_strip_test, k_hidden,
+                                 d_blas_ws.get(), d_blas_ws.bytes(), ctx.stream.get(),
+                                 ctx.paths.prefill_gemm, ctx.facts.sms);
+        ctx.sync();
+
+        const auto got = d_got.download();
+        const auto ref = d_ref.download();
+        std::vector<double> ref_f64(ref.size());
+        for (std::size_t i = 0; i < ref.size(); ++i) ref_f64[i] = static_cast<double>(ref[i]);
+        const double err = rel_l2(got, ref_f64);
+        const bool pass = err < 1e-4;
+        std::printf("%s lm_head_vocab_strip_rows256 [%s]: scratch=%zu B rel_l2=%.2e\n",
+                    pass ? "PASS" : "FAIL", tc.name, mc.total_bytes(), err);
+        ok &= pass;
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1793,6 +2216,7 @@ int main(int argc, char** argv) {
         GpuContext ctx;
         Rng rng(2026);
         bool ok = true;
+        test_active_topk_graph(ctx, fast);
         ok &= test_argmax(ctx, rng);
         ok &= test_probs_and_softcap(ctx, rng);
         ok &= test_sample_seed_and_uniform(ctx, rng);
@@ -1807,9 +2231,11 @@ int main(int argc, char** argv) {
         ok &= test_sample_slots_and_verify_coupled(ctx);
         ok &= test_verify_coupled_argmax_and_topk_slots(ctx);
         ok &= test_verify_coupled_slots_tree(ctx);
-        ok &= test_sample_slots_fast_65k_graph(ctx);
+        ok &= test_sample_slots_fast_65k_graph(ctx, fast);
         ok &= test_v26_all_zero_bitmask_and_padded_vocab_poison(ctx);
         ok &= test_verify_accept_64_rows_and_tree(ctx);
+        ok &= test_wave_r6a_extreme_temp_and_all_neg_inf(ctx, fast);
+        ok &= test_lm_head_vocab_strip_rows256(ctx, rng, fast);
         SEPPIA_TEST_CHECK(ok);
     });
 }

@@ -22,9 +22,27 @@ class PackFile;
 namespace seppia::checkpoint {
 
 bool is_gguf_file(const std::filesystem::path& path);
+bool is_mmproj_gguf(std::string_view lower_filename) noexcept;
 bool is_mtp_sidecar_gguf(std::string_view lower_filename) noexcept;
+bool is_sidecar_gguf(std::string_view lower_filename) noexcept;
+bool is_sidecar_drafter_entry(std::string_view lower_filename, bool is_file) noexcept;
 bool is_checkpoint_file(const std::filesystem::path& path) noexcept;
+int sidecar_quant_rank(const std::filesystem::path& path) noexcept;
 std::filesystem::path resolve_model_path(const std::filesystem::path& path);
+std::filesystem::path try_resolve_model_path(const std::filesystem::path& path);
+
+struct SidecarSearchDirs {
+    std::filesystem::path primary_dir;
+    std::filesystem::path parent_dir;
+    std::filesystem::path model_file;
+};
+
+SidecarSearchDirs sidecar_search_dirs(const std::filesystem::path& model_path);
+
+std::vector<std::filesystem::path> discover_sidecar_ggufs(
+    const std::filesystem::path& model_path,
+    bool (*matcher)(std::string_view lower_filename) noexcept,
+    bool search_parent = true);
 
 struct PrimaryGguf {
     std::unique_ptr<pack::PackFile> pack;
@@ -47,12 +65,16 @@ PrimaryGguf open_primary_gguf(const std::filesystem::path& resolved);
 std::optional<std::string> read_optional_meta_text(const std::filesystem::path& resolved,
                                                    std::string_view filename);
 
+std::optional<std::filesystem::path> find_meta_file(const std::filesystem::path& resolved,
+                                                    std::string_view filename);
+
 struct FingerprintSources {
     std::vector<std::filesystem::path> files;
     std::vector<std::array<uint8_t, 32>> pack_ids;
 };
 
-FingerprintSources collect_fingerprint_sources(const std::filesystem::path& model_path);
+FingerprintSources collect_fingerprint_sources(const std::filesystem::path& model_path,
+                                               bool allow_partial_trailing = false);
 
 struct TensorInfo {
     std::string name;
@@ -65,6 +87,8 @@ struct TensorInfo {
     std::filesystem::path file_path;
     const os::MappedFile* mapped = nullptr;
     bool external = false;
+
+    std::size_t numel() const;
 };
 
 struct BundleOptions {
@@ -73,6 +97,7 @@ struct BundleOptions {
 
 class Bundle {
   public:
+    Bundle() noexcept;
     explicit Bundle(const std::filesystem::path& path);
     Bundle(const std::filesystem::path& path, const std::filesystem::path& extra_path);
     Bundle(const std::filesystem::path& path, std::span<const std::filesystem::path> extra_paths,
@@ -86,6 +111,7 @@ class Bundle {
     weights::Container container() const noexcept { return container_; }
     const std::filesystem::path& path() const noexcept { return path_; }
     std::size_t size() const noexcept { return tensors_.size(); }
+    std::span<const TensorInfo> tensors() const noexcept { return tensors_; }
     std::vector<std::string_view> names() const;
 
     const TensorInfo* find(std::string_view name) const noexcept;

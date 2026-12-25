@@ -108,6 +108,7 @@ class StrictKvFuzzRuntime final : public models::ModelRuntime {
     const weights::Policy& resolved_policy() const noexcept override { return policy_; }
     uint64_t model_hash() const noexcept override { return 0xA3F02200ULL; }
     std::string_view family_name() const noexcept override { return "strict_kv_fuzz"; }
+    std::string_view default_model_id() const noexcept override { return "strict-kv-fuzz"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return spec_.max_kv_pages * spec_.page_tokens; }
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
@@ -125,6 +126,12 @@ class StrictKvFuzzRuntime final : public models::ModelRuntime {
         std::lock_guard lk(mu_);
         return spec_;
     }
+    void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
+    void reset_slot(int32_t) override {}
+    void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}
+    void copy_slot(models::SlotRef, models::SlotRef) override {}
+    void clear_caches() override {}
+    models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
 
     void init_batch_pool(const models::PoolConfig& cfg) override {
         std::lock_guard lk(mu_);
@@ -185,14 +192,14 @@ class StrictKvFuzzRuntime final : public models::ModelRuntime {
     }
 
     std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<models::SlotRef>,
-                           void*, std::size_t, std::size_t, Stream) override {
+                           void*, std::size_t, std::size_t, Stream) {
         std::lock_guard lk(mu_);
         check_pages_locked(page_ids);
         return page_ids.size() * 64;
     }
 
     void unpack_pages(std::span<const int32_t> page_ids, std::optional<models::SlotRef>,
-                      const void*, std::size_t, std::size_t, Stream) override {
+                      const void*, std::size_t, std::size_t, Stream) {
         std::lock_guard lk(mu_);
         check_pages_locked(page_ids);
     }
@@ -333,7 +340,7 @@ engine::LoopHostOps make_mock_host_ops(tier::Store& store,
     };
     ops.restore_pages = [&store, transient_restore_fail_budget](
                             uint64_t store_id, std::span<const int32_t> page_ids,
-                            std::optional<models::SlotRef>) -> bool {
+                            std::optional<models::SlotRef>, CancelToken) -> bool {
         if (transient_restore_fail_budget != nullptr) {
             int rem = transient_restore_fail_budget->load(std::memory_order_acquire);
             while (rem > 0) {
@@ -419,8 +426,8 @@ void test_transient_restore_refusal_preserves_parked_entry(AuditReport& rep) {
     auto base_restore = std::move(ops.restore_pages);
     ops.restore_pages = [base_restore = std::move(base_restore), &cancel_after_refusal](
                             uint64_t store_id, std::span<const int32_t> page_ids,
-                            std::optional<models::SlotRef> ref) -> bool {
-        const bool ok = base_restore(store_id, page_ids, ref);
+                            std::optional<models::SlotRef> ref, CancelToken cancel) -> bool {
+        const bool ok = base_restore(store_id, page_ids, ref, cancel);
         if (!ok) cancel_after_refusal.store(uint8_t{1}, std::memory_order_release);
         return ok;
     };

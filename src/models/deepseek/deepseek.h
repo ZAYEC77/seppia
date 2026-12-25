@@ -47,7 +47,9 @@ class DeepSeekRuntime final : public ModelRuntime {
     kv::Format kv_format() const noexcept override { return kv_format_; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
     bool has_vision() const noexcept override { return vision_ != nullptr && vision_->loaded(); }
-    image::GridSpec vision_grid() const noexcept override { return k_vision_grid; }
+    image::GridSpec vision_grid() const noexcept override { return schedule_.vision.grid; }
+    std::size_t vision_encode_scratch_bytes(
+        std::span<const PromptImage> images) const override;
     bool has_drafter() const noexcept override { return bound_drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override {
         return cfg_.model.has_mtp && weights_ != nullptr && weights_->has_dspark_weights;
@@ -60,9 +62,14 @@ class DeepSeekRuntime final : public ModelRuntime {
                                                         const draft::Settings& settings,
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override { bound_drafter_ = drafter; }
-    std::size_t finalize_reserve_bytes() const noexcept override;
     BatchSpec batch_spec() const noexcept override;
+    std::vector<gpu::Backing> working_arenas() const override {
+        return arena_backings(state_->scratch);
+    }
     void init_batch_pool(const PoolConfig& cfg) override;
+    void warm_batch_graphs(std::span<const int> slot_buckets,
+                           std::span<const int> verify_row_buckets,
+                           std::size_t vram_floor_bytes = 0) override;
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
@@ -71,6 +78,11 @@ class DeepSeekRuntime final : public ModelRuntime {
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
+    SlotSampleResult sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                       int64_t logits_stride_elems, int row_idx,
+                                       const SlotSampling& sampling,
+                                       const uint32_t* bitmask_host = nullptr,
+                                       int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
@@ -89,19 +101,31 @@ class DeepSeekRuntime final : public ModelRuntime {
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
 
+    bool can_sleep_to_ram() const noexcept override { return weights_ != nullptr; }
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
+    std::size_t graph_cache_size() const noexcept {  // dead-wiring-ok: test-hook
+        return state_ ? state_->graphs.entries.size() : 0;
+    }
 
   private:
+    struct EncodedImageSlice {
+        int begin_pos = 0;
+        int end_pos = 0;
+        cuda::DeviceBuffer emb;
+    };
+
     const float* run_step_impl(int m, bool allow_graph, bool record_verify_history = false);
     PrefillResult prefill_layer_major(const PrefillRequest& req,
-                                      const std::vector<cuda::DeviceBuffer>& img_embs);
-    GraphKey make_graph_key(int m, bool record_taps, int island = -1) const noexcept;
+                                      const std::vector<EncodedImageSlice>& img_embs);
+    GraphKey make_graph_key(int m, bool record_taps, bool record_verify_history,
+                            int island = -1) const noexcept;
     void reserve_state_engram_stages();
     void ensure_state();
     std::size_t estimate_state_non_kv_bytes(int ctx_tokens) const noexcept;
+    void ensure_spec_buffers();
 
     RuntimeConfig cfg_{};
     edit::Plan edit_plan_{};
@@ -123,6 +147,20 @@ class DeepSeekRuntime final : public ModelRuntime {
     cuda::DeviceBuffer sampler_ws_dev_;
     cuda::DeviceBuffer sampler_cnt_dev_;
     models::Sampler batch_sampler_;
+    cuda::Arena spec_buf_dev_;
+    cuda::PinnedHost spec_buf_host_;
+    std::vector<std::byte> spec_buf_pageable_;
+    PenaltyBuf penalty_buf_{};
+    BitmaskBuf bitmask_buf_{};
+    float* spec_logits_scratch_dev_ = nullptr;
+    float* spec_verify_probs_dev_ = nullptr;
+    float* spec_verify_resid_dev_ = nullptr;
+    int32_t* spec_draft_tokens_dev_ = nullptr;
+    kernels::head::AcceptResult* spec_accept_dev_ = nullptr;
+    kernels::head::AcceptResult* spec_accept_host_ = nullptr;
+    int32_t* spec_draft_tokens_host_ = nullptr;
+    int32_t* spec_draft_count_host_ = nullptr;
+    int32_t* spec_out_token_host_ = nullptr;
     int mapped_kv_pages_ = 0;
     int checkpoint_slots_ = 1;
     int device_index_ = 0;

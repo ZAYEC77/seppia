@@ -1,20 +1,20 @@
 #include "models/common/sampler.h"
 
 #include "core/perf.h"
+#include "kernels/head/pruned_unembed.h"
+#include "models/common/footprint.h"
 #include "models/common/logprob_math.h"
+#include "models/common/model.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 
 namespace seppia::models {
 namespace {
 
 constexpr std::size_t k_align = 256;
-
-constexpr bool wants_logprobs(const SlotSampling& s) noexcept {
-    return s.want_logprobs || s.logprobs_top_k > 0;
-}
 
 struct BumpCalc {
     std::size_t bytes = 0;
@@ -27,7 +27,124 @@ struct BumpCalc {
     }
 };
 
+template <class Fn>
+void prepare_slots(ModelRuntime& runtime, int first_slot, int slots, int rows, Fn&& dispatch) {
+    const auto spec = runtime.batch_spec();
+    if (first_slot < 0 || first_slot >= spec.max_slots ||
+        slots < 1 || slots > std::min(spec.max_slots - first_slot, k_max_active_slots) ||
+        rows < slots || rows > k_max_spec_verify_rows || spec.page_tokens < 1) {
+        throw std::invalid_argument("invalid preparation batch");
+    }
+    std::vector<SlotInput> inputs(slots);
+    std::vector<int32_t> pages(rows);
+    std::iota(pages.begin(), pages.end(), 0);
+    const auto clear = [&] {
+        cuda::sync_setup(runtime.stream());
+        for (int i = 0; i < slots; ++i) {
+            runtime.reset_slot(first_slot + i);
+            runtime.set_slot_pages(first_slot + i, {});
+        }
+        cuda::sync_setup(runtime.stream());
+    };
+    try {
+        int offset = 0;
+        int page = 0;
+        for (int i = 0; i < slots; ++i) {
+            const int count = rows / slots + (i < rows % slots);
+            const int need = math::ceil_div(count, spec.page_tokens);
+            if (page + need > spec.mapped_kv_pages) {
+                throw std::logic_error("preparation batch exceeds mapped KV pages");
+            }
+            runtime.reset_slot(first_slot + i);
+            runtime.set_slot_pages(first_slot + i, std::span(pages).subspan(page, need));
+            inputs[i] = {.slot_id = first_slot + i, .draft_tokens = count - 1, .offset_rows = offset};
+            offset += count;
+            page += need;
+        }
+        dispatch(inputs);
+    } catch (...) {
+        clear();
+        throw;
+    }
+    clear();
+}
+
 }  // namespace
+
+void prepare_solo(ModelRuntime& runtime, int rows,
+                  const std::function<void(std::span<const int32_t>)>& dispatch) {
+    prepare_slots(runtime, 0, 1, rows, [&](const auto&) {
+        const std::vector<int32_t> tokens(rows);
+        dispatch(tokens);
+    });
+}
+
+void prepare_batch(ModelRuntime& runtime, WarmBatch batch) {
+    const auto [slots, rows, head, record_taps, use_tree, allow_graph, first_slot] = batch;
+    prepare_slots(runtime, first_slot, slots, rows, [&](std::span<const SlotInput> inputs) {
+        const bool masked = head == WarmHead::masked;
+        const int stride = masked ? math::ceil_div(runtime.vocab_size(), 32) : 0;
+        std::vector<uint32_t> masks(checked::mul(slots, stride), ~uint32_t{0});
+        std::vector<kernels::TreeSpec> trees(use_tree ? slots : 0);
+        std::vector<SlotSampling> sampling(slots);
+        const std::vector<int32_t> drafts(rows - slots);
+        for (int i = 0; i < slots; ++i) {
+            if (use_tree) trees[i] = kernels::make_linear_tree_spec(1 + inputs[i].draft_tokens);
+            if (head == WarmHead::greedy || masked) sampling[i].params.temperature = 0.0f;
+            if (head == WarmHead::topk) sampling[i].params.top_k = kernels::head::pruned::k_max_top_k;
+            sampling[i].has_bitmask = masked;
+        }
+        const auto result = runtime.step_batch({
+            .bucket_slots = slots,
+            .verify_bucket_rows = rows > slots ? rows : 0,
+            .active_slots = slots,
+            .total_rows = rows,
+            .slots = inputs,
+            .sampling = sampling,
+            .draft_token_ids = drafts,
+            .slot_trees = trees,
+            .bitmasks_host = masked ? masks.data() : nullptr,
+            .bitmask_stride_words = stride,
+            .record_taps = record_taps,
+            .allow_graph = allow_graph,
+        });
+        if (std::ranges::any_of(result.slot_errors, [](auto e) { return e != SlotError::none; })) {
+            throw std::runtime_error("invalid decode result during graph preparation");
+        }
+    });
+}
+
+void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool record_taps,
+                    int first_slot) {
+    WarmBatch batch{.slots = slots, .rows = slots, .first_slot = first_slot};
+    prepare_batch(runtime, batch);
+    batch.head = WarmHead::masked;
+    prepare_batch(runtime, batch);
+    if (fast_head) {
+        batch.head = WarmHead::dense;
+        prepare_batch(runtime, batch);
+        batch.head = WarmHead::topk;
+        prepare_batch(runtime, batch);
+    }
+    if (record_taps) {
+        batch.head = WarmHead::greedy;
+        batch.record_taps = true;
+        prepare_batch(runtime, batch);
+    }
+}
+
+void prepare_verify(ModelRuntime& runtime, int slots, int rows, bool fast_head, bool record_taps,
+                    bool use_tree) {
+    prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps});
+    if (fast_head) {
+        prepare_batch(runtime, {slots, rows, WarmHead::topk, record_taps});
+        prepare_batch(runtime, {slots, rows, WarmHead::dense, record_taps});
+    }
+    if (use_tree) {
+        prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps, true});
+        if (fast_head) prepare_batch(runtime, {slots, rows, WarmHead::topk, record_taps, true});
+    }
+}
 
 void LogitModifier::begin(const PenaltyBuf& buf, const Sampling& sampling,
                           std::span<const int32_t> prompt_ids, Stream stream) {
@@ -221,29 +338,19 @@ void apply_batch_bitmask(const BitmaskBuf& bm, float* logits_dev, int vocab,
 }
 
 std::size_t Sampler::per_slot_state_bytes(int vocab_size) noexcept {
-    if (vocab_size <= 0) return 0;
-    const std::size_t counts = math::align_up(static_cast<std::size_t>(vocab_size) * sizeof(uint32_t),
-                                              k_align);
-    const std::size_t bias = math::align_up(
-        static_cast<std::size_t>(k_max_logit_bias) * (sizeof(int32_t) + sizeof(float)), k_align);
-    const int bm_words = (vocab_size + 31) / 32;
-    const int bm_stride = math::align_up(bm_words, 64);
-    const std::size_t bm = math::align_up(static_cast<std::size_t>(bm_stride) * sizeof(uint32_t),
-                                          k_align);
-    return counts + bias + bm;
+    return sampler_per_slot_state_bytes(vocab_size);
 }
 
 std::size_t Sampler::per_verify_row_bytes(int vocab_size) noexcept {
-    if (vocab_size <= 0) return 0;
-    const auto wb = kernels::head::workspace_bytes(1);
-    return math::align_up(wb.scratch_bytes + sizeof(int32_t) * 2, k_align);
+    return sampler_per_verify_row_bytes(vocab_size);
 }
 
-void Sampler::init(int vocab_size, int max_slots, int max_rows, float default_softcap,
-                   int pruned_max_m, int pruned_max_k) {
+void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
+                   float default_softcap, int pruned_max_m, int pruned_max_k) {
     SEPPIA_CHECK(vocab_size > 0 && max_slots >= 1 && max_slots <= k_max_active_slots &&
                      max_rows >= max_slots && max_rows <= k_max_spec_verify_rows,
                  "models::Sampler::init: invalid dimensions");
+    SEPPIA_CHECK(stream != nullptr, "models::Sampler::init: explicit stream required");
     vocab_size_ = vocab_size;
     max_slots_ = max_slots;
     max_rows_ = max_rows;
@@ -308,8 +415,12 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, float default_so
     head_ws_.scratch_bytes = head_wb.scratch_bytes;
     head_ws_.counters = reinterpret_cast<uint32_t*>(dbase + off_hzero);
     head_ws_.counter_bytes = head_wb.counter_bytes;
+    CUDA_CHECK(cudaMemsetAsync(dev_slot_modifiers_, 0,
+                               static_cast<std::size_t>(k_max_active_slots) *
+                                   sizeof(kernels::head::SlotModifierDesc),
+                               stream));
     if (head_wb.counter_bytes > 0) {
-        CUDA_CHECK(cudaMemsetAsync(head_ws_.counters, 0, head_wb.counter_bytes, nullptr));
+        CUDA_CHECK(cudaMemsetAsync(head_ws_.counters, 0, head_wb.counter_bytes, stream));
     }
 
     BumpCalc host{};
@@ -335,14 +446,14 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, float default_so
                                          sizeof(uint32_t));
     const std::size_t hoff_ptok =
         host.add(static_cast<std::size_t>(k_penalty_chunk_tokens) * sizeof(int32_t));
-    const std::size_t hoff_bids =
-        host.add(static_cast<std::size_t>(k_max_logit_bias) * sizeof(int32_t));
-    const std::size_t hoff_bvals =
-        host.add(static_cast<std::size_t>(k_max_logit_bias) * sizeof(float));
+    const std::size_t hoff_bids = host.add(static_cast<std::size_t>(max_slots_) *
+                                           k_max_logit_bias * sizeof(int32_t));
+    const std::size_t hoff_bvals = host.add(static_cast<std::size_t>(max_slots_) *
+                                            k_max_logit_bias * sizeof(float));
 
     host_pinned_ = cuda::PinnedHost{};
     host_pageable_.clear();
-    auto pinned = cuda::try_pin(host.bytes, cuda::k_default_pin_headroom_bytes, nullptr,
+    auto pinned = cuda::try_pin(host.bytes, 0, nullptr,
                                 "slot_meta_pageable");
     if (pinned.has_value()) {
         host_pinned_ = std::move(*pinned);
@@ -368,9 +479,12 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, float default_so
     host_penalty_tokens_ = reinterpret_cast<int32_t*>(host_base_ + hoff_ptok);
     host_bias_ids_ = reinterpret_cast<int32_t*>(host_base_ + hoff_bids);
     host_bias_vals_ = reinterpret_cast<float*>(host_base_ + hoff_bvals);
+    std::fill_n(host_slot_modifiers_, k_max_active_slots, kernels::head::SlotModifierDesc{});
 
     slot_penalties_.assign(static_cast<std::size_t>(max_slots_), SlotPenalty{});
     host_logprobs_.clear();
+    logprob_row_pinned_ = cuda::PinnedHost{};
+    host_logprob_row_.clear();
 }
 
 void Sampler::reset_slot(int slot_id, Stream stream) {
@@ -422,19 +536,21 @@ void Sampler::set_slot_modifiers(int slot_id, const Sampling& sampling,
     sp.repeat_last_n = sampling.repeat_last_n;
 
     if (!sampling.logit_bias.empty()) {
+        const std::size_t off = static_cast<std::size_t>(slot_id) * k_max_logit_bias;
+        int32_t* const slot_host_ids = host_bias_ids_ + off;
+        float* const slot_host_vals = host_bias_vals_ + off;
         for (const auto& [id, bias] : sampling.logit_bias) {
             if (sp.num_biases >= k_max_logit_bias) break;
             if (id < 0 || id >= vocab_size_ || bias == 0.0f || !std::isfinite(bias)) continue;
-            host_bias_ids_[sp.num_biases] = id;
-            host_bias_vals_[sp.num_biases] = bias;
+            slot_host_ids[sp.num_biases] = id;
+            slot_host_vals[sp.num_biases] = bias;
             ++sp.num_biases;
         }
         if (sp.num_biases > 0) {
-            const std::size_t off = static_cast<std::size_t>(slot_id) * k_max_logit_bias;
-            CUDA_CHECK(cudaMemcpyAsync(dev_bias_ids_ + off, host_bias_ids_,
+            CUDA_CHECK(cudaMemcpyAsync(dev_bias_ids_ + off, slot_host_ids,
                                        static_cast<std::size_t>(sp.num_biases) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(dev_bias_vals_ + off, host_bias_vals_,
+            CUDA_CHECK(cudaMemcpyAsync(dev_bias_vals_ + off, slot_host_vals,
                                        static_cast<std::size_t>(sp.num_biases) * sizeof(float),
                                        cudaMemcpyHostToDevice, stream));
         }
@@ -477,6 +593,13 @@ bool Sampler::slot_has_modifiers(int slot_id) const noexcept {
     return slot_penalties_[static_cast<std::size_t>(slot_id)].active;
 }
 
+bool Sampler::slot_uses_modifiers(const BatchRequest& req, int slot_idx) const noexcept {
+    if (slot_idx < 0 || slot_idx >= req.active_slots) return false;
+    const SlotSampling& sampling = req.sampling[static_cast<std::size_t>(slot_idx)];
+    const int slot_id = req.slots[static_cast<std::size_t>(slot_idx)].slot_id;
+    return sampling.has_modifiers || slot_has_modifiers(slot_id);
+}
+
 SamplerGraphKey Sampler::select_graph_key(const BatchRequest& req, bool has_pruned,
                                           bool has_s8tc_q6k) const noexcept {
     SamplerGraphKey key{};
@@ -484,8 +607,7 @@ SamplerGraphKey Sampler::select_graph_key(const BatchRequest& req, bool has_prun
     int max_top_k = 0;
     for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
         const SlotSampling& sampling = req.sampling[static_cast<std::size_t>(slot_idx)];
-        const int slot_id = req.slots[static_cast<std::size_t>(slot_idx)].slot_id;
-        const bool has_slot_modifiers = sampling.has_modifiers || slot_has_modifiers(slot_id);
+        const bool has_slot_modifiers = slot_uses_modifiers(req, slot_idx);
         const bool slot_wants_lp = wants_logprobs(sampling);
         key.has_bitmask = key.has_bitmask || sampling.has_bitmask;
         key.has_modifiers = key.has_modifiers || has_slot_modifiers;
@@ -541,10 +663,10 @@ void Sampler::stage_request(const BatchRequest& req, Stream stream) {
                 host_slot_sampling_[slot_idx].params.softcap = default_softcap_;
             }
             const int slot_id = host_slot_inputs_[slot_idx].slot_id;
+            if (slot_uses_modifiers(req, slot_idx)) any_modifiers = true;
             if (slot_id >= 0 && slot_id < max_slots_) {
                 const auto& penalty = slot_penalties_[static_cast<std::size_t>(slot_id)];
                 if (penalty.active) {
-                    any_modifiers = true;
                     auto& mod_desc = host_slot_modifiers_[slot_idx];
                     mod_desc.has_penalties = penalty.has_penalties;
                     mod_desc.penalties = penalty.params;
@@ -736,7 +858,26 @@ BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
     host_logprobs_.clear();
     if (any_logprobs && logits_dev != nullptr && logits_stride_elems >= vocab_size_) {
         host_logprobs_.resize(static_cast<std::size_t>(req.active_slots));
-        host_logprob_row_.resize(static_cast<std::size_t>(vocab_size_));
+        const std::size_t row_bytes = static_cast<std::size_t>(vocab_size_) * sizeof(float);
+        float* lp_row_dst = nullptr;
+        if (logprob_row_pinned_.bytes() >= row_bytes) {
+            lp_row_dst = reinterpret_cast<float*>(logprob_row_pinned_.data());
+        } else if (host_logprob_row_.empty()) {
+            auto pinned = cuda::try_pin(row_bytes, 0, nullptr,
+                                        "logprob_row_pageable");
+            if (pinned.has_value()) {
+                logprob_row_pinned_ = std::move(*pinned);
+                lp_row_dst = reinterpret_cast<float*>(logprob_row_pinned_.data());
+            } else {
+                perf::state().note_engine("logprob_row_pageable",
+                                          "pinned staging budget exhausted; using pageable logprob buffer");
+                host_logprob_row_.resize(static_cast<std::size_t>(vocab_size_));
+                lp_row_dst = host_logprob_row_.data();
+            }
+        } else {
+            host_logprob_row_.resize(static_cast<std::size_t>(vocab_size_));
+            lp_row_dst = host_logprob_row_.data();
+        }
         for (int b = 0; b < req.active_slots; ++b) {
             const auto& s = req.sampling[static_cast<std::size_t>(b)];
             const int top_k = std::max(0, s.logprobs_top_k);
@@ -748,12 +889,11 @@ BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
             const int32_t tok = host_sampled_tokens_[slot.offset_rows];
             const float* row_dev =
                 logits_dev + static_cast<int64_t>(slot.offset_rows) * logits_stride_elems;
-            CUDA_CHECK(cudaMemcpyAsync(host_logprob_row_.data(), row_dev,
-                                       static_cast<std::size_t>(vocab_size_) * sizeof(float),
-                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpyAsync(lp_row_dst, row_dev, row_bytes, cudaMemcpyDeviceToHost,
+                                       stream));
             cuda::sync_download(stream);
             host_logprobs_[static_cast<std::size_t>(b)] = compute_token_logprob(
-                host_logprob_row_.data(), vocab_size_, std::span<const int32_t>(&tok, 1), top_k);
+                lp_row_dst, vocab_size_, std::span<const int32_t>(&tok, 1), top_k);
         }
     }
 
@@ -817,7 +957,7 @@ SlotSampleResult Sampler::sample_single_logits(int slot_id, const float* logits_
     req.bitmask_stride_words = bitmask_stride_words;
     stage_request(req, stream);
     emit_apply_and_sample(dev_single_logits_scratch_, vocab_size_, req, stream,
-                          slot_has_modifiers(slot_id));
+                          sampling.has_modifiers && slot_has_modifiers(slot_id));
     const BatchResult br =
         download_and_commit(req, stream, dev_single_logits_scratch_, vocab_size_);
 

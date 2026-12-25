@@ -49,11 +49,14 @@ static_assert(GqaSparseGroupedSmem<true>::k_buf_bytes == 4096 * sizeof(uint32_t)
 static_assert(GqaSparseGroupedSmem<false>::k_tile_bytes == k_pf_nw * 2 * k_gqa_d * sizeof(float));
 static_assert(GqaSparseGroupedSmem<false>::k_ulist_bytes ==
               k_pf_nw * k_qsa_grouped_max_top_blocks * sizeof(uint32_t));
+static_assert(GqaSparseGroupedSmem<false>::k_bkt_bytes >= 16 * sizeof(uint32_t));
 
 inline constexpr int k_pf_u8_nw = 8;
 inline constexpr int k_pf_u8_nt = k_pf_u8_nw * 32;
 inline constexpr int k_pf_u8_kv_tile = 64;
 inline constexpr int k_pf_u8_max_bm_blocks = 65536;
+inline constexpr int k_pf_u8_htbl_slots = 8192;
+inline constexpr int k_pf_u8_htbl_bytes = k_pf_u8_htbl_slots * 4;
 inline constexpr int k_pf_u8_max_unique = 4096;
 
 template <bool IsSeal>
@@ -72,6 +75,7 @@ struct GqaSparseGroupedU8Smem {
 static_assert(GqaSparseGroupedU8Smem<false>::k_bytes <= 86016);
 static_assert(GqaSparseGroupedU8Smem<true>::k_bytes <= 90112);
 static_assert(GqaSparseGroupedU8Smem<false>::k_buf_bytes >= k_pf_u8_max_bm_blocks);
+static_assert(GqaSparseGroupedU8Smem<false>::k_buf_bytes >= k_pf_u8_htbl_bytes);
 static_assert(GqaSparseGroupedU8Smem<false>::k_tile_bytes >= k_pf_u8_nw * 8 * k_gqa_d * 2);
 static_assert(GqaSparseGroupedU8Smem<false>::k_tile_bytes >= k_pf_u8_nw * 2 * k_gqa_d * sizeof(float));
 
@@ -326,12 +330,13 @@ __device__ __forceinline__ void stage_dense_kv_tile(
     }
 }
 
-template <class Tag, bool IsV>
+template <class Tag, bool IsV, bool HasResTable = false>
 __device__ __forceinline__ void stage_sparse_kv_warp(
     uint16_t* dst, const int* __restrict__ s_tok_w, const void* __restrict__ cache,
     const void* __restrict__ aux_cache, const void* __restrict__ sink,
     const void* __restrict__ win, int kv_heads, int g, int boundary, const uint16_t* s_lut,
-    int lane, const int32_t* __restrict__ block_table = nullptr, int max_pages = 0) {
+    int lane, const int32_t* __restrict__ block_table = nullptr, int max_pages = 0,
+    const int32_t* __restrict__ res_table = nullptr, int res_table_pages = 0) {
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
         (void)aux_cache;
         (void)sink;
@@ -342,8 +347,12 @@ __device__ __forceinline__ void stage_sparse_kv_warp(
 #pragma unroll
         for (int row = 0; row < 16; ++row) {
             const int tok = s_tok_w[row];
-            const int bytes = tok >= 0 ? 16 : 0;
-            const int t_safe = gqa_map_tok(block_table, max_pages, tok >= 0 ? tok : 0);
+            const int ptok =
+                tok >= 0 ? gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                        res_table_pages, tok)
+                         : -1;
+            const int bytes = ptok >= 0 ? 16 : 0;
+            const int t_safe = ptok >= 0 ? ptok : 0;
             const uint16_t* const src =
                 ptr + (static_cast<std::size_t>(t_safe) * kv_heads + g) * k_gqa_d + lane * 8;
             cp_async16(dst + swizzle_chunk<k_pf_dch>(row, lane), src, bytes);
@@ -365,11 +374,14 @@ __device__ __forceinline__ void stage_sparse_kv_warp(
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             float sc = 0.0f;
             if (tok >= 0) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                raw = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
-                const float2 s2 = __ldg(a_ptr + tok_h);
-                sc = IsV ? s2.y : s2.x;
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    raw = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                    const float2 s2 = __ldg(a_ptr + tok_h);
+                    sc = IsV ? s2.y : s2.x;
+                }
             }
             store_swizzled_fp8x16_as_bf16(dst, row, c, raw, sc);
         }
@@ -389,11 +401,14 @@ __device__ __forceinline__ void stage_sparse_kv_warp(
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             uint16_t sc = 0u;
             if (tok >= 0) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                raw = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
-                sc = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + (IsV ? k_gqa_i8_groups : 0) +
-                           (c >> 1));
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    raw = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                    sc = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + (IsV ? k_gqa_i8_groups : 0) +
+                               (c >> 1));
+                }
             }
             store_swizzled_i8x16_as_bf16(dst, row, c, raw, sc);
         }
@@ -503,7 +518,7 @@ __device__ __forceinline__ void gqa_sparse_softmax_tile(
 __device__ __forceinline__ int resolve_grouped_tok(
     int tile, int row, int n_u_tiles, int n_unique, int blocks_per_tile, int cr_shift, int cr_mask,
     int min_tail, int max_kv_end, int p0, int qi_base, int n_q, int kvl,
-    const uint32_t* __restrict__ u_list, uint32_t& qmask_out) {
+    const uint32_t* __restrict__ u_list, uint32_t& qmask_out, int tail_tok_bias = 0) {
     if (tile < n_u_tiles) {
         const int u_idx = tile * blocks_per_tile + (row >> cr_shift);
         if (u_idx < n_unique) {
@@ -527,7 +542,7 @@ __device__ __forceinline__ int resolve_grouped_tok(
         }
     }
     qmask_out = qm;
-    return qm != 0u ? tok : -1;
+    return qm != 0u ? (tok - tail_tok_bias) : -1;
 }
 
 // 16B-chunk XOR swizzle spreads 8 consecutive 256B rows across all 32 banks for ldmatrix_x4.
@@ -545,40 +560,19 @@ __device__ __forceinline__ int swz_u8_64(int row, int chunk) {
     return row * 64 + ((chunk ^ ((row >> 1) & 3)) << 4);
 }
 
-template <int MaxBmBlocks, int MaxUnique>
+template <int BitmapCap, int MaxUnique, bool AllowBitmap = true, bool AllowHash = true>
 __device__ __forceinline__ int build_sparse_u8_union_list(
-    uint32_t* bitmap, uint32_t* u_list, uint32_t* s_bkt,
+    uint32_t* scratch, uint32_t* u_list, uint32_t* s_bkt,
     const int32_t* __restrict__ selected_blocks, int qi_base, int n_q, int kv_len, int top_blocks,
-    int cr_shift, int cr_mask, int tid, int warp, int lane) {
-    const int max_bm_blks = min(MaxBmBlocks, ((kv_len + cr_mask) >> cr_shift) + 1);
-    const int n_words = (max_bm_blks + 3) >> 2;
-    for (int i = tid; i < n_words; i += k_pf_u8_nt) bitmap[i] = 0u;
-    if (tid == 0) s_bkt[16] = 0u;
-    __syncthreads();
+    int cr_shift, int cr_mask, int tid, int warp, int lane, int b_start = 0, int b_count = -1) {
+    static_assert(AllowBitmap || AllowHash);
+    static_assert(BitmapCap >= k_pf_u8_htbl_bytes);
+    static_assert(MaxUnique >= 32);
+    const int n_valid_blks = min(k_gqa_sparse_u8_max_blocks + 1, (kv_len + cr_mask) >> cr_shift);
+    const int chunk_blocks = (b_count >= 0) ? b_count : top_blocks;
 
-    if (warp < n_q) {
-        const int32_t* const row =
-            selected_blocks + static_cast<std::size_t>(qi_base + warp) * top_blocks;
-        const uint32_t bit = 1u << warp;
-        for (int b_ord = lane; b_ord < top_blocks; b_ord += 32) {
-            const int blk = row[b_ord];
-            if (blk >= 0 && blk < max_bm_blks) {
-                atomicOr(&bitmap[blk >> 2], bit << ((blk & 3) << 3));
-            }
-        }
-    }
-    __syncthreads();
-
-    for (int base = 0; base < n_words; base += k_pf_u8_nt) {
-        const int wi = base + tid;
-        const uint32_t w = (wi < n_words) ? bitmap[wi] : 0u;
-        if (!__syncthreads_or(w != 0u)) continue;
-        const uint32_t m0 = w & 0xFFu;
-        const uint32_t m1 = (w >> 8) & 0xFFu;
-        const uint32_t m2 = (w >> 16) & 0xFFu;
-        const uint32_t m3 = (w >> 24) & 0xFFu;
-        const uint32_t cnt = (m0 != 0u) + (m1 != 0u) + (m2 != 0u) + (m3 != 0u);
-        uint32_t scan = cnt;
+    auto cta_scan_counts = [&](uint32_t local_cnt, uint32_t& pos_out) -> uint32_t {
+        uint32_t scan = local_cnt;
 #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {
             const uint32_t prev = __shfl_up_sync(0xFFFFFFFFu, scan, off);
@@ -595,23 +589,185 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
                 if (lane >= off && lane < k_pf_u8_nw) wscan += prev;
             }
             if (lane < k_pf_u8_nw) s_bkt[8 + lane] = wscan - wc;
-            if (lane == k_pf_u8_nw - 1) {
-                s_bkt[17] = s_bkt[16];
-                s_bkt[16] += wscan;
+            if (lane == k_pf_u8_nw - 1) s_bkt[16] = wscan;
+        }
+        __syncthreads();
+        pos_out = s_bkt[8 + warp] + (scan - local_cnt);
+        return s_bkt[16];
+    };
+
+    const bool use_bitmap = [&]() {
+        if constexpr (AllowBitmap && !AllowHash) {
+            return true;
+        } else if constexpr (!AllowBitmap && AllowHash) {
+            return false;
+        } else {
+            return n_valid_blks <= BitmapCap;
+        }
+    }();
+
+    int n_unique = 0;
+    if (use_bitmap) {
+        if constexpr (AllowBitmap) {
+            const int n_words = (n_valid_blks + 3) >> 2;
+            for (int i = tid; i < n_words; i += k_pf_u8_nt) scratch[i] = 0u;
+            __syncthreads();
+
+            if (warp < n_q) {
+                const int32_t* const row = selected_blocks +
+                                           static_cast<std::size_t>(qi_base + warp) * top_blocks +
+                                           b_start;
+                const uint32_t bit = 1u << warp;
+                for (int b_ord = lane; b_ord < chunk_blocks; b_ord += 32) {
+                    const int blk = row[b_ord];
+                    if (blk >= 0 && blk < n_valid_blks) {
+                        atomicOr(&scratch[blk >> 2], bit << ((blk & 3) << 3));
+                    }
+                }
+            }
+            __syncthreads();
+
+            // Odd words/thread keeps tid * w_per_t coprime to 32 banks for conflict-free scans.
+            const int w_per_t = ((n_words + k_pf_u8_nt - 1) >> 8) | 1;
+            const int w_lo = tid * w_per_t;
+            const int w_hi = min(n_words, w_lo + w_per_t);
+            uint32_t local_cnt = 0u;
+            for (int wi = w_lo; wi < w_hi; ++wi) {
+                const uint32_t w = scratch[wi];
+                if (w != 0u) {
+                    local_cnt += static_cast<uint32_t>(
+                        ((w & 0xFFu) != 0u) + ((w & 0xFF00u) != 0u) + ((w & 0xFF0000u) != 0u) +
+                        ((w & 0xFF000000u) != 0u));
+                }
+            }
+            uint32_t pos = 0u;
+            n_unique = static_cast<int>(
+                min(cta_scan_counts(local_cnt, pos), static_cast<uint32_t>(MaxUnique)));
+            if (local_cnt != 0u) {
+                for (int wi = w_lo; wi < w_hi; ++wi) {
+                    const uint32_t w = scratch[wi];
+                    if (w != 0u) {
+                        const uint32_t blk0 = static_cast<uint32_t>(wi) << 2;
+                        const uint32_t m0 = w & 0xFFu;
+                        const uint32_t m1 = (w >> 8) & 0xFFu;
+                        const uint32_t m2 = (w >> 16) & 0xFFu;
+                        const uint32_t m3 = (w >> 24) & 0xFFu;
+                        if (m0 != 0u && pos < static_cast<uint32_t>(MaxUnique)) u_list[pos++] = (blk0 << 8) | m0;
+                        if (m1 != 0u && pos < static_cast<uint32_t>(MaxUnique)) u_list[pos++] = ((blk0 + 1u) << 8) | m1;
+                        if (m2 != 0u && pos < static_cast<uint32_t>(MaxUnique)) u_list[pos++] = ((blk0 + 2u) << 8) | m2;
+                        if (m3 != 0u && pos < static_cast<uint32_t>(MaxUnique)) u_list[pos++] = ((blk0 + 3u) << 8) | m3;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        if constexpr (AllowHash) {
+            constexpr int k_slots = k_pf_u8_htbl_slots;
+            constexpr uint32_t k_slot_mask = static_cast<uint32_t>(k_slots - 1);
+            constexpr int k_hash_shift = 32 - 13;
+            static_assert(k_slots == 32 * k_pf_u8_nt);
+
+            for (int i = tid; i < k_slots; i += k_pf_u8_nt) scratch[i] = 0xFFFFFFFFu;
+            __syncthreads();
+
+            if (warp < n_q) {
+                const int32_t* const row = selected_blocks +
+                                           static_cast<std::size_t>(qi_base + warp) * top_blocks +
+                                           b_start;
+                const uint32_t bit = 1u << warp;
+                for (int b_ord = lane; b_ord < chunk_blocks; b_ord += 32) {
+                    const int blk = row[b_ord];
+                    if (blk < 0 || blk >= n_valid_blks) continue;
+                    const uint32_t tag = static_cast<uint32_t>(blk) << 8;
+                    uint32_t slot = (static_cast<uint32_t>(blk) * 2654435761u) >> k_hash_shift;
+                    while (true) {
+                        const uint32_t cur = atomicCAS(&scratch[slot], 0xFFFFFFFFu, tag | bit);
+                        if (cur == 0xFFFFFFFFu) break;
+                        if ((cur & ~0xFFu) == tag) {
+                            atomicOr(&scratch[slot], bit);
+                            break;
+                        }
+                        slot = (slot + 1u) & k_slot_mask;
+                    }
+                }
+            }
+            __syncthreads();
+
+            uint32_t hit_mask = 0u;
+#pragma unroll 4
+            for (int r = 0; r < 32; ++r) {
+                if (scratch[r * k_pf_u8_nt + tid] != 0xFFFFFFFFu) hit_mask |= (1u << r);
+            }
+            const uint32_t local_cnt = static_cast<uint32_t>(__popc(hit_mask));
+            uint32_t pos = 0u;
+            n_unique = static_cast<int>(
+                min(cta_scan_counts(local_cnt, pos), static_cast<uint32_t>(MaxUnique)));
+            while (hit_mask != 0u) {
+                const int r = __ffs(hit_mask) - 1;
+                hit_mask &= hit_mask - 1u;
+                if (pos < static_cast<uint32_t>(MaxUnique)) u_list[pos++] = scratch[r * k_pf_u8_nt + tid];
+            }
+            __syncthreads();
+
+            if (n_unique > 1) {
+                int pad_n = 32;
+                while (pad_n < n_unique) pad_n <<= 1;
+                for (int base = 0; base < pad_n; base += k_pf_u8_nt) {
+                    const int idx = base + tid;
+                    if (idx < pad_n) {
+                        uint32_t v = (idx < n_unique) ? u_list[idx] : 0xFFFFFFFFu;
+#pragma unroll
+                        for (int k = 2; k <= 32; k <<= 1) {
+                            const bool asc = ((idx & k) == 0);
+#pragma unroll
+                            for (int j = k >> 1; j > 0; j >>= 1) {
+                                const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+                                const bool want_min = (((lane & j) == 0) == asc);
+                                v = want_min ? min(v, other) : max(v, other);
+                            }
+                        }
+                        u_list[idx] = v;
+                    }
+                }
+                __syncthreads();
+
+                for (int k = 64; k <= pad_n; k <<= 1) {
+                    for (int j = k >> 1; j >= 32; j >>= 1) {
+                        const int half_n = pad_n >> 1;
+                        const int lo_mask = j - 1;
+                        for (int p = tid; p < half_n; p += k_pf_u8_nt) {
+                            const int lo = ((p & ~lo_mask) << 1) | (p & lo_mask);
+                            const int hi = lo | j;
+                            const uint32_t a = u_list[lo];
+                            const uint32_t b = u_list[hi];
+                            const bool asc = ((lo & k) == 0);
+                            if ((a > b) == asc) {
+                                u_list[lo] = b;
+                                u_list[hi] = a;
+                            }
+                        }
+                        __syncthreads();
+                    }
+                    for (int base = 0; base < pad_n; base += k_pf_u8_nt) {
+                        const int idx = base + tid;
+                        if (idx < pad_n) {
+                            uint32_t v = u_list[idx];
+                            const bool asc = ((idx & k) == 0);
+#pragma unroll
+                            for (int j = 16; j > 0; j >>= 1) {
+                                const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+                                const bool want_min = (((lane & j) == 0) == asc);
+                                v = want_min ? min(v, other) : max(v, other);
+                            }
+                            u_list[idx] = v;
+                        }
+                    }
+                    __syncthreads();
+                }
             }
         }
-        __syncthreads();
-        if (w != 0u) {
-            uint32_t pos = s_bkt[17] + s_bkt[8 + warp] + (scan - cnt);
-            const uint32_t blk0 = static_cast<uint32_t>(wi) << 2;
-            if (m0 != 0u && pos < MaxUnique) u_list[pos++] = (blk0 << 8) | m0;
-            if (m1 != 0u && pos < MaxUnique) u_list[pos++] = ((blk0 + 1u) << 8) | m1;
-            if (m2 != 0u && pos < MaxUnique) u_list[pos++] = ((blk0 + 2u) << 8) | m2;
-            if (m3 != 0u && pos < MaxUnique) u_list[pos++] = ((blk0 + 3u) << 8) | m3;
-        }
-        __syncthreads();
     }
-    const int n_unique = static_cast<int>(min(s_bkt[16], static_cast<uint32_t>(MaxUnique)));
     const int b_per_sub = 16 >> cr_shift;
     if (n_unique < 2 * b_per_sub) return n_unique;
 
@@ -628,7 +784,7 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
     const int n_hi = static_cast<int>(s_bkt[2]);
     if (n_lo + n_hi < 2 * b_per_sub) return n_unique;
 
-    uint32_t* const tmp = bitmap;
+    uint32_t* const tmp = scratch;
     // One warp ranks the list by ballot: an atomicAdd scatter orders each bucket by a race.
     if (warp == 0) {
         uint32_t pos[3] = {0u, static_cast<uint32_t>(n_both), static_cast<uint32_t>(n_both + n_lo)};
@@ -694,7 +850,7 @@ template <int KvTile = k_pf_u8_kv_tile>
 __device__ __forceinline__ int resolve_grouped_tok_u8(
     int tile, int row, int n_u_tiles, int n_unique, int blocks_per_tile, int cr_shift, int cr_mask,
     int min_tail, int max_kv_end, int p0, int qi_base, int n_q, int kvl,
-    const uint32_t* __restrict__ u_list, uint32_t& qmask_out) {
+    const uint32_t* __restrict__ u_list, uint32_t& qmask_out, int tail_tok_bias = 0) {
     if (tile < n_u_tiles) {
         const int u_idx = tile * blocks_per_tile + (row >> cr_shift);
         if (u_idx < n_unique) {
@@ -718,7 +874,7 @@ __device__ __forceinline__ int resolve_grouped_tok_u8(
         }
     }
     qmask_out = qm;
-    return qm != 0u ? tok : -1;
+    return qm != 0u ? (tok - tail_tok_bias) : -1;
 }
 
 template <class Tag, bool IsV, class ResolveFn>
@@ -746,12 +902,13 @@ __device__ __forceinline__ void stage_grouped_seal_tile(
 
 inline constexpr bool can_group_sparse(const GqaPrefill& args) noexcept {
     return args.compress_ratio >= 1 && args.compress_ratio <= 16 &&
-           (16 % args.compress_ratio) == 0 && args.top_blocks <= k_qsa_grouped_max_top_blocks;
+           (16 % args.compress_ratio) == 0 && args.top_blocks > 0 &&
+           args.top_blocks <= k_qsa_max_top_blocks;
 }
 
 inline constexpr bool can_group_sparse_u8(const GqaPrefill& args, int kv_len) noexcept {
-    return can_group_sparse(args) && args.pos_dev == nullptr &&
-           (kv_len / args.compress_ratio) < k_pf_u8_max_bm_blocks;
+    return can_group_sparse(args) && args.pos_dev == nullptr && kv_len > 0 &&
+           ((kv_len + args.compress_ratio - 1) / args.compress_ratio) <= k_gqa_sparse_u8_max_blocks;
 }
 
 void launch_gqa_prefill_sparse(const GqaPrefill& args, bool rotate_q_out, int dense_tokens,
@@ -767,7 +924,7 @@ void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const ui
                                                 const uint16_t* v_bf16, int out_kv_heads,
                                                 int kv_len, int gate_hs, int gate_rs,
                                                 float scale_log2e, int g_offset,
-                                                cudaStream_t stream);
+                                                cudaStream_t stream, int tail_tok_bias = 0);
 void launch_gqa_prefill_sparse_seal_cached(const GqaPrefill& args, int qi_offset, int qb_n,
                                            int kv_len, int gate_hs, int gate_rs, float scale_log2e,
                                            const uint16_t* d_k_bf16, const uint16_t* d_v_bf16,
@@ -775,6 +932,10 @@ void launch_gqa_prefill_sparse_seal_cached(const GqaPrefill& args, int qi_offset
                                            cudaStream_t stream);
 void launch_gqa_prefill_bf16_rot(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                                  float scale_log2e, cudaStream_t stream);
+void launch_gqa_prefill_bf16_rot_strip(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
+                                       float scale_log2e, int kv_strip_start, int kv_strip_len,
+                                       bool is_first_strip, bool is_last_strip, float* partial_o,
+                                       float2* partial_ml, cudaStream_t stream);
 bool try_gqa_prefill_seal_unpack(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                                  float scale_log2e, cudaStream_t stream);
 

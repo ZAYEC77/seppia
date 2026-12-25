@@ -1,10 +1,10 @@
 #pragma once
 
 #include "core/arena.h"
-#include "core/graph.h"
 #include "core/memory.h"
 #include "core/stream.h"
 #include "kernels/attn/mla.h"
+#include "models/common/graph.h"
 #include "models/common/host_table.h"
 #include "models/common/pruned_head.h"
 #include "models/deepseek/arch.h"
@@ -18,33 +18,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <span>
-#include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace seppia::models::deepseek {
-
-struct GraphCache {
-    std::unordered_map<uint64_t, cuda::Graph> entries;
-
-    void clear() noexcept { entries.clear(); }
-
-    template <class Fn>
-    bool replay_or_capture(uint64_t key, Stream stream, Fn&& body) {
-        auto it = entries.find(key);
-        if (it != entries.end() && it->second.is_ready()) {
-            it->second.launch(stream);
-            return true;
-        }
-        cuda::Graph g;
-        g.capture(stream, std::forward<Fn>(body));
-        g.instantiate(stream);
-        g.launch(stream);
-        entries[key] = std::move(g);
-        return true;
-    }
-};
 
 struct GraphKey {
     int width = 1;
@@ -52,9 +30,9 @@ struct GraphKey {
     int kv_format = 0;
     int head_mode = 0;
     int pruned_top_k = 0;
-    bool sparse_indexer_active = false;
-    bool level2_active = false;
+    uint32_t source_mode_mask = 0;
     bool record_taps = false;
+    bool record_verify_history = false;
     int spec_mode = 0;
     uint64_t active_lora_hash = 0;
     uint64_t edit_plan_hash = 0;
@@ -63,41 +41,10 @@ struct GraphKey {
     int device_index = 0;
     int island = -1;
 
-    bool operator==(const GraphKey& o) const noexcept {
-        return width == o.width && pos_mode == o.pos_mode && kv_format == o.kv_format &&
-               head_mode == o.head_mode && pruned_top_k == o.pruned_top_k &&
-               sparse_indexer_active == o.sparse_indexer_active &&
-               level2_active == o.level2_active && record_taps == o.record_taps &&
-               spec_mode == o.spec_mode && active_lora_hash == o.active_lora_hash &&
-               edit_plan_hash == o.edit_plan_hash &&
-               max_active_experts == o.max_active_experts && has_images == o.has_images &&
-               device_index == o.device_index && island == o.island;
-    }
-
-    uint64_t hash() const noexcept {
-        uint64_t h = 14695981039346656037ULL;
-        auto mix = [&](uint64_t v) {
-            h ^= v;
-            h *= 1099511628211ULL;
-        };
-        mix(static_cast<uint64_t>(width));
-        mix(static_cast<uint64_t>(pos_mode));
-        mix(static_cast<uint64_t>(kv_format));
-        mix(static_cast<uint64_t>(head_mode));
-        mix(static_cast<uint64_t>(pruned_top_k));
-        mix(static_cast<uint64_t>(sparse_indexer_active));
-        mix(static_cast<uint64_t>(level2_active));
-        mix(static_cast<uint64_t>(record_taps));
-        mix(static_cast<uint64_t>(spec_mode));
-        mix(active_lora_hash);
-        mix(edit_plan_hash);
-        mix(static_cast<uint64_t>(max_active_experts));
-        mix(static_cast<uint64_t>(has_images));
-        mix(static_cast<uint64_t>(device_index));
-        mix(static_cast<uint64_t>(island));
-        return h;
-    }
+    bool operator==(const GraphKey&) const noexcept = default;
 };
+
+inline constexpr int k_step_batch_tokens = 8;
 
 struct KvSourceCache {
     int layer_id = -1;
@@ -162,7 +109,8 @@ struct RuntimeState {
     Schedule schedule{};
     kernels::attn::mla::LatentKvFormat kv_fmt = kernels::attn::mla::LatentKvFormat::fp8_fp4;
     int max_ctx = 0;
-    int max_batch = 8;
+    int max_batch = k_step_batch_tokens;
+    int prefill_chunk_tokens = k_prefill_chunk_tokens;
     int pos = 0;
     int ring_slots = k_window_ring_slots;
 
@@ -175,7 +123,7 @@ struct RuntimeState {
     cuda::Event join_ev;
     cuda::Event shared_fork_ev;
     cuda::OwnedStream engram_copy_stream;
-    std::array<cuda::Event, 2> engram_ready_ev;
+    std::array<cuda::Event, k_default_engram_layers.size()> engram_ready_ev;
     HostTablePrefetchWorker engram_worker;
 
     cuda::Arena scratch;
@@ -201,7 +149,8 @@ struct RuntimeState {
     bool nvme_wave_stage_busy = false;
     bool nvme_wave_stage_tried = false;
     cuda::DeviceBuffer nvme_slot_idx_dev;
-    GraphCache graphs;
+    model::GraphCache<GraphKey, std::monostate,
+                      k_step_batch_tokens * 2 * (1 + k_default_engram_layers.size())> graphs;
     model::PrunedHead pruned_head;
 
     std::vector<int32_t> recent_tokens;
@@ -209,7 +158,8 @@ struct RuntimeState {
     bool kv_fallback_noted = false;
 
     RuntimeState(const ModelConfig& cfg, const Schedule& sched, kv::Format req_fmt, int max_ctx,
-                 int max_batch, std::size_t scratch_bytes, Stream main_stream);
+                 int max_batch, int prefill_chunk_tokens, std::size_t scratch_bytes,
+                 Stream main_stream);
     ~RuntimeState() noexcept;
     RuntimeState(const RuntimeState&) = delete;
     RuntimeState& operator=(const RuntimeState&) = delete;

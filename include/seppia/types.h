@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -13,7 +16,7 @@ struct CUstream_st;
 
 namespace seppia {
 
-inline constexpr std::string_view k_version = "0.8.2";
+inline constexpr std::string_view k_version = "0.8.5";
 
 using Stream = CUstream_st*;
 
@@ -31,14 +34,26 @@ struct HostMemInfo {
 static_assert(std::is_trivially_copyable_v<HostMemInfo>);
 
 constexpr std::size_t default_host_pin_limit_bytes(std::size_t total_bytes,
-                                                   bool is_windows) noexcept {
+                                                   bool is_wddm_host) noexcept {
     if (total_bytes == 0) return 0;
     constexpr std::size_t k_os_reserve_bytes = std::size_t{4} << 30;
+    if (is_wddm_host) {
+        constexpr std::size_t k_wddm_pool_min_total_bytes = std::size_t{8} << 30;
+        if (total_bytes >= k_wddm_pool_min_total_bytes) {
+            const std::size_t pool_reserve =
+                std::clamp(total_bytes / 16, std::size_t{1} << 30, std::size_t{2} << 30);
+            const std::size_t half = total_bytes / 2;
+            return half > pool_reserve ? half - pool_reserve : std::size_t{0};
+        }
+        const std::size_t frac_bytes = total_bytes / 2;
+        return total_bytes > k_os_reserve_bytes
+                   ? std::min(frac_bytes, total_bytes - k_os_reserve_bytes)
+                   : frac_bytes;
+    }
     const std::size_t frac_bytes =
-        is_windows ? (total_bytes / 2)
-                   : (total_bytes > k_os_reserve_bytes
-                          ? ((total_bytes / 4) * 3 + ((total_bytes % 4) * 3) / 4)
-                          : (total_bytes / 2));
+        total_bytes > k_os_reserve_bytes
+            ? ((total_bytes / 4) * 3 + ((total_bytes % 4) * 3) / 4)
+            : (total_bytes / 2);
     return total_bytes > k_os_reserve_bytes ? std::min(frac_bytes, total_bytes - k_os_reserve_bytes)
                                             : frac_bytes;
 }
@@ -132,5 +147,60 @@ constexpr std::string_view name_of(SpillMode m) noexcept {
 constexpr std::optional<SpillMode> parse_spill_mode(std::string_view s) noexcept {
     return lookup_value(k_spill_mode_names, s);
 }
+
+enum class CancelReason : uint8_t {
+    none = 0,
+    stop_sequence,
+    client_disconnect,
+    admin_cancel,
+    timeout,
+    shutdown,
+};
+
+inline constexpr auto k_cancel_reason_names =
+    std::to_array<std::pair<std::string_view, CancelReason>>({
+        {"none", CancelReason::none},
+        {"stop_sequence", CancelReason::stop_sequence},
+        {"client_disconnect", CancelReason::client_disconnect},
+        {"admin", CancelReason::admin_cancel},
+        {"timeout", CancelReason::timeout},
+        {"shutdown", CancelReason::shutdown},
+    });
+
+constexpr std::string_view name_of(CancelReason r) noexcept {
+    return lookup_name(k_cancel_reason_names, r);
+}
+
+struct CancelToken {
+    const std::atomic<uint8_t>* reason = nullptr;
+
+    bool is_requested() const noexcept {
+        return reason != nullptr && reason->load(std::memory_order_acquire) != 0;
+    }
+
+    CancelReason cancel_reason() const noexcept {
+        if (reason == nullptr) return CancelReason::none;
+        return static_cast<CancelReason>(reason->load(std::memory_order_acquire));
+    }
+
+    bool is_stop_sequence() const noexcept {
+        return cancel_reason() == CancelReason::stop_sequence;
+    }
+};
+
+static_assert(!std::is_polymorphic_v<CancelToken>);
+
+class DeviceError : public std::runtime_error {
+  public:
+    DeviceError(int code, bool fatal, const std::string& message)
+        : std::runtime_error(message), code_(code), fatal_(fatal) {}
+
+    int code() const noexcept { return code_; }
+    bool is_fatal() const noexcept { return fatal_; }
+
+  private:
+    int code_ = 0;
+    bool fatal_ = false;
+};
 
 }  // namespace seppia

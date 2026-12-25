@@ -59,6 +59,7 @@ inline constexpr int k_idx_compress = 1;
 inline constexpr int k_vocab_size = 262144;
 inline constexpr int k_max_ctx_tokens = 1048576;
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_max_wide_verify_m = 64;
 inline constexpr int k_mtp_default_depth = 2;
 inline constexpr int k_mtp_narrow_vocab = 65536;
 inline constexpr int k_mtp_wide_vocab = 131072;
@@ -326,6 +327,7 @@ constexpr ModelConfig default_nano_model_config() noexcept {
         .indexer_budget = k_idx_topk,
         .indexer_compress_ratio = k_idx_compress,
         .routed_scaling_factor = k_routed_scale,
+        .max_position_embeddings = k_max_ctx_tokens,
         .rope_theta = 10000.0f,
         .rms_norm_eps = k_rms_norm_eps,
         .rope_kind = RopeKind::none,
@@ -541,7 +543,5 @@ inline void validate_arch_config(const ArchConfig& arch) {
                                 sizeof(float),
                             "gdp_state");
 }
-
-inline constexpr std::size_t k_graph_reserve_bytes = std::size_t{256} << 20;
 
 }  // namespace seppia::models::nemochonk

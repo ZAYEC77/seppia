@@ -263,7 +263,7 @@ draft::Proposal DFlash2::proposal_buffers() const noexcept { return make_proposa
 
 
 void DFlash2::observe_tokens(std::span<const int32_t> tokens) noexcept {
-    if (num_tiers_ <= 1 || vocab_override_ > 0) return;
+    if (num_tiers_ <= 1) return;
     const int pruned_tiers = num_tiers_ - 1;
     const int key_limit = exl3_strip_mode_ ? total_strips_ : valid_vocab_;
     const int special_cut = exl3_strip_mode_
@@ -599,6 +599,7 @@ void DFlash2::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_
     last_stream_ = stream;
     if (tokens.empty()) return;
     observe_tokens(tokens);
+    if (taps_bf16_dev == nullptr) return;
     commit_taps_only(taps_bf16_dev, static_cast<int>(tokens.size()), start_token_pos, stream);
 }
 

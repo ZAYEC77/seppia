@@ -71,7 +71,6 @@ inline constexpr int k_vision_pos_emb_size = 32;
 inline constexpr int k_vision_max_tokens = 4096;
 inline constexpr float k_vision_rope_theta = 10000.0f;
 inline constexpr float k_vision_norm_eps = 1e-5f;
-inline constexpr std::size_t k_vision_dynamic_peak_bytes = std::size_t{294} << 20;
 
 inline constexpr bool k_final_norm_is_centered = false;
 inline constexpr int k_default_checkpoint_slots = 16;
@@ -129,6 +128,7 @@ constexpr ModelConfig default_model_config() noexcept {
     cfg.vocab_padded = k_default_vocab_size;
     cfg.rotary_dim = k_default_head_dim;
     cfg.full_attn_interval = k_default_full_attn_interval;
+    cfg.max_position_embeddings = k_default_max_pos_tokens;
     cfg.orig_max_pos = k_default_max_pos_tokens;
     cfg.rope_theta = k_default_rope_theta;
     cfg.rms_norm_eps = k_default_rms_norm_eps;
@@ -299,6 +299,7 @@ struct ArchParams {
         cfg.vocab_padded = vocab_size;
         cfg.rotary_dim = head_dim;
         cfg.full_attn_interval = full_attn_interval;
+        cfg.max_position_embeddings = max_pos_tokens;
         cfg.orig_max_pos = max_pos_tokens;
         cfg.rope_theta = rope_theta;
         cfg.rms_norm_eps = rms_norm_eps;

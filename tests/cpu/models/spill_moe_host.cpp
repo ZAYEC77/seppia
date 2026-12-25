@@ -310,6 +310,36 @@ void test_crossover_and_pool_plan() {
     const int m_coarse = compute_crossover_tokens(coarse_moe);
     SEPPIA_TEST_CHECK(m_coarse >= 32 && m_coarse < 300);
 
+    CrossoverInput small_exp_avx2{};
+    small_exp_avx2.dram_gbps = 42.0;
+    small_exp_avx2.pcie_h2d_gbps = 24.0;
+    small_exp_avx2.hbm_gbps = 936.0;
+    small_exp_avx2.cpu_gflops = 300.0;
+    small_exp_avx2.hit_rate = 110.0 / 256.0;
+    small_exp_avx2.experts = 256;
+    small_exp_avx2.top_k = 8;
+    small_exp_avx2.hidden = 2048;
+    small_exp_avx2.expert_slab_bytes = 1750000;
+    small_exp_avx2.eff_bytes_per_weight = 0.56;
+    SEPPIA_TEST_CHECK(!is_pinned_hybrid_spill_profitable(small_exp_avx2));
+
+    CrossoverInput large_exp_avx2 = small_exp_avx2;
+    large_exp_avx2.hit_rate = 20.0 / 128.0;
+    large_exp_avx2.experts = 128;
+    large_exp_avx2.top_k = 6;
+    large_exp_avx2.hidden = 4096;
+    large_exp_avx2.expert_slab_bytes = 10485760;
+    SEPPIA_TEST_CHECK(is_pinned_hybrid_spill_profitable(large_exp_avx2));
+
+    CrossoverInput small_exp_avx512 = small_exp_avx2;
+    small_exp_avx512.dram_gbps = 110.0;
+    small_exp_avx512.cpu_gflops = 1200.0;
+    SEPPIA_TEST_CHECK(is_pinned_hybrid_spill_profitable(small_exp_avx512));
+
+    CrossoverInput small_exp_slow_pcie = small_exp_avx2;
+    small_exp_slow_pcie.pcie_h2d_gbps = 8.0;
+    SEPPIA_TEST_CHECK(is_pinned_hybrid_spill_profitable(small_exp_slow_pcie));
+
     os::CpuTopology i9_14900kf{};
     i9_14900kf.logical_cpus = 32;
     i9_14900kf.physical_cores = 24;
@@ -970,6 +1000,66 @@ void test_prefill_span_plan_and_contiguous_runs() {
     SEPPIA_TEST_EQ(borrow_no_vmm.chunks_per_span, 4);
 }
 
+void test_spilled_prefill_pcie_ladder_and_span_borrow_table() {
+    SpillStats st{};
+    SEPPIA_TEST_EQ(st.off_gpu_expert_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(compute_spilled_prefill_split_tokens(0, 25.0), 0);
+
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    const int s_2g = compute_spilled_prefill_split_tokens(2u * k_gib, 25.0);
+    const int s_6g = compute_spilled_prefill_split_tokens(6u * k_gib, 25.0);
+    const int s_14g = compute_spilled_prefill_split_tokens(14u * k_gib, 25.0);
+    const int s_26g = compute_spilled_prefill_split_tokens(26u * k_gib, 25.0);
+    const int s_36g_gen3 = compute_spilled_prefill_split_tokens(36u * k_gib, 12.0);
+    SEPPIA_TEST_EQ(s_2g, 4096);
+    SEPPIA_TEST_CHECK(s_6g >= s_2g && s_14g >= s_6g && s_26g >= s_14g && s_36g_gen3 >= s_26g);
+    SEPPIA_TEST_CHECK(s_26g >= 32768);
+    SEPPIA_TEST_EQ(s_36g_gen3, 65536);
+
+    const int fast_pcie = compute_spilled_prefill_split_tokens(20u * k_gib, 50.0);
+    const int slow_pcie = compute_spilled_prefill_split_tokens(20u * k_gib, 12.0);
+    SEPPIA_TEST_CHECK(slow_pcie >= fast_pcie);
+
+    for (double bad_bw : {0.0, -5.0, std::numeric_limits<double>::quiet_NaN(),
+                          std::numeric_limits<double>::infinity()}) {
+        const int fallback = compute_spilled_prefill_split_tokens(16u * k_gib, bad_bw);
+        SEPPIA_TEST_CHECK(fallback >= 4096 && fallback <= 65536);
+    }
+
+    struct BudgetRow {
+        std::size_t vram_gib;
+        std::size_t mapped_gib;
+        std::size_t lendable_gib;
+        std::size_t off_gpu_gib;
+        std::size_t expected_divisor;
+    };
+    constexpr std::array<BudgetRow, 6> k_rows = {{
+        {8u, 4u, 3u, 40u, 4u},
+        {16u, 10u, 8u, 34u, 4u},
+        {24u, 16u, 12u, 28u, 4u},
+        {24u, 16u, 12u, 16u, 8u},
+        {32u, 24u, 20u, 20u, 8u},
+        {32u, 24u, 20u, 28u, 4u},
+    }};
+    for (const BudgetRow& r : k_rows) {
+        const std::size_t cap = prefill_span_borrow_cap_bytes(
+            r.lendable_gib * k_gib, r.mapped_gib * k_gib, r.off_gpu_gib * k_gib);
+        SEPPIA_TEST_EQ(cap, (r.lendable_gib * k_gib) / r.expected_divisor);
+        SEPPIA_TEST_CHECK(cap <= r.lendable_gib * k_gib);
+    }
+    SEPPIA_TEST_EQ(prefill_span_borrow_cap_bytes(0, 16u * k_gib, 28u * k_gib), std::size_t{0});
+    SEPPIA_TEST_EQ(prefill_span_borrow_cap_bytes(1u, 16u * k_gib, 28u * k_gib), std::size_t{0});
+    SEPPIA_TEST_EQ(prefill_span_borrow_cap_bytes(8u, 100u, 100u), std::size_t{1});
+    SEPPIA_TEST_EQ(prefill_span_borrow_cap_bytes(8u, 100u, 101u), std::size_t{2});
+    const std::size_t max_sz = std::numeric_limits<std::size_t>::max();
+    const std::size_t cap_max_off = prefill_span_borrow_cap_bytes(max_sz, 16u * k_gib, max_sz);
+    SEPPIA_TEST_EQ(cap_max_off, max_sz / 4u);
+    SEPPIA_TEST_CHECK(cap_max_off <= max_sz);
+    const std::size_t cap_max_eq = prefill_span_borrow_cap_bytes(max_sz, max_sz, max_sz);
+    SEPPIA_TEST_EQ(cap_max_eq, max_sz / 8u);
+    SEPPIA_TEST_CHECK(cap_max_eq <= max_sz);
+}
+
 void test_crossover_pcie_noise_and_outlier_matrix() {
     const std::size_t slab = static_cast<std::size_t>(3) * 2048u * 512u * 17u / 32u;
 
@@ -1037,6 +1127,29 @@ void test_crossover_pcie_noise_and_outlier_matrix() {
     }
 }
 
+void test_spill_decode_verify_wave_chunking() {
+    using seppia::models::k_spill_max_decode_rows;
+    using seppia::models::spill_decode_wave_rows;
+
+    SEPPIA_TEST_EQ(k_spill_max_decode_rows, 32);
+    SEPPIA_TEST_EQ(spill_decode_wave_rows(0, 0), 0);
+
+    for (const int total : {1, 16, 32, 33, 48, 64, 80, 96, 112, 128}) {
+        int covered = 0;
+        int waves = 0;
+        for (int off = 0; off < total; off += k_spill_max_decode_rows) {
+            const int w = spill_decode_wave_rows(total, off);
+            SEPPIA_TEST_CHECK(w > 0 && w <= k_spill_max_decode_rows);
+            covered += w;
+            ++waves;
+        }
+        SEPPIA_TEST_EQ(covered, total);
+        SEPPIA_TEST_EQ(waves, (total + k_spill_max_decode_rows - 1) / k_spill_max_decode_rows);
+        SEPPIA_TEST_EQ(spill_decode_wave_rows(total, total), 0);
+        SEPPIA_TEST_EQ(spill_decode_wave_rows(total, -1), 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1049,5 +1162,7 @@ int main() {
         test_expert_pool_end_to_end_and_quarter_tail();
         test_expert_pool_worker_exception_and_tsan_stress();
         test_prefill_span_plan_and_contiguous_runs();
+        test_spilled_prefill_pcie_ladder_and_span_borrow_table();
+        test_spill_decode_verify_wave_chunking();
     });
 }

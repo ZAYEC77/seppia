@@ -32,7 +32,6 @@ class Dspark final : public DeviceDrafter {
     static constexpr int k_hidden = models::inkling2::k_hidden;
     static constexpr int k_block = kernels::draft::k_block_tokens;
     static constexpr int k_gamma = kernels::draft::k_gamma;
-    static constexpr int k_draft_ctx = 65536;
     static constexpr int k_shortlist_rows = 24576;
     static constexpr int k_context_rows = 5120;
     static constexpr int k_logits_stride_elems = models::inkling2::k_vocab_padded;

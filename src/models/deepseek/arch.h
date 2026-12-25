@@ -48,6 +48,10 @@ inline constexpr int k_max_context_tokens = 1048576;
 inline constexpr int k_orig_max_pos = 65536;
 inline constexpr int k_prefill_chunk_tokens = 256;
 
+constexpr int resolve_prefill_chunk_tokens(int profile_chunk_tokens) noexcept {
+    return profile_chunk_tokens > 0 ? profile_chunk_tokens : k_prefill_chunk_tokens;
+}
+
 inline constexpr float k_rms_norm_eps = 1e-6f;
 inline constexpr float k_mhc_rms_eps = 1e-20f;
 inline constexpr float k_hc_eps = 1e-6f;
@@ -143,6 +147,7 @@ constexpr ModelConfig default_config() noexcept {
         .yarn_beta_slow = k_yarn_beta_slow,
         .yarn_mscale = k_yarn_mscale,
         .orig_max_pos = k_orig_max_pos,
+        .max_position_embeddings = k_max_context_tokens,
         .rope_theta = k_rope_theta_local,
         .rms_norm_eps = k_rms_norm_eps,
         .rope_kind = RopeKind::interleaved,

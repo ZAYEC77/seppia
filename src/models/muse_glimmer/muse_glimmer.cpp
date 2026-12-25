@@ -66,45 +66,20 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     const int init_tokens =
         (cfg_.kv_grow && cuda::vmm_supported()) ? std::min(max_ctx, k_kv_grow_init_tokens) : max_ctx;
     const int init_pages = std::clamp(math::ceil_div(init_tokens, pt), 1, res_pages);
-    allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
-
-    if (cfg_.vision_mode != gpu::VisionMode::off) {
-        std::optional<std::filesystem::path> vpath;
-        if (cfg_.vision_path.has_value() && !cfg_.vision_path->empty()) {
-            if (has_vision_weights(*cfg_.vision_path)) {
-                vpath = *cfg_.vision_path;
-            }
-        } else {
-            vpath = find_vision_weights(cfg_.model_path);
-        }
-        if (vpath.has_value()) {
-            const bool allow_res = (cfg_.vision_mode == gpu::VisionMode::resident);
-            vision_ = std::make_unique<VisionEncoder>(*vpath, VisionConfig{}, model_.hidden,
-                                                      cfg_.facts, paths(), stream_.get(),
-                                                      allow_res);
-        }
+    const auto& pool = cfg_.memory_plan.pool;
+    if (pool.ctx_tokens > 0) {
+        init_batch_pool(pool);
+    } else {
+        allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
     }
 
-    record_perf_gates();
-}
+    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
+        vision_ = std::make_unique<VisionEncoder>(
+            *cfg_.vision_path, VisionConfig{}, model_.hidden, cfg_.facts, paths(),
+            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
+    }
 
-void Runtime::record_perf_gates() const noexcept {
-    const gpu::Paths& p = cfg_.profile.precision.paths;
-    auto& ps = perf::state();
-    if (!ps.decode_graph.seen.load(std::memory_order_relaxed)) {
-        ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
-    }
-    if (!ps.l2_hints.seen.load(std::memory_order_relaxed)) {
-        const bool l2_on = p.l2_hints == gpu::L2HintMode::evict_first;
-        ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    }
-    if (!ps.prefill_gemm_pin.seen.load(std::memory_order_relaxed)) {
-        if (p.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
-            ps.prefill_gemm_pin.hit(true);
-        } else if (gpu::prefers_pinned_prefill_gemm(cfg_.facts)) {
-            ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
-        }
-    }
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, false, false);
 }
 
 image::GridSpec Runtime::vision_grid() const noexcept {
@@ -175,29 +150,8 @@ void Runtime::bind_drafter(draft::Drafter* drafter) {
     invalidate_step_graphs();
 }
 
-int Runtime::prefill_chunk_cap(bool for_init) const noexcept {
-    const bool is_nvfp4 =
-        weights_ != nullptr && !weights_->blocks.empty() &&
-        weights_->blocks[0].mlp.fc2.w.format == weights::DenseFormat::nvfp4;
-    const bool roomy_vram = cfg_.facts.vram_bytes >= (std::size_t{26} << 30);
-    const int max_chunk =
-        (roomy_vram || is_nvfp4) ? 2048 : ((!for_init && drafter_ == nullptr) ? 1024 : 512);
-    return std::clamp(cfg_.profile.prefill_chunk_tokens, 64, max_chunk);
-}
-
-std::size_t Runtime::finalize_reserve_bytes() const noexcept {
-    std::size_t total = std::size_t{256} << 20;
-    if (cfg_.use_pruned_unembed && !state_->pruned_unembed.ready) {
-        total += state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
-    }
-    try {
-        const int chunk = prefill_chunk_cap(true);
-        const std::size_t need = measure_prefill_scratch_bytes(chunk);
-        const std::size_t have = state_->decode_scratch.capacity_bytes();
-        if (need > have) total += (need - have);
-    } catch (...) {
-    }
-    return total;
+int Runtime::effective_prefill_chunk_tokens() const noexcept {
+    return std::max(1, cfg_.profile.prefill_chunk_tokens);
 }
 
 }  // namespace seppia::models::muse_glimmer

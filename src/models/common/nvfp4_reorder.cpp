@@ -1,13 +1,18 @@
 #include "models/common/nvfp4_reorder.h"
 
+#include "core/check.h"
 #include "core/convert.h"
+#include "core/os.h"
 #include "kernels/common/iq_grids.h"
 #include "kernels/common/quant_blocks.cuh"
+#include "models/common/weight_layout.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -458,13 +463,58 @@ void dequant_mxfp8_ggml(const uint8_t* src, int cols, float* out) {
     }
 }
 
+struct MergedNvfp4FactorPair {
+    float merged = 0.0f;
+    bool rescale_gate = false;
+    bool rescale_up = false;
+    float gate_ratio = 1.0f;
+    float up_ratio = 1.0f;
+};
+
+MergedNvfp4FactorPair merge_nvfp4_factor_pair(float gf, float uf, const char* what) {
+    if (!std::isfinite(gf) || gf < 0.0f || !std::isfinite(uf) || uf < 0.0f) {
+        throw std::invalid_argument(std::string(what) +
+                                    ": scale factors must be finite and non-negative");
+    }
+    const float merged = std::max(gf, uf);
+    const bool rescale_gate = merged > 0.0f && gf != merged;
+    const bool rescale_up = merged > 0.0f && uf != merged;
+    return MergedNvfp4FactorPair{
+        .merged = merged,
+        .rescale_gate = rescale_gate,
+        .rescale_up = rescale_up,
+        .gate_ratio = rescale_gate ? (gf / merged) : 1.0f,
+        .up_ratio = rescale_up ? (uf / merged) : 1.0f,
+    };
+}
+
+void rescale_fp8_scales_inplace(uint8_t* scales, std::size_t n, float ratio) noexcept {
+    if (ratio == 0.0f) {
+        std::memset(scales, 0, n);
+        return;
+    }
+    for (std::size_t j = 0; j < n; ++j) {
+        scales[j] = seppia::f32_to_fp8_e4m3(ue4m3_to_f32(scales[j]) * ratio);
+    }
+}
+
+bool ranges_overlap(const void* a, std::size_t a_bytes, const void* b,
+                    std::size_t b_bytes) noexcept {
+    if (a_bytes == 0 || b_bytes == 0) return false;
+    const auto a0 = reinterpret_cast<std::uintptr_t>(a);
+    const auto b0 = reinterpret_cast<std::uintptr_t>(b);
+    const std::uintptr_t a1 = a0 + a_bytes;
+    const std::uintptr_t b1 = b0 + b_bytes;
+    return a0 < b1 && b0 < a1;
+}
+
 template <class Fn>
 void parallel_experts(int experts, Fn&& fn) {
     if (experts < 16) {
         fn(0, experts);
         return;
     }
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    const int hw = os::effective_cpu_count();
     const int threads = std::clamp(hw > 0 ? hw : 4, 1, std::min(experts, 8));
     if (threads <= 1) {
         fn(0, experts);
@@ -605,6 +655,124 @@ void reorder_nvfp4_gate_up_experts(const void* ggml_data, int experts, int inter
     });
 }
 
+void reorder_nvfp4_separate_gate_up_experts(const void* gate_ggml,
+                                            std::span<const float> gate_factors,
+                                            const void* up_ggml,
+                                            std::span<const float> up_factors, int experts,
+                                            int inter, int hidden, uint8_t* out_codes,
+                                            uint8_t* out_scales, std::span<float> out_factors) {
+    if (!gate_ggml || !up_ggml || !out_codes || !out_scales) {
+        throw std::invalid_argument("reorder_nvfp4_separate_gate_up_experts: null pointer");
+    }
+    if (experts <= 0 || inter <= 0) {
+        throw std::invalid_argument(
+            "reorder_nvfp4_separate_gate_up_experts: experts and inter must be positive");
+    }
+    require_divisible(hidden, k_nvfp4_ggml_block_elems, "reorder_nvfp4_separate_gate_up_experts");
+
+    const auto experts_u = static_cast<std::size_t>(experts);
+    const auto inter_u = static_cast<std::size_t>(inter);
+    if (gate_factors.size() != experts_u || up_factors.size() != experts_u ||
+        out_factors.size() != experts_u) {
+        throw std::invalid_argument(
+            "reorder_nvfp4_separate_gate_up_experts: factor span size mismatch");
+    }
+
+    const std::size_t src_row_bytes =
+        static_cast<std::size_t>(hidden / k_nvfp4_ggml_block_elems) * sizeof(BlockNvfp4Ggml);
+    const std::size_t in_bytes = experts_u * inter_u * src_row_bytes;
+    const std::size_t code_row_bytes = static_cast<std::size_t>(hidden / 2);
+    const std::size_t scale_row_bytes = static_cast<std::size_t>(hidden / k_nvfp4_subblock_elems);
+    const std::size_t rows_per_expert = 2u * inter_u;
+    const std::size_t out_code_bytes = experts_u * rows_per_expert * code_row_bytes;
+    const std::size_t out_scale_bytes = experts_u * rows_per_expert * scale_row_bytes;
+    if (ranges_overlap(out_codes, out_code_bytes, out_scales, out_scale_bytes) ||
+        ranges_overlap(out_codes, out_code_bytes, gate_ggml, in_bytes) ||
+        ranges_overlap(out_codes, out_code_bytes, up_ggml, in_bytes) ||
+        ranges_overlap(out_scales, out_scale_bytes, gate_ggml, in_bytes) ||
+        ranges_overlap(out_scales, out_scale_bytes, up_ggml, in_bytes)) {
+        throw std::invalid_argument(
+            "reorder_nvfp4_separate_gate_up_experts: output buffers must not alias inputs or each other");
+    }
+
+    for (std::size_t e = 0; e < experts_u; ++e) {
+        (void)merge_nvfp4_factor_pair(gate_factors[e], up_factors[e],
+                                      "reorder_nvfp4_separate_gate_up_experts");
+    }
+
+    const auto* gate_src = static_cast<const uint8_t*>(gate_ggml);
+    const auto* up_src = static_cast<const uint8_t*>(up_ggml);
+    parallel_experts(experts, [&](int e_begin, int e_end) {
+        for (int e = e_begin; e < e_end; ++e) {
+            const auto eu = static_cast<std::size_t>(e);
+            const MergedNvfp4FactorPair fp = merge_nvfp4_factor_pair(
+                gate_factors[eu], up_factors[eu], "reorder_nvfp4_separate_gate_up_experts");
+            out_factors[eu] = fp.merged;
+            const std::size_t src_exp_row = eu * inter_u;
+            const std::size_t dst_exp_row = eu * rows_per_expert;
+            for (int r = 0; r < inter; ++r) {
+                const auto ru = static_cast<std::size_t>(r);
+                const std::size_t dst_gate_row = dst_exp_row + 2u * ru;
+                const std::size_t dst_up_row = dst_gate_row + 1u;
+                uint8_t* gate_sc_dst = out_scales + dst_gate_row * scale_row_bytes;
+                uint8_t* up_sc_dst = out_scales + dst_up_row * scale_row_bytes;
+
+                reorder_nvfp4_row(gate_src + (src_exp_row + ru) * src_row_bytes, hidden,
+                                  out_codes + dst_gate_row * code_row_bytes, gate_sc_dst);
+                if (fp.rescale_gate) {
+                    rescale_fp8_scales_inplace(gate_sc_dst, scale_row_bytes, fp.gate_ratio);
+                }
+                reorder_nvfp4_row(up_src + (src_exp_row + ru) * src_row_bytes, hidden,
+                                  out_codes + dst_up_row * code_row_bytes, up_sc_dst);
+                if (fp.rescale_up) {
+                    rescale_fp8_scales_inplace(up_sc_dst, scale_row_bytes, fp.up_ratio);
+                }
+            }
+        }
+    });
+}
+
+std::string gguf_nvfp4_scale_name(std::string_view weight_name) {
+    if (!weight_name.ends_with(".weight")) return {};
+    std::string out(weight_name.substr(0, weight_name.size() - 7u));
+    out += ".scale";
+    return out;
+}
+
+float read_gguf_nvfp4_dense_scale(const checkpoint::Bundle& bundle, std::string_view weight_name) {
+    const std::string sc_name = gguf_nvfp4_scale_name(weight_name);
+    if (sc_name.empty() || !bundle.contains(sc_name)) return 1.0f;
+    const float s = read_scalar_f32(bundle, sc_name);
+    SEPPIA_CHECK(std::isfinite(s) && s > 0.0f,
+                 "read_gguf_nvfp4_dense_scale: scale must be finite and > 0 for " + sc_name);
+    return s;
+}
+
+std::vector<float> read_gguf_nvfp4_expert_scales(const checkpoint::Bundle& bundle,
+                                                 std::string_view weight_name, int num_experts,
+                                                 bool required) {
+    SEPPIA_CHECK(num_experts > 0, "read_gguf_nvfp4_expert_scales: num_experts must be positive");
+    const std::string sc_name = gguf_nvfp4_scale_name(weight_name);
+    std::vector<float> raw;
+    if (!sc_name.empty() && bundle.contains(sc_name)) {
+        raw = bundle.read_f32(sc_name);
+        const auto experts_u = static_cast<std::size_t>(num_experts);
+        if (raw.size() != 1u && raw.size() != experts_u) {
+            throw std::runtime_error("read_gguf_nvfp4_expert_scales: NVFP4 scale tensor '" +
+                                     sc_name + "' has length " + std::to_string(raw.size()) +
+                                     " (expected 1 or " + std::to_string(num_experts) + ")");
+        }
+    } else if (required) {
+        const std::string expect_name =
+            sc_name.empty() ? (std::string(weight_name) + ".scale") : sc_name;
+        throw std::runtime_error("read_gguf_nvfp4_expert_scales: missing NVFP4 scale tensor '" +
+                                 expect_name + "' for '" + std::string(weight_name) + "'");
+    }
+    std::vector<float> out(static_cast<std::size_t>(num_experts));
+    resolve_nvfp4_factors(raw, num_experts, out);
+    return out;
+}
+
 void reorder_nvfp4_down_experts(const void* ggml_data, int experts, int hidden, int inter,
                                 uint8_t* out_codes, uint8_t* out_scales) {
     if (!ggml_data || !out_codes || !out_scales) {
@@ -654,36 +822,12 @@ float pack_modelopt_nvfp4_gate_up_expert(const uint8_t* gate_codes, const uint8_
         throw std::invalid_argument("pack_modelopt_nvfp4_gate_up_expert: inter must be positive");
     }
     require_divisible(hidden, k_nvfp4_subblock_elems, "pack_modelopt_nvfp4_gate_up_expert");
-    if (!std::isfinite(gate_scale_2) || gate_scale_2 < 0.0f || !std::isfinite(up_scale_2) ||
-        up_scale_2 < 0.0f) {
-        throw std::invalid_argument(
-            "pack_modelopt_nvfp4_gate_up_expert: weight_scale_2 must be finite and non-negative");
-    }
-
-    const float merged_scale_2 = std::max(gate_scale_2, up_scale_2);
-    const bool rescale_gate = merged_scale_2 > 0.0f && gate_scale_2 != merged_scale_2;
-    const bool rescale_up = merged_scale_2 > 0.0f && up_scale_2 != merged_scale_2;
-    const float gate_ratio = rescale_gate ? (gate_scale_2 / merged_scale_2) : 1.0f;
-    const float up_ratio = rescale_up ? (up_scale_2 / merged_scale_2) : 1.0f;
+    const MergedNvfp4FactorPair fp = merge_nvfp4_factor_pair(
+        gate_scale_2, up_scale_2, "pack_modelopt_nvfp4_gate_up_expert");
 
     const std::size_t code_row_bytes = static_cast<std::size_t>(hidden / 2);
     const std::size_t scale_row_bytes =
         static_cast<std::size_t>(hidden / k_nvfp4_subblock_elems);
-
-    auto write_scales = [scale_row_bytes](const uint8_t* src, uint8_t* dst, bool rescale,
-                                          float ratio) {
-        if (!rescale) {
-            std::memcpy(dst, src, scale_row_bytes);
-            return;
-        }
-        if (ratio == 0.0f) {
-            std::memset(dst, 0, scale_row_bytes);
-            return;
-        }
-        for (std::size_t j = 0; j < scale_row_bytes; ++j) {
-            dst[j] = seppia::f32_to_fp8_e4m3(seppia::fp8_e4m3_to_f32(src[j]) * ratio);
-        }
-    };
 
     for (int r = 0; r < inter; ++r) {
         const auto ru = static_cast<std::size_t>(r);
@@ -694,12 +838,18 @@ float pack_modelopt_nvfp4_gate_up_expert(const uint8_t* gate_codes, const uint8_
                     code_row_bytes);
         std::memcpy(out_codes + dst_up * code_row_bytes, up_codes + ru * code_row_bytes,
                     code_row_bytes);
-        write_scales(gate_scales + ru * scale_row_bytes, out_scales + dst_gate * scale_row_bytes,
-                     rescale_gate, gate_ratio);
-        write_scales(up_scales + ru * scale_row_bytes, out_scales + dst_up * scale_row_bytes,
-                     rescale_up, up_ratio);
+        uint8_t* gate_sc_dst = out_scales + dst_gate * scale_row_bytes;
+        uint8_t* up_sc_dst = out_scales + dst_up * scale_row_bytes;
+        std::memcpy(gate_sc_dst, gate_scales + ru * scale_row_bytes, scale_row_bytes);
+        if (fp.rescale_gate) {
+            rescale_fp8_scales_inplace(gate_sc_dst, scale_row_bytes, fp.gate_ratio);
+        }
+        std::memcpy(up_sc_dst, up_scales + ru * scale_row_bytes, scale_row_bytes);
+        if (fp.rescale_up) {
+            rescale_fp8_scales_inplace(up_sc_dst, scale_row_bytes, fp.up_ratio);
+        }
     }
-    return merged_scale_2;
+    return fp.merged;
 }
 
 void pack_modelopt_nvfp4_gate_up_batch(const uint8_t* gate_codes, const uint8_t* gate_scales,
@@ -742,6 +892,12 @@ void pack_modelopt_nvfp4_gate_up_batch(const uint8_t* gate_codes, const uint8_t*
 void resolve_nvfp4_factors(std::span<const float> gguf_scale, int experts, std::span<float> out_factors) {
     if (experts <= 0 || out_factors.size() != static_cast<std::size_t>(experts)) {
         throw std::invalid_argument("resolve_nvfp4_factors: out_factors size must equal experts");
+    }
+    for (float v : gguf_scale) {
+        if (!std::isfinite(v) || v < 0.0f) {
+            throw std::runtime_error(
+                "resolve_nvfp4_factors: non-finite or negative scale");
+        }
     }
     if (gguf_scale.empty()) {
         std::fill(out_factors.begin(), out_factors.end(), 1.0f);
@@ -850,6 +1006,134 @@ void dequant_nvfp4_native_row_f32(const uint8_t* codes, const uint8_t* scales, i
             y[2 * i + 1] = (k_e2m1_values[c[i] >> 4] * scale) * global_scale;
         }
     }
+}
+
+namespace {
+
+constexpr bool is_scalar_fp8_storage(weights::Storage type) noexcept {
+    return type == weights::Storage::fp8_e4m3 || type == weights::Storage::fp8_e5m2 ||
+           type == weights::Storage::fp8_e8m0;
+}
+
+constexpr bool supports_dequant_row_f32(weights::Storage type) noexcept {
+    switch (type) {
+        case weights::Storage::q4_0:
+        case weights::Storage::q4_1:
+        case weights::Storage::q5_0:
+        case weights::Storage::q5_1:
+        case weights::Storage::q8_0:
+        case weights::Storage::q2_0:
+        case weights::Storage::q2_k:
+        case weights::Storage::q3_k:
+        case weights::Storage::q4_k:
+        case weights::Storage::q5_k:
+        case weights::Storage::q6_k:
+        case weights::Storage::iq1_s:
+        case weights::Storage::iq1_m:
+        case weights::Storage::iq2_xxs:
+        case weights::Storage::iq2_xs:
+        case weights::Storage::iq2_s:
+        case weights::Storage::iq3_xxs:
+        case weights::Storage::iq3_s:
+        case weights::Storage::iq4_nl:
+        case weights::Storage::iq4_xs:
+        case weights::Storage::mxfp4:
+        case weights::Storage::nvfp4_ggml:
+        case weights::Storage::mxfp8_ggml:
+            return true;
+        default:
+            return false;
+    }
+}
+
+}  // namespace
+
+std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
+                                   const checkpoint::TensorInfo& info,
+                                   float global_scale) {
+    if (weights::is_float_storage(info.storage) ||
+        (info.source_container == weights::Container::safetensors &&
+         is_scalar_fp8_storage(info.storage))) {
+        return bundle.read_f32(info.name);
+    }
+
+    if (is_scalar_fp8_storage(info.storage)) {
+        const std::size_t numel = info.numel();
+        std::vector<std::byte> owned;
+        const std::byte* src = info.data;
+        if (src == nullptr && info.bytes > 0) {
+            owned.resize(info.bytes);
+            bundle.read_bytes(info.name, owned.data(), owned.size());
+            src = owned.data();
+        }
+        return seppia::decode_scalar_f32(info.storage, src, info.bytes, numel,
+                                         "read_tensor_f32: " + info.name, true);
+    }
+
+    if (!supports_dequant_row_f32(info.storage)) {
+        throw std::runtime_error("read_tensor_f32: unsupported storage for " + info.name);
+    }
+    if (info.shape.empty()) {
+        throw std::runtime_error("read_tensor_f32: quantized tensor has empty shape: " + info.name);
+    }
+    const bool is_gguf = (info.source_container == weights::Container::gguf);
+    const int64_t raw_cols = is_gguf ? info.shape.front() : info.shape.back();
+    if (raw_cols <= 0 || raw_cols > std::numeric_limits<int>::max()) {
+        throw std::runtime_error("read_tensor_f32: invalid quantized row width for " + info.name);
+    }
+    const std::size_t cols = static_cast<std::size_t>(raw_cols);
+    std::size_t rows = 1;
+    const std::size_t dim_begin = is_gguf ? 1u : 0u;
+    const std::size_t dim_end = is_gguf ? info.shape.size() : (info.shape.size() - 1u);
+    for (std::size_t d = dim_begin; d < dim_end; ++d) {
+        const int64_t dim = info.shape[d];
+        if (dim <= 0 ||
+            rows > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(dim)) {
+            throw std::runtime_error("read_tensor_f32: invalid quantized row count for " + info.name);
+        }
+        rows *= static_cast<std::size_t>(dim);
+    }
+    const auto row_bytes = weights::storage_bytes(info.storage, cols, 1);
+    const auto total_bytes = weights::storage_bytes(info.storage, cols, rows);
+    if (!row_bytes.has_value() || !total_bytes.has_value() || info.bytes != *total_bytes) {
+        throw std::runtime_error("read_tensor_f32: quantized byte size mismatch for " + info.name);
+    }
+    if (rows > std::numeric_limits<std::size_t>::max() / cols) {
+        throw std::overflow_error("read_tensor_f32: element count overflow for " + info.name);
+    }
+
+    std::vector<std::byte> owned;
+    const std::byte* src = info.data;
+    if (src == nullptr && info.bytes > 0) {
+        owned.resize(info.bytes);
+        bundle.read_bytes(info.name, owned.data(), owned.size());
+        src = owned.data();
+    }
+
+    std::vector<float> out(rows * cols);
+    const int cols_i = static_cast<int>(cols);
+    for (std::size_t r = 0; r < rows; ++r) {
+        dequant_row_f32(info.storage, src + r * *row_bytes, cols_i, out.data() + r * cols,
+                        global_scale);
+    }
+    return out;
+}
+
+std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
+                                   std::string_view name,
+                                   float global_scale) {
+    return read_tensor_f32(bundle, bundle.require(name), global_scale);
+}
+
+std::vector<float> read_norm_f32(const checkpoint::Bundle& bundle, std::string_view name,
+                                 std::size_t count, bool add_one) {
+    const auto& t = bundle.require(name);
+    SEPPIA_CHECK(count == 0 || count == t.numel(), "norm shape mismatch for " + t.name);
+    auto vals = read_tensor_f32(bundle, t);
+    if (add_one) {
+        for (auto& v : vals) v += 1.0f;
+    }
+    return vals;
 }
 
 }  // namespace seppia::model

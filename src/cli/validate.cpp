@@ -1,6 +1,7 @@
 #include "cli/args.h"
 #include "cli/bench_suite.h"
 #include "cli/commands.h"
+#include "cli/validate_core.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/validate.h"
@@ -29,39 +30,23 @@
 namespace seppia::cli {
 namespace {
 
-constexpr std::array<char, 8> k_logits_magic = {'S', 'E', 'P', 'L', 'O', 'G', '1', '\0'};
-
-struct StageMetrics {
-    double kl = 0.0;
-    double max_diff = 0.0;
-    double rmse = 0.0;
-    double cosine = 0.0;
-    bool top1 = false;
-};
-
-struct Totals {
-    int stages = 0;
-    int top1 = 0;
-    double max_kl = 0.0;
-    double sum_kl = 0.0;
-    double sum_rmse = 0.0;
-    double max_rmse = 0.0;
-    double sum_cosine = 0.0;
-    double min_cosine = 1.0;
-    double max_diff = 0.0;
-
-    void add(const StageMetrics& s) {
-        ++stages;
-        top1 += s.top1 ? 1 : 0;
-        sum_kl += s.kl;
-        max_kl = std::max(max_kl, s.kl);
-        sum_rmse += s.rmse;
-        max_rmse = std::max(max_rmse, s.rmse);
-        sum_cosine += s.cosine;
-        min_cosine = stages == 1 ? s.cosine : std::min(min_cosine, s.cosine);
-        max_diff = std::max(max_diff, s.max_diff);
-    }
-};
+using validate_core::GoldenCase;
+using validate_core::GoldenDocument;
+using validate_core::LogitsFileFormat;
+using validate_core::StageMetrics;
+using validate_core::Thresholds;
+using validate_core::Totals;
+using validate_core::argmax_token;
+using validate_core::build_summary_json;
+using validate_core::compare_full_logits;
+using validate_core::compare_logits;
+using validate_core::has_json_extension;
+using validate_core::k_logits_magic;
+using validate_core::make_stage_fingerprint;
+using validate_core::parse_golden_document;
+using validate_core::resolve_thresholds;
+using validate_core::sniff_logits_format;
+using validate_core::verify_case_prompt_ids;
 
 constexpr double k_gap_edges[5] = {0.1, 0.25, 0.5, 1.0, 2.0};
 
@@ -75,13 +60,8 @@ struct Gaps {
 
 nlohmann::json load_json(const std::filesystem::path& path) {
     std::ifstream in(path);
-    if (!in) throw std::runtime_error("cannot open " + path.string());
+    if (!in) throw std::runtime_error("cannot open " + os::path_utf8(path));
     return nlohmann::json::parse(in);
-}
-
-int32_t argmax_token(std::span<const float> logits) {
-    if (logits.empty()) throw std::runtime_error("empty logits vector");
-    return static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
 }
 
 nlohmann::ordered_json prompt_messages(const nlohmann::json& item) {
@@ -100,91 +80,6 @@ text::RenderedPrompt render_prompt_item(const text::ChatFormat& fmt, const nlohm
     return fmt.render(prompt_messages(item), nlohmann::ordered_json(), chat_opts);
 }
 
-StageMetrics compare_logits(const nlohmann::json& golden, const std::vector<float>& logits) {
-    const int arg = argmax_token(logits);
-    const double mx = static_cast<double>(logits[static_cast<std::size_t>(arg)]);
-    double sum_exp = 0.0;
-    for (float v : logits) sum_exp += std::exp(static_cast<double>(v) - mx);
-    const double lse_c = mx + std::log(sum_exp);
-    const double lse_g = golden.at("logsumexp").get<double>();
-    const auto& ids = golden.at("top_ids");
-    const auto& vals = golden.at("top_logits");
-
-    StageMetrics st;
-    double p_in = 0.0;
-    double q_in = 0.0;
-    for (std::size_t k = 0; k < ids.size(); ++k) {
-        const int id = ids[k].get<int>();
-        const double lp = vals[k].get<double>() - lse_g;
-        const double lq = static_cast<double>(logits[static_cast<std::size_t>(id)]) - lse_c;
-        const double p = std::exp(lp);
-        st.kl += p * (lp - lq);
-        p_in += p;
-        q_in += std::exp(lq);
-        st.max_diff = std::max(st.max_diff,
-                               std::fabs(vals[k].get<double>() - static_cast<double>(logits[static_cast<std::size_t>(id)])));
-    }
-    const double p_rem = std::max(0.0, 1.0 - p_in);
-    const double q_rem = std::max(1e-30, 1.0 - q_in);
-    if (p_rem > 0.0) st.kl += p_rem * std::log(p_rem / q_rem);
-    st.top1 = arg == ids[0].get<int>();
-    return st;
-}
-
-StageMetrics compare_full_logits(std::span<const float> ref, std::span<const float> cand) {
-    if (ref.size() != cand.size() || ref.empty()) {
-        throw std::runtime_error("logit vector size mismatch");
-    }
-    double max_r = -INFINITY;
-    double max_c = -INFINITY;
-    std::size_t arg_r = 0;
-    std::size_t arg_c = 0;
-    for (std::size_t i = 0; i < ref.size(); ++i) {
-        const double vr = static_cast<double>(ref[i]);
-        const double vc = static_cast<double>(cand[i]);
-        if (vr > max_r) {
-            max_r = vr;
-            arg_r = i;
-        }
-        if (vc > max_c) {
-            max_c = vc;
-            arg_c = i;
-        }
-    }
-    double sum_r = 0.0;
-    double sum_c = 0.0;
-    for (std::size_t i = 0; i < ref.size(); ++i) {
-        sum_r += std::exp(static_cast<double>(ref[i]) - max_r);
-        sum_c += std::exp(static_cast<double>(cand[i]) - max_c);
-    }
-    const double lse_r = max_r + std::log(sum_r);
-    const double lse_c = max_c + std::log(sum_c);
-
-    StageMetrics st;
-    double sq_err = 0.0;
-    double dot = 0.0;
-    double nr = 0.0;
-    double nc = 0.0;
-    for (std::size_t i = 0; i < ref.size(); ++i) {
-        const double vr = static_cast<double>(ref[i]);
-        const double vc = static_cast<double>(cand[i]);
-        const double lp = vr - lse_r;
-        const double lq = vc - lse_c;
-        st.kl += std::exp(lp) * (lp - lq);
-        const double d = vc - vr;
-        sq_err += d * d;
-        st.max_diff = std::max(st.max_diff, std::fabs(d));
-        dot += vr * vc;
-        nr += vr * vr;
-        nc += vc * vc;
-    }
-    st.kl = std::max(0.0, st.kl);
-    st.rmse = std::sqrt(sq_err / static_cast<double>(ref.size()));
-    st.cosine = (nr > 0.0 && nc > 0.0) ? (dot / std::sqrt(nr * nc)) : 0.0;
-    st.top1 = arg_r == arg_c;
-    return st;
-}
-
 bool matches_filter(const std::string& name, const std::string& filter) {
     if (filter.empty()) return true;
     for (const std::string_view part : parse::split(filter, ',')) {
@@ -199,7 +94,7 @@ void run_pieces(const Options& opt, const std::vector<nlohmann::json>& cases, To
         const std::string name = c.at("name").get<std::string>();
         const std::vector<int32_t> ids = c.at("prompt_ids").get<std::vector<int32_t>>();
         const std::vector<float> pre_logits = session.prefill_logits(ids);
-        const StageMetrics pre = compare_logits(c.at("prefill"), pre_logits);
+        const StageMetrics pre = compare_golden_logits(c.at("prefill"), pre_logits);
         tot.add(pre);
         std::printf("%-22s prefill (%5zu tokens): KL %.3e  top1 %s  max|dlogit| %.4f\n",
                     name.c_str(), ids.size(), pre.kl, pre.top1 ? "ok" : "MISS", pre.max_diff);
@@ -212,7 +107,7 @@ void run_pieces(const Options& opt, const std::vector<nlohmann::json>& cases, To
         for (const auto& step : c.at("decode")) {
             const std::vector<float> dec_logits = session.decode_logits(
                 step.at("input_token").get<int32_t>(), step.at("pos").get<int>());
-            const StageMetrics s = compare_logits(step, dec_logits);
+            const StageMetrics s = compare_golden_logits(step, dec_logits);
             tot.add(s);
             sum_kl += s.kl;
             max_kl = std::max(max_kl, s.kl);
@@ -267,6 +162,11 @@ PathGapResult check_token_gaps(validate::LogitsSession& session, std::span<const
         }
         const int32_t best = argmax_token(logits);
         if (best == out[k]) continue;
+        if (out[k] < 0 || static_cast<std::size_t>(out[k]) >= logits.size()) {
+            throw std::out_of_range("emitted token id " + std::to_string(out[k]) +
+                                    " out of logits range [0, " + std::to_string(logits.size()) +
+                                    ")");
+        }
         ++r.non_argmax;
         if (r.first_diff < 0) r.first_diff = static_cast<int>(k);
         const double gap = static_cast<double>(logits[static_cast<std::size_t>(best)]) -
@@ -290,9 +190,7 @@ void run_path(Options opt, const std::vector<nlohmann::json>& cases, int path_to
               double tie_margin, double max_gap_rate, Totals& tot, Gaps& gaps) {
     std::size_t longest = 0;
     for (const auto& c : cases) longest = std::max(longest, c.at("prompt_ids").size());
-    const int needed = static_cast<int>(((longest + static_cast<std::size_t>(path_tokens) + 64 + 4095) / 4096) * 4096);
-    const int cur = opt.overrides.ctx.has_value() ? opt.overrides.ctx->tokens : 8192;
-    opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, std::max(cur, needed)};
+    opt.overrides.ctx = compute_path_ctx(opt, longest, path_tokens);
 
     std::vector<std::vector<int32_t>> emitted(cases.size());
     {
@@ -314,7 +212,7 @@ void run_path(Options opt, const std::vector<nlohmann::json>& cases, int path_to
         }
     }
 
-    opt.overrides.drafter = draft::Kind::none;
+    opt = make_phase2_logits_options(opt);
     validate::LogitsSession session(opt);
     for (std::size_t i = 0; i < cases.size(); ++i) {
         const std::string name = cases[i].at("name").get<std::string>();
@@ -339,6 +237,64 @@ int run_record_logits(const Options& opt, const std::filesystem::path& prompts_p
     const nlohmann::json prompts = load_json(prompts_path);
     const text::ChatFormat fmt = models::load_chat_format(opt.model_path);
     validate::LogitsSession session(opt);
+
+    if (has_json_extension(out_path)) {
+        const models::DetectedModel det = models::detect_model(opt.model_path);
+        const models::Family* fam = models::find_family(det.family);
+        nlohmann::ordered_json cases_json = nlohmann::ordered_json::array();
+        std::size_t total_stages = 0;
+        for (const auto& item : prompts) {
+            const std::string name = item.at("name").get<std::string>();
+            const nlohmann::ordered_json msgs = prompt_messages(item);
+            const text::RenderedPrompt rendered = render_prompt_item(fmt, item, effort);
+            const std::vector<float> pre_logits = session.prefill_logits(rendered.ids);
+            nlohmann::ordered_json pre_fp = make_stage_fingerprint(pre_logits);
+            int32_t next_tok = argmax_token(pre_logits);
+            ++total_stages;
+
+            nlohmann::ordered_json dec_arr = nlohmann::ordered_json::array();
+            std::vector<int32_t> greedy_tokens;
+            greedy_tokens.reserve(static_cast<std::size_t>(std::max(0, decode_steps)) + 1u);
+            greedy_tokens.push_back(next_tok);
+            for (int s = 0; s < decode_steps; ++s) {
+                const int pos = static_cast<int>(rendered.ids.size()) + s;
+                const std::vector<float> dec_logits = session.decode_logits(next_tok, pos);
+                nlohmann::ordered_json step_fp = make_stage_fingerprint(dec_logits);
+                step_fp["input_token"] = next_tok;
+                step_fp["pos"] = pos;
+                dec_arr.push_back(std::move(step_fp));
+                next_tok = argmax_token(dec_logits);
+                greedy_tokens.push_back(next_tok);
+                ++total_stages;
+            }
+
+            nlohmann::ordered_json entry;
+            entry["name"] = name;
+            entry["messages"] = msgs;
+            if (const std::string eff = item.value("effort", effort); !eff.empty()) {
+                entry["effort"] = eff;
+            }
+            entry["prompt_ids"] = rendered.ids;
+            entry["prefill"] = std::move(pre_fp);
+            entry["decode"] = std::move(dec_arr);
+            entry["greedy_tokens"] = std::move(greedy_tokens);
+            cases_json.push_back(std::move(entry));
+            std::printf("%-22s recorded %zu prompt tok + %d decode steps (json)\n",
+                        name.c_str(), rendered.ids.size(), std::max(0, decode_steps));
+        }
+
+        nlohmann::ordered_json doc;
+        doc["schema_version"] = 1;
+        doc["family"] = fam != nullptr ? std::string(fam->name) : std::string("unknown");
+        doc["checkpoint_id"] = opt.model_path.filename().string();
+        doc["reference_oracle"] = "seppia_bf16_eager";
+        doc["max_kl_budget"] = 0.005;
+        doc["min_top1_agreement"] = 1.0;
+        doc["cases"] = std::move(cases_json);
+        bench::write_json(out_path, doc);
+        std::printf("recorded %zu stages to %s\n", total_stages, out_path.string().c_str());
+        return 0;
+    }
 
     nlohmann::ordered_json header_cases = nlohmann::ordered_json::array();
     std::vector<std::vector<float>> stage_logits;
@@ -393,22 +349,166 @@ int run_record_logits(const Options& opt, const std::filesystem::path& prompts_p
     return 0;
 }
 
-int run_compare_logits(const Options& opt, const std::filesystem::path& ref_path,
-                       double max_kl, double max_mean_kl, double min_top1,
-                       const std::filesystem::path& json_out) {
-    std::ifstream in(ref_path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot open " + ref_path.string());
-    std::array<char, 8> magic{};
-    in.read(magic.data(), static_cast<std::streamsize>(magic.size()));
-    if (!in || magic != k_logits_magic) throw std::runtime_error("invalid logits file header");
-    uint64_t header_bytes = 0;
-    in.read(reinterpret_cast<char*>(&header_bytes), sizeof(header_bytes));
-    std::string header_str(static_cast<std::size_t>(header_bytes), '\0');
-    in.read(header_str.data(), static_cast<std::streamsize>(header_bytes));
-    if (!in) throw std::runtime_error("truncated logits file header");
+std::pair<bool, nlohmann::ordered_json> eval_shape_totals(const char* label, const Totals& t,
+                                                          const Thresholds& thr) {
+    const double top1 = t.top1_rate();
+    const double mean_kl = t.mean_kl();
+    const double mean_rmse = t.mean_rmse();
+    const double mean_cosine = t.mean_cosine();
+    const bool pass = t.passes(thr.max_kl, thr.max_mean_kl, thr.min_top1);
+    std::printf(
+        "  shape %-16s %s: %d stages, top1 %.4f (%d/%d), KL mean %.3e max %.3e, non_finite %d, "
+        "RMSE %.4f, cos %.6f\n",
+        label, pass ? "PASS" : "FAIL", t.stages, top1, t.top1, t.stages, mean_kl, t.max_kl,
+        t.non_finite_stages, mean_rmse, mean_cosine);
+    nlohmann::ordered_json j;
+    j["pass"] = pass;
+    j["stages"] = t.stages;
+    j["top1_matches"] = t.top1;
+    j["top1_rate"] = top1;
+    j["mean_kl"] = mean_kl;
+    j["max_kl"] = t.max_kl;
+    j["non_finite_stages"] = t.non_finite_stages;
+    j["mean_rmse"] = mean_rmse;
+    j["max_rmse"] = t.max_rmse;
+    j["mean_cosine"] = mean_cosine;
+    j["min_cosine"] = t.min_cosine;
+    j["max_abs_diff"] = t.max_diff;
+    return {pass, std::move(j)};
+}
 
-    const nlohmann::json header = nlohmann::json::parse(header_str);
-    const std::size_t vocab_size = header.at("vocab_size").get<std::size_t>();
+int run_compare_logits_json(const Options& opt, const std::filesystem::path& ref_path,
+                            bool has_max_kl_override, double max_kl_override,
+                            bool has_max_mean_kl_override, double max_mean_kl_override,
+                            bool has_min_top1_override, double min_top1_override,
+                            const std::string& effort, const std::filesystem::path& json_out) {
+    const GoldenDocument doc = parse_golden_document(load_json(ref_path));
+    const Thresholds thr = resolve_thresholds(
+        doc, has_max_kl_override, max_kl_override, has_max_mean_kl_override, max_mean_kl_override,
+        has_min_top1_override, min_top1_override);
+
+    bool any_messages = false;
+    bool any_verify_m8 = false;
+    for (const GoldenCase& gc : doc.cases) {
+        if (gc.messages.has_value()) any_messages = true;
+        if (!gc.verify_m8.empty()) any_verify_m8 = true;
+    }
+
+    std::optional<text::ChatFormat> chat_fmt;
+    if (any_messages) {
+        chat_fmt.emplace(models::load_chat_format(opt.model_path));
+    }
+
+    validate::LogitsSession session(opt, /*enable_multi_shape=*/any_verify_m8);
+    const bool has_m8 = any_verify_m8 && session.supports_verify_width(8);
+
+    Totals tot_m1;
+    Totals tot_m8;
+    bool prompt_ids_match = true;
+    nlohmann::ordered_json case_reports = nlohmann::ordered_json::array();
+
+    for (const GoldenCase& gc : doc.cases) {
+        bool case_prompt_ok = true;
+        if (chat_fmt.has_value() && gc.messages.has_value()) {
+            std::vector<int32_t> rendered_ids;
+            case_prompt_ok = verify_case_prompt_ids(*chat_fmt, gc, effort, &rendered_ids);
+            if (!case_prompt_ok) {
+                prompt_ids_match = false;
+                std::fprintf(stderr,
+                             "seppia validate: case '%s' prompt_ids mismatch (rendered %zu != golden %zu)\n",
+                             gc.name.c_str(), rendered_ids.size(), gc.prompt_ids.size());
+            }
+        }
+
+        Totals case_tot;
+        const std::vector<float> pre_logits = session.prefill_logits(gc.prompt_ids);
+        const StageMetrics pre = compare_logits(gc.prefill, pre_logits);
+        tot_m1.add(pre);
+        case_tot.add(pre);
+
+        std::vector<int32_t> dec_toks;
+        dec_toks.reserve(gc.decode.size());
+        for (const auto& step : gc.decode) {
+            dec_toks.push_back(step.input_token);
+            const std::vector<float> dec_logits = session.decode_logits(step.input_token, step.pos);
+            const StageMetrics m = compare_logits(step.fingerprint, dec_logits);
+            tot_m1.add(m);
+            case_tot.add(m);
+        }
+
+        if (has_m8 && !gc.verify_m8.empty() && !dec_toks.empty()) {
+            const auto rows_m8 = session.verify_width_logits(gc.prompt_ids, dec_toks, 8);
+            const std::size_t n_cmp = std::min(rows_m8.size(), gc.verify_m8.size());
+            for (std::size_t r = 0; r < n_cmp; ++r) {
+                tot_m8.add(compare_logits(gc.verify_m8[r], rows_m8[r]));
+            }
+        }
+
+        std::printf("%-22s (%2d stages): KL mean %.3e max %.3e  top1 %d/%d  non_finite %d  prompt_ids %s\n",
+                    gc.name.c_str(), case_tot.stages, case_tot.mean_kl(), case_tot.max_kl,
+                    case_tot.top1, case_tot.stages, case_tot.non_finite_stages,
+                    case_prompt_ok ? "ok" : "MISMATCH");
+
+        nlohmann::ordered_json cr;
+        cr["name"] = gc.name;
+        cr["stages"] = case_tot.stages;
+        cr["top1_matches"] = case_tot.top1;
+        cr["top1_rate"] = case_tot.top1_rate();
+        cr["mean_kl"] = case_tot.mean_kl();
+        cr["max_kl"] = case_tot.max_kl;
+        cr["non_finite_stages"] = case_tot.non_finite_stages;
+        cr["prompt_ids_match"] = case_prompt_ok;
+        cr["max_abs_diff"] = case_tot.max_diff;
+        case_reports.push_back(std::move(cr));
+    }
+
+    const auto [m1_ok, m1_json] = eval_shape_totals("M=1", tot_m1, thr);
+    nlohmann::ordered_json shapes;
+    shapes["m1"] = m1_json;
+    bool ok = m1_ok && prompt_ids_match;
+    if (tot_m8.stages > 0) {
+        const auto [m8_ok, m8_json] = eval_shape_totals("M=8 (graph)", tot_m8, thr);
+        shapes["m8"] = m8_json;
+        ok = ok && m8_ok;
+    }
+
+    std::printf(
+        "%s: %d M=1 stages, top1 %.4f (%d/%d), KL mean %.3e max %.3e, non_finite %d, prompt_ids %s\n",
+        ok ? "PASS" : "FAIL", tot_m1.stages, tot_m1.top1_rate(), tot_m1.top1, tot_m1.stages,
+        tot_m1.mean_kl(), tot_m1.max_kl, tot_m1.non_finite_stages,
+        prompt_ids_match ? "ok" : "MISMATCH");
+
+    if (!json_out.empty()) {
+        bench::write_json(
+            json_out,
+            build_summary_json(ok, tot_m1, prompt_ids_match, doc.reference_oracle,
+                               std::move(shapes), std::move(case_reports)));
+    }
+    return ok ? 0 : 1;
+}
+
+int run_compare_logits(const Options& opt, const std::filesystem::path& ref_path,
+                       bool has_max_kl_override, double max_kl_override,
+                       bool has_max_mean_kl_override, double max_mean_kl_override,
+                       bool has_min_top1_override, double min_top1_override,
+                       const std::string& effort, const std::filesystem::path& json_out) {
+    if (sniff_logits_format(ref_path) == LogitsFileFormat::json_golden) {
+        return run_compare_logits_json(opt, ref_path, has_max_kl_override, max_kl_override,
+                                       has_max_mean_kl_override, max_mean_kl_override,
+                                       has_min_top1_override, min_top1_override, effort, json_out);
+    }
+
+    const Thresholds thr{
+        .max_kl = has_max_kl_override ? max_kl_override : 0.15,
+        .max_mean_kl = has_max_mean_kl_override ? max_mean_kl_override : 0.02,
+        .min_top1 = has_min_top1_override ? min_top1_override : 0.99,
+    };
+
+    std::ifstream in(ref_path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot open " + os::path_utf8(ref_path));
+    const LogitsBinaryHeader bin_hdr = read_logits_binary_header(in);
+    const nlohmann::json& header = bin_hdr.doc;
+    const std::size_t vocab_size = bin_hdr.vocab_size;
     validate::LogitsSession session(opt, /*enable_multi_shape=*/true);
     const bool has_m8 = session.supports_verify_width(8);
     const bool has_r20 = session.supports_batch_verify(4, 20);
@@ -467,93 +567,53 @@ int run_compare_logits(const Options& opt, const std::filesystem::path& ref_path
             }
         }
 
-        const double c_mean_kl = case_tot.sum_kl / case_tot.stages;
-        const double c_mean_rmse = case_tot.sum_rmse / case_tot.stages;
-        const double c_mean_cos = case_tot.sum_cosine / case_tot.stages;
         std::printf("%-22s (%2d stages): KL mean %.3e max %.3e  top1 %d/%d  RMSE %.4f  cos %.6f\n",
-                    name.c_str(), case_tot.stages, c_mean_kl, case_tot.max_kl, case_tot.top1,
-                    case_tot.stages, c_mean_rmse, c_mean_cos);
+                    name.c_str(), case_tot.stages, case_tot.mean_kl(), case_tot.max_kl,
+                    case_tot.top1, case_tot.stages, case_tot.mean_rmse(), case_tot.mean_cosine());
 
         nlohmann::ordered_json cr;
         cr["name"] = name;
         cr["stages"] = case_tot.stages;
         cr["top1_matches"] = case_tot.top1;
-        cr["top1_rate"] = static_cast<double>(case_tot.top1) / case_tot.stages;
-        cr["mean_kl"] = c_mean_kl;
+        cr["top1_rate"] = case_tot.top1_rate();
+        cr["mean_kl"] = case_tot.mean_kl();
         cr["max_kl"] = case_tot.max_kl;
-        cr["mean_rmse"] = c_mean_rmse;
-        cr["mean_cosine"] = c_mean_cos;
+        cr["non_finite_stages"] = case_tot.non_finite_stages;
+        cr["mean_rmse"] = case_tot.mean_rmse();
+        cr["mean_cosine"] = case_tot.mean_cosine();
         cr["max_abs_diff"] = case_tot.max_diff;
         case_reports.push_back(std::move(cr));
     }
 
-    auto eval_shape = [&](const char* label, const Totals& t) -> std::pair<bool, nlohmann::ordered_json> {
-        const double top1 = t.stages > 0 ? static_cast<double>(t.top1) / t.stages : 0.0;
-        const double mean_kl = t.stages > 0 ? t.sum_kl / t.stages : 0.0;
-        const double mean_rmse = t.stages > 0 ? t.sum_rmse / t.stages : 0.0;
-        const double mean_cosine = t.stages > 0 ? t.sum_cosine / t.stages : 0.0;
-        const bool pass =
-            t.stages > 0 && t.max_kl <= max_kl && mean_kl <= max_mean_kl && top1 >= min_top1;
-        std::printf("  shape %-16s %s: %d stages, top1 %.4f (%d/%d), KL mean %.3e max %.3e, RMSE %.4f, cos %.6f\n",
-                    label, pass ? "PASS" : "FAIL", t.stages, top1, t.top1, t.stages, mean_kl,
-                    t.max_kl, mean_rmse, mean_cosine);
-        nlohmann::ordered_json j;
-        j["pass"] = pass;
-        j["stages"] = t.stages;
-        j["top1_matches"] = t.top1;
-        j["top1_rate"] = top1;
-        j["mean_kl"] = mean_kl;
-        j["max_kl"] = t.max_kl;
-        j["mean_rmse"] = mean_rmse;
-        j["max_rmse"] = t.max_rmse;
-        j["mean_cosine"] = mean_cosine;
-        j["min_cosine"] = t.min_cosine;
-        j["max_abs_diff"] = t.max_diff;
-        return {pass, std::move(j)};
-    };
-
-    const auto [m1_ok, m1_json] = eval_shape("M=1", tot_m1);
+    const auto [m1_ok, m1_json] = eval_shape_totals("M=1", tot_m1, thr);
     nlohmann::ordered_json shapes;
     shapes["m1"] = m1_json;
     bool ok = m1_ok;
     if (tot_m8.stages > 0) {
-        const auto [m8_ok, m8_json] = eval_shape("M=8 (graph)", tot_m8);
+        const auto [m8_ok, m8_json] = eval_shape_totals("M=8 (graph)", tot_m8, thr);
         shapes["m8"] = m8_json;
         ok = ok && m8_ok;
     }
     if (tot_r20.stages > 0) {
-        const auto [r20_ok, r20_json] = eval_shape("R=20 (4x5 x2)", tot_r20);
+        const auto [r20_ok, r20_json] = eval_shape_totals("R=20 (4x5 x2)", tot_r20, thr);
         nlohmann::ordered_json r20_doc = r20_json;
         r20_doc["round2_stages"] = r20_round2_stages;
         shapes["r20"] = std::move(r20_doc);
         ok = ok && r20_ok;
     }
 
-    const double top1 = tot_m1.stages > 0 ? static_cast<double>(tot_m1.top1) / tot_m1.stages : 0.0;
-    const double mean_kl = tot_m1.stages > 0 ? tot_m1.sum_kl / tot_m1.stages : 0.0;
-    const double mean_rmse = tot_m1.stages > 0 ? tot_m1.sum_rmse / tot_m1.stages : 0.0;
-    const double mean_cosine = tot_m1.stages > 0 ? tot_m1.sum_cosine / tot_m1.stages : 0.0;
-
-    std::printf("%s: %d M=1 stages, top1 %.4f (%d/%d), KL mean %.3e max %.3e, RMSE %.4f, cos %.6f\n",
-                ok ? "PASS" : "FAIL", tot_m1.stages, top1, tot_m1.top1, tot_m1.stages, mean_kl,
-                tot_m1.max_kl, mean_rmse, mean_cosine);
+    std::printf(
+        "%s: %d M=1 stages, top1 %.4f (%d/%d), KL mean %.3e max %.3e, non_finite %d, RMSE %.4f, "
+        "cos %.6f\n",
+        ok ? "PASS" : "FAIL", tot_m1.stages, tot_m1.top1_rate(), tot_m1.top1, tot_m1.stages,
+        tot_m1.mean_kl(), tot_m1.max_kl, tot_m1.non_finite_stages, tot_m1.mean_rmse(),
+        tot_m1.mean_cosine());
 
     if (!json_out.empty()) {
-        nlohmann::ordered_json doc;
-        doc["pass"] = ok;
-        doc["stages"] = tot_m1.stages;
-        doc["top1_matches"] = tot_m1.top1;
-        doc["top1_rate"] = top1;
-        doc["mean_kl"] = mean_kl;
-        doc["max_kl"] = tot_m1.max_kl;
-        doc["mean_rmse"] = mean_rmse;
-        doc["max_rmse"] = tot_m1.max_rmse;
-        doc["mean_cosine"] = mean_cosine;
-        doc["min_cosine"] = tot_m1.min_cosine;
-        doc["max_abs_diff"] = tot_m1.max_diff;
-        doc["shapes"] = std::move(shapes);
-        doc["cases"] = std::move(case_reports);
-        bench::write_json(json_out, doc);
+        bench::write_json(
+            json_out,
+            build_summary_json(ok, tot_m1, true, "seplog1_binary", std::move(shapes),
+                               std::move(case_reports)));
     }
     return ok ? 0 : 1;
 }
@@ -618,7 +678,7 @@ int run_gen_prompts(const Options& opt, const std::filesystem::path& prompts_pat
 int run_verify_path(Options opt, const std::filesystem::path& gen_path, double tie_margin,
                     const std::filesystem::path& json_out) {
     const nlohmann::json gen_doc = load_json(gen_path);
-    opt.overrides.drafter = draft::Kind::none;
+    opt = make_phase2_logits_options(opt);
     validate::LogitsSession session(opt);
 
     Gaps gaps;
@@ -683,30 +743,42 @@ int validate(int argc, char** argv) {
             std::cerr << ap.usage() << "seppia validate: error: MODEL path is required\n";
             return 2;
         }
+        if (f.engine.gpu_plan) {
+            return run_gpu_plan_dry_run(
+                base, !f.json_out.empty(),
+                f.json_out.empty() ? std::filesystem::path{} : os::path_from_utf8(f.json_out));
+        }
 
         if (!f.record_logits_path.empty()) {
             if (f.prompts_path.empty()) {
                 std::cerr << "seppia validate: --record-logits requires --prompts FILE\n";
                 return 2;
             }
-            return run_record_logits(base, f.prompts_path, f.record_logits_path, f.decode_steps, f.effort);
+            return run_record_logits(base, os::path_from_utf8(f.prompts_path),
+                                     os::path_from_utf8(f.record_logits_path), f.decode_steps,
+                                     f.effort);
         }
         if (!f.compare_logits_path.empty()) {
-            const double cmp_max_kl = ap.given("--max-kl") ? f.max_kl : 0.15;
-            const double cmp_max_mean_kl = ap.given("--max-mean-kl") ? f.max_mean_kl : 0.02;
-            const double cmp_min_top1 = ap.given("--min-top1") ? f.min_top1 : 0.99;
-            return run_compare_logits(base, f.compare_logits_path, cmp_max_kl, cmp_max_mean_kl,
-                                      cmp_min_top1, f.json_out);
+            return run_compare_logits(base, os::path_from_utf8(f.compare_logits_path),
+                                      ap.given("--max-kl"), f.max_kl, ap.given("--max-mean-kl"),
+                                      f.max_mean_kl, ap.given("--min-top1"), f.min_top1, f.effort,
+                                      f.json_out.empty() ? std::filesystem::path{}
+                                                         : os::path_from_utf8(f.json_out));
         }
         if (!f.verify_path_file.empty()) {
-            return run_verify_path(base, f.verify_path_file, f.tie_margin, f.json_out);
+            return run_verify_path(base, os::path_from_utf8(f.verify_path_file), f.tie_margin,
+                                   f.json_out.empty() ? std::filesystem::path{}
+                                                      : os::path_from_utf8(f.json_out));
         }
         if (f.gen_tokens > 0) {
             if (f.prompts_path.empty()) {
                 std::cerr << "seppia validate: --gen-tokens requires --prompts FILE\n";
                 return 2;
             }
-            return run_gen_prompts(base, f.prompts_path, f.gen_tokens, f.effort, f.temperature, f.json_out);
+            return run_gen_prompts(base, os::path_from_utf8(f.prompts_path), f.gen_tokens, f.effort,
+                                   f.temperature,
+                                   f.json_out.empty() ? std::filesystem::path{}
+                                                      : os::path_from_utf8(f.json_out));
         }
 
         const std::filesystem::path golden_dir = os::path_from_utf8(f.golden);
@@ -789,11 +861,10 @@ int validate(int argc, char** argv) {
             }
         }
 
-        const double top1 = tot.stages > 0 ? static_cast<double>(tot.top1) / tot.stages : 0.0;
-        const double mean_kl = tot.stages > 0 ? tot.sum_kl / tot.stages : 0.0;
+        const double top1 = tot.top1_rate();
+        const double mean_kl = tot.mean_kl();
         const bool skip_kl = f.generate_mode || f.path_tokens > 0;
-        bool ok = (skip_kl || (tot.max_kl <= f.max_kl && mean_kl <= f.max_mean_kl)) &&
-                  top1 >= (f.path_tokens > 0 ? 1.0 : f.min_top1);
+        bool ok = tot.passes(f.max_kl, f.max_mean_kl, f.path_tokens > 0 ? 1.0 : f.min_top1, !skip_kl);
         if (f.path_tokens > 0) {
             const double rate = gaps.tokens > 0
                                     ? 1e4 * static_cast<double>(gaps.over_margin) / static_cast<double>(gaps.tokens)
@@ -807,8 +878,13 @@ int validate(int argc, char** argv) {
             }
             std::printf("\n");
         }
-        std::printf("%s: %d stages, top1 %.3f, KL mean %.3e max %.3e\n",
-                    ok ? "PASS" : "FAIL", tot.stages, top1, mean_kl, tot.max_kl);
+        std::printf("%s: %d stages, top1 %.3f, KL mean %.3e max %.3e, non_finite %d\n",
+                    ok ? "PASS" : "FAIL", tot.stages, top1, mean_kl, tot.max_kl,
+                    tot.non_finite_stages);
+        if (!f.json_out.empty()) {
+            const std::string oracle = manifest.value("reference_oracle", std::string("golden_dir"));
+            bench::write_json(f.json_out, build_summary_json(ok, tot, true, oracle));
+        }
         return ok ? 0 : 1;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "seppia validate: %s\n", e.what());

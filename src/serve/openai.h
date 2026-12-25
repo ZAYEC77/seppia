@@ -32,6 +32,10 @@ struct BadRequest : std::runtime_error {
     int status;
 };
 
+struct RequestCancelled : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct Bound {
     double value;
     const char* text;
@@ -39,9 +43,11 @@ struct Bound {
 
 struct ImageOptions {
     bool enabled = true;
+    bool allow_remote_urls = true;
     image::Limits limits{};
     int max_images = 16;
     int max_total_tokens = 32768;
+    int fetch_total_timeout_ms = 15000;
 };
 
 struct CacheBreakpointPlan {
@@ -72,16 +78,25 @@ struct ChatRequest {
     bool is_legacy_completions = false;
     std::string echo_prefix;
     std::string suffix;
+    bool cache_prompt = true;
 };
+
+class ImageCache;
 
 struct ParseOptions {
     bool structured_outputs = true;
     bool check_room = true;
     const CacheBreakpointPlan* cache_plan = nullptr;
     std::string_view default_effort{};
+    CancelToken cancel{};
+    ImageCache* image_cache = nullptr;
 };
 
+void validate_chat_body_cheap(const Json& body, bool structured_outputs);
+void validate_completions_body_cheap(const Json& body);
+
 const Json* find_non_null(const Json& body, const char* key);
+std::optional<bool> parse_bool_field(const Json& body, const char* key);
 std::optional<int64_t> parse_int_field(const Json& body, const char* key,
                                        std::optional<Bound> lo = std::nullopt,
                                        std::optional<Bound> hi = std::nullopt);

@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/parse.h"
 #include "core/url.h"
+#include "serve/media.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/kv.h"
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -102,11 +104,19 @@ std::vector<ImagePart> collect_images(const Json& messages) {
     for (std::size_t i = 0; i < messages.size(); ++i) {
         const Json& message = messages[i];
         if (!message.is_object()) continue;
+        const std::string* role = string_at(message, "role");
         const auto content = message.find("content");
         if (content == message.end() || !content->is_array()) continue;
         for (std::size_t j = 0; j < content->size(); ++j) {
             const Json& part = (*content)[j];
             if (!is_image_part(part)) continue;
+
+            if (role != nullptr && *role != "user" && *role != "tool") {
+                throw BadRequest(
+                    "image content parts are only supported in user and tool messages (got role '" +
+                        *role + "')",
+                    "messages");
+            }
 
             ImagePart found;
             found.where = "messages[" + std::to_string(i) + "].content[" + std::to_string(j) + "]";
@@ -135,9 +145,26 @@ std::vector<ImagePart> collect_images(const Json& messages) {
     return parts;
 }
 
+struct ExpandedImageSpan {
+    int start_pos = 0;
+    int token_count = 0;
+};
+
+CachedImage decode_uncached_image(image::Image img) {
+    CachedImage out{};
+    out.width_px = img.width_px;
+    out.height_px = img.height_px;
+    out.token_count = img.tokens();
+    out.pixel_hash = img.hash;
+    out.rgb = std::make_shared<const std::vector<uint8_t>>(std::move(img.rgb));
+    return out;
+}
+
 void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& options,
                    int32_t placeholder_id, int32_t image_start_id, int32_t image_end_id,
-                   std::vector<int32_t>& ids, std::vector<PromptImage>& images) {
+                   CancelToken cancel, ImageCache* image_cache, std::vector<int32_t>& ids,
+                   std::vector<PromptImage>& images,
+                   std::vector<ExpandedImageSpan>& spans_out) {
     const auto placeholders = std::count(ids.begin(), ids.end(), placeholder_id);
     if (placeholders != static_cast<std::ptrdiff_t>(parts.size())) {
         throw BadRequest(
@@ -145,40 +172,82 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
             "messages");
     }
 
-    std::vector<image::Image> decoded;
+    const auto fetch_deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(std::max(1, options.fetch_total_timeout_ms));
+    std::vector<CachedImage> decoded;
     decoded.reserve(parts.size());
     int64_t total_image_tokens = 0;
     for (const ImagePart& part : parts) {
+        if (cancel.is_requested()) {
+            throw RequestCancelled("request cancelled during image expansion");
+        }
         try {
             if (part.uri) {
                 if (parse::starts_with_icase(*part.uri, "data:")) {
-                    decoded.push_back(image::decode_data_uri(*part.uri, options.limits));
+                    if (image_cache != nullptr) {
+                        decoded.push_back(image_cache->decode_data_uri(*part.uri, options.limits));
+                    } else {
+                        decoded.push_back(
+                            decode_uncached_image(image::decode_data_uri(*part.uri, options.limits)));
+                    }
                 } else if (parse::starts_with_icase(*part.uri, "https://")) {
+                    if (log::is_zdr() || !options.allow_remote_urls) {
+                        throw BadRequest(part.where + ": remote image URLs are disabled in ZDR mode",
+                                         "messages");
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= fetch_deadline) {
+                        throw BadRequest(part.where + ": image URL fetch deadline exceeded",
+                                         "messages");
+                    }
+                    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            fetch_deadline - now)
+                                            .count();
+                    url::FetchOptions fopts{};
+                    fopts.timeout_ms = static_cast<int>(
+                        std::clamp<int64_t>(rem_ms, 1, std::numeric_limits<int>::max()));
+                    fopts.cancel = cancel;
                     url::FetchResult fetched;
                     try {
-                        fetched = url::fetch(*part.uri);
+                        fetched = url::fetch(*part.uri, fopts);
                     } catch (const std::exception& e) {
+                        if (cancel.is_requested()) {
+                            throw RequestCancelled("request cancelled during image URL fetch");
+                        }
                         if (!log::is_zdr()) {
                             log::warn("serve: image URL fetch rejected (" + part.where + "): " +
                                       e.what());
                         }
                         throw BadRequest(part.where + ": failed to fetch image URL", "messages");
                     }
+                    if (cancel.is_requested()) {
+                        throw RequestCancelled("request cancelled after image URL fetch");
+                    }
                     const std::span<const uint8_t> view(fetched.body.data(), fetched.body.size());
-                    decoded.push_back(image::decode(view, options.limits));
+                    if (image_cache != nullptr) {
+                        decoded.push_back(image_cache->decode_bytes(view, options.limits));
+                    } else {
+                        decoded.push_back(decode_uncached_image(image::decode(view, options.limits)));
+                    }
                 } else {
                     throw BadRequest(part.where + ": image URL must be a data: URI or https:// URL",
                                      "messages");
                 }
             } else {
-                const std::string raw = image::decode_base64(*part.base64);
-                const std::span<const uint8_t> view(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
-                decoded.push_back(image::decode(view, options.limits));
+                if (image_cache != nullptr) {
+                    decoded.push_back(image_cache->decode_base64(*part.base64, options.limits));
+                } else {
+                    const std::string raw = image::decode_base64(*part.base64);
+                    const std::span<const uint8_t> view(
+                        reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+                    decoded.push_back(decode_uncached_image(image::decode(view, options.limits)));
+                }
             }
         } catch (const image::Error& e) {
             throw BadRequest(part.where + ": " + e.what(), "messages");
         }
-        total_image_tokens += decoded.back().tokens();
+        total_image_tokens += decoded.back().token_count;
     }
     if (total_image_tokens > options.max_total_tokens) {
         throw BadRequest("the images of the request take " + std::to_string(total_image_tokens) +
@@ -191,25 +260,71 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
         static_cast<std::size_t>((image_start_id >= 0 ? 1 : 0) + (image_end_id >= 0 ? 1 : 0)) *
         decoded.size();
     expanded.reserve(ids.size() + static_cast<std::size_t>(total_image_tokens) + extra_wrap);
+    spans_out.clear();
+    spans_out.reserve(decoded.size());
     std::size_t next = 0;
     for (const int32_t id : ids) {
         if (id != placeholder_id) {
             expanded.push_back(id);
             continue;
         }
-        image::Image& img = decoded[next++];
+        CachedImage& img = decoded[next++];
+        const int wrap_start = static_cast<int>(expanded.size());
         if (image_start_id >= 0) expanded.push_back(image_start_id);
         PromptImage entry;
         entry.token_pos = static_cast<int>(expanded.size());
         entry.height_px = img.height_px;
         entry.width_px = img.width_px;
-        const int count = img.tokens();
-        for (int k = 0; k < count; ++k) expanded.push_back(image::token_id(img.hash, k));
+        for (int k = 0; k < img.token_count; ++k) {
+            expanded.push_back(image::token_id(img.pixel_hash, k));
+        }
         if (image_end_id >= 0) expanded.push_back(image_end_id);
-        entry.rgb = std::make_shared<const std::vector<uint8_t>>(std::move(img.rgb));
+        spans_out.push_back(ExpandedImageSpan{
+            .start_pos = wrap_start,
+            .token_count = static_cast<int>(expanded.size()) - wrap_start,
+        });
+        entry.rgb = std::move(img.rgb);
+        entry.cached_digest = img.digest;
         images.push_back(std::move(entry));
     }
     ids = std::move(expanded);
+}
+
+bool expand_prefix_images(std::span<const int32_t> unexpanded_prefix, int32_t placeholder_id,
+                          const std::vector<int32_t>& full_expanded_ids,
+                          std::span<const ExpandedImageSpan> spans,
+                          std::vector<int32_t>& expanded_out) {
+    expanded_out.clear();
+    if (spans.empty() || placeholder_id < 0) {
+        expanded_out.assign(unexpanded_prefix.begin(), unexpanded_prefix.end());
+        return true;
+    }
+    std::size_t img_count = 0;
+    std::size_t total_len = unexpanded_prefix.size();
+    for (const int32_t id : unexpanded_prefix) {
+        if (id != placeholder_id) continue;
+        if (img_count >= spans.size()) return false;
+        const ExpandedImageSpan& span = spans[img_count++];
+        if (span.start_pos < 0 || span.token_count < 0 ||
+            static_cast<std::size_t>(span.start_pos) + static_cast<std::size_t>(span.token_count) >
+                full_expanded_ids.size()) {
+            return false;
+        }
+        total_len += static_cast<std::size_t>(span.token_count) - 1u;
+    }
+    expanded_out.reserve(total_len);
+    std::size_t img_idx = 0;
+    for (const int32_t id : unexpanded_prefix) {
+        if (id != placeholder_id) {
+            expanded_out.push_back(id);
+            continue;
+        }
+        const ExpandedImageSpan& span = spans[img_idx++];
+        const auto first = full_expanded_ids.begin() + static_cast<std::ptrdiff_t>(span.start_pos);
+        expanded_out.insert(expanded_out.end(), first,
+                            first + static_cast<std::ptrdiff_t>(span.token_count));
+    }
+    return true;
 }
 
 Json usage_json(int prompt_tokens, int completion_tokens, int cached_tokens,
@@ -320,58 +435,112 @@ text::ToolChoice parse_tool_choice(const Json& body, const Json* tools_ptr,
         const std::string& s = tc->get_ref<const std::string&>();
         if (s == "auto") {
             choice.kind = text::ToolChoiceKind::auto_mode;
-        } else if (s == "none") {
+            return choice;
+        }
+        if (s == "none") {
             choice.kind = text::ToolChoiceKind::none;
-        } else if (s == "required") {
-            choice.kind = text::ToolChoiceKind::required;
-        } else {
+            return choice;
+        }
+        if (s != "required") {
             throw BadRequest("unsupported 'tool_choice': " + s, "tool_choice");
         }
-    } else if (tc->is_object()) {
-        const std::string* type = string_at(*tc, "type");
-        const auto fn = tc->find("function");
-        const std::string* name =
-            (fn != tc->end() && fn->is_object()) ? string_at(*fn, "name") : nullptr;
-        if (type == nullptr || *type != "function" || name == nullptr || name->empty()) {
-            throw BadRequest(
-                R"('tool_choice' object must be {"type": "function", "function": {"name": "..."}})",
-                "tool_choice");
-        }
-        choice.kind = text::ToolChoiceKind::named;
-        choice.function_name = *name;
-    } else {
+        choice.kind = text::ToolChoiceKind::required;
+    } else if (!tc->is_object()) {
         throw BadRequest("'tool_choice' must be a string or an object", "tool_choice");
     }
 
-    if (!choice.is_constrained()) return choice;
+    std::vector<std::string> available;
+    if (tools_ptr != nullptr && tools_ptr->is_array()) {
+        for (const Json& t : *tools_ptr) {
+            if (!t.is_object()) continue;
+            const auto fn = t.find("function");
+            const Json* obj = (fn != t.end() && fn->is_object()) ? &*fn : &t;
+            const std::string* name = string_at(*obj, "name");
+            if (name != nullptr && !name->empty()) available.push_back(*name);
+        }
+    }
+
+    if (tc->is_object()) {
+        const std::string* type = string_at(*tc, "type");
+        if (type != nullptr && *type == "allowed_tools") {
+            const std::string* mode = string_at(*tc, "mode");
+            if (mode == nullptr || (*mode != "auto" && *mode != "required")) {
+                throw BadRequest("'tool_choice.mode' must be 'auto' or 'required'", "tool_choice");
+            }
+            const auto allowed_it = tc->find("tools");
+            if (allowed_it == tc->end() || !allowed_it->is_array()) {
+                throw BadRequest("'tool_choice.tools' must be an array", "tool_choice");
+            }
+            std::vector<std::string> subset;
+            subset.reserve(allowed_it->size());
+            for (const Json& entry : *allowed_it) {
+                if (!entry.is_object()) {
+                    throw BadRequest("each entry in 'tool_choice.tools' must be an object",
+                                     "tool_choice");
+                }
+                const std::string* entry_type = string_at(entry, "type");
+                if (entry_type == nullptr || *entry_type != "function") {
+                    throw BadRequest("each entry in 'tool_choice.tools' must have type 'function'",
+                                     "tool_choice");
+                }
+                const auto fn = entry.find("function");
+                const std::string* name =
+                    (fn != entry.end() && fn->is_object()) ? string_at(*fn, "name")
+                                                           : string_at(entry, "name");
+                if (name == nullptr || name->empty()) {
+                    throw BadRequest("each entry in 'tool_choice.tools' requires a function name",
+                                     "tool_choice");
+                }
+                if (std::find(available.begin(), available.end(), *name) == available.end()) {
+                    throw BadRequest("tool_choice allowed tool '" + *name + "' is not in 'tools'",
+                                     "tool_choice");
+                }
+                if (std::find(subset.begin(), subset.end(), *name) == subset.end()) {
+                    subset.push_back(*name);
+                }
+            }
+            if (subset.empty()) {
+                if (*mode == "required") {
+                    throw BadRequest(
+                        "'tool_choice' allowed_tools with mode='required' requires at least one tool",
+                        "tool_choice");
+                }
+                choice.kind = text::ToolChoiceKind::none;
+                return choice;
+            }
+            choice.kind = text::ToolChoiceKind::allowed_tools;
+            choice.require_tool = (*mode == "required");
+            choice.allowed_names = std::move(subset);
+        } else {
+            const auto fn = tc->find("function");
+            const std::string* name =
+                (fn != tc->end() && fn->is_object()) ? string_at(*fn, "name") : nullptr;
+            if (type == nullptr || *type != "function" || name == nullptr || name->empty()) {
+                throw BadRequest(
+                    R"('tool_choice' object must be {"type": "function", "function": {"name": "..."}})",
+                    "tool_choice");
+            }
+            choice.kind = text::ToolChoiceKind::named;
+            choice.function_name = *name;
+        }
+    }
 
     if (tools_ptr == nullptr || !tools_ptr->is_array() || tools_ptr->empty()) {
         throw BadRequest("'tool_choice' requires a non-empty 'tools' list", "tool_choice");
     }
-    bool found_any = false;
-    bool found_named = false;
-    for (const Json& t : *tools_ptr) {
-        if (!t.is_object()) continue;
-        const auto fn = t.find("function");
-        const Json* obj = (fn != t.end() && fn->is_object()) ? &*fn : &t;
-        const std::string* name = string_at(*obj, "name");
-        if (name == nullptr || name->empty()) continue;
-        found_any = true;
-        if (choice.kind == text::ToolChoiceKind::named && *name == choice.function_name) {
-            found_named = true;
-        }
-    }
-    if (!found_any) {
+    if (available.empty()) {
         throw BadRequest("'tool_choice' requires at least one valid function in 'tools'",
                          "tool_choice");
     }
-    if (choice.kind == text::ToolChoiceKind::named && !found_named) {
+    if (choice.kind == text::ToolChoiceKind::named &&
+        std::find(available.begin(), available.end(), choice.function_name) == available.end()) {
         throw BadRequest("tool_choice function '" + choice.function_name + "' is not in 'tools'",
                          "tool_choice");
     }
     if (!structured_outputs) {
-        throw BadRequest("constrained 'tool_choice' requires structured outputs (--structured-outputs on)",
-                         "tool_choice");
+        throw BadRequest(
+            "constrained 'tool_choice' requires structured outputs (--structured-outputs on)",
+            "tool_choice");
     }
     return choice;
 }
@@ -381,6 +550,15 @@ text::ToolChoice parse_tool_choice(const Json& body, const Json* tools_ptr,
 const Json* find_non_null(const Json& body, const char* key) {
     const auto it = body.find(key);
     return it == body.end() || it->is_null() ? nullptr : &*it;
+}
+
+std::optional<bool> parse_bool_field(const Json& body, const char* key) {
+    const Json* v = find_non_null(body, key);
+    if (!v) return std::nullopt;
+    if (!v->is_boolean()) {
+        throw BadRequest(std::string("'") + key + "' must be a boolean", key);
+    }
+    return v->get<bool>();
 }
 
 std::optional<int64_t> parse_int_field(const Json& body, const char* key,
@@ -555,6 +733,74 @@ void parse_stream_options(const Json& body, bool& stream, bool& include_usage) {
     }
 }
 
+void validate_chat_body_cheap(const Json& body, bool structured_outputs) {
+    reject_unsupported_fields(body);
+    if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
+        throw BadRequest("only n=1 is supported", "n");
+    }
+    if (parse_int_field(body, "best_of", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
+        throw BadRequest("only best_of=1 is supported", "best_of");
+    }
+    const auto messages = body.find("messages");
+    if (messages == body.end() || !messages->is_array() || messages->empty()) {
+        throw BadRequest("'messages' must be a non-empty list", "messages");
+    }
+    const Json* tools_ptr = find_non_null(body, "tools");
+    if (tools_ptr != nullptr && !tools_ptr->is_array()) {
+        throw BadRequest("'tools' must be a list", "tools");
+    }
+    const text::ToolChoice tc = parse_tool_choice(body, tools_ptr, structured_outputs);
+    const text::ResponseFormat rf = parse_response_format(body, structured_outputs);
+    if (tc.is_constrained() && rf.is_constrained()) {
+        throw BadRequest("'tool_choice' cannot be combined with constrained 'response_format'",
+                         "tool_choice");
+    }
+    (void)parse_int_field(body, "max_completion_tokens", Bound{1, "1"});
+    (void)parse_int_field(body, "max_tokens", Bound{1, "1"});
+    (void)parse_float_field(body, "temperature", Bound{0.0, "0.0"}, Bound{2.0, "2.0"});
+    const auto top_p = parse_float_field(body, "top_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"});
+    if (top_p.has_value() && *top_p <= 0.0) throw BadRequest("'top_p' must be in (0, 1]", "top_p");
+    (void)parse_int_field(body, "top_k", Bound{-1, "-1"});
+    (void)parse_float_field(body, "min_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"});
+    (void)parse_float_field(body, "presence_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"});
+    (void)parse_float_field(body, "frequency_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"});
+    if (const auto rp = parse_float_field(body, "repeat_penalty", Bound{0.0, "0.0"}, std::nullopt);
+        rp.has_value() && *rp <= 0.0) {
+        throw BadRequest("'repeat_penalty' must be > 0", "repeat_penalty");
+    }
+    if (const auto rep_p =
+            parse_float_field(body, "repetition_penalty", Bound{0.0, "0.0"}, std::nullopt);
+        rep_p.has_value() && *rep_p <= 0.0) {
+        throw BadRequest("'repetition_penalty' must be > 0", "repetition_penalty");
+    }
+    (void)parse_stop_field(body);
+    bool stream = false;
+    bool include_usage = false;
+    parse_stream_options(body, stream, include_usage);
+}
+
+void validate_completions_body_cheap(const Json& body) {
+    const Json* prompt = find_non_null(body, "prompt");
+    if (prompt == nullptr) throw BadRequest("'prompt' is required", "prompt");
+    if (!prompt->is_string() && !prompt->is_array()) {
+        throw BadRequest("'prompt' must be a string or an array", "prompt");
+    }
+    if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
+        throw BadRequest("only n=1 is supported", "n");
+    }
+    if (parse_int_field(body, "best_of", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
+        throw BadRequest("only best_of=1 is supported", "best_of");
+    }
+    (void)parse_int_field(body, "max_tokens", Bound{1, "1"});
+    (void)parse_float_field(body, "temperature", Bound{0.0, "0.0"}, Bound{2.0, "2.0"});
+    const auto top_p = parse_float_field(body, "top_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"});
+    if (top_p.has_value() && *top_p <= 0.0) throw BadRequest("'top_p' must be in (0, 1]", "top_p");
+    (void)parse_stop_field(body);
+    bool stream = false;
+    bool include_usage = false;
+    parse_stream_options(body, stream, include_usage);
+}
+
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
                           const Sampling& defaults, const ImageOptions& image_options,
                           ParseOptions options) {
@@ -620,16 +866,15 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     chat_opts.reasoning_effort = std::move(effort);
     chat_opts.enable_thinking = enable_thinking;
     chat_opts.template_kwargs = std::move(kwargs);
-    chat_opts.force_tool_call = tool_choice.is_constrained();
+    chat_opts.force_tool_call = tool_choice.forces_tool_call();
     chat_opts.constrain_json = response_format.is_constrained();
     if (response_format.kind == text::ResponseFormatKind::json_schema) {
         chat_opts.response_json_schema = response_format.schema_json;
     }
 
     static const Json k_absent;
-    const bool tools_none = tool_choice.kind == text::ToolChoiceKind::none;
     const Json& msg_ref = messages == body.end() ? k_absent : *messages;
-    const Json& tools_ref = (tools_ptr == nullptr || tools_none) ? k_absent : *tools_ptr;
+    const Json& tools_ref = (tools_ptr == nullptr) ? k_absent : *tools_ptr;
 
     std::vector<ImagePart> image_parts = collect_images(msg_ref);
     if (!image_parts.empty() && !image_options.enabled) {
@@ -650,10 +895,14 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
 
     text::RenderedPrompt rendered = fmt.render(*render_messages, tools_ref, chat_opts);
     ChatRequest req;
+    req.cache_prompt = parse_bool_field(body, "cache_prompt").value_or(true);
+    std::vector<ExpandedImageSpan> image_spans;
+    const int32_t placeholder_id = fmt.image_placeholder_id();
     if (!image_parts.empty()) {
-        const int32_t placeholder_id = fmt.image_placeholder_id();
         expand_images(image_parts, image_options, placeholder_id, fmt.image_start_id(),
-                      fmt.image_end_id(), rendered.ids, req.images);
+                      fmt.image_end_id(), options.cancel,
+                      req.cache_prompt ? options.image_cache : nullptr, rendered.ids, req.images,
+                      image_spans);
     }
 
     const int64_t room = static_cast<int64_t>(max_model_len) - static_cast<int64_t>(rendered.ids.size());
@@ -689,62 +938,77 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     req.max_new_tokens = static_cast<int>(std::min(max_tokens.value_or(room), room));
     if (tools_ref.is_array()) req.tools = tools_ref;
 
-    auto append_prefix_split = [&](int msg_idx, int& prev_split, int max_split_exclusive) {
-        if (req.checkpoint_split_count >= 4 || !render_messages->is_array() || msg_idx < 0 ||
-            static_cast<std::size_t>(msg_idx) >= render_messages->size()) {
-            return;
+    if (req.cache_prompt) {
+        std::vector<int32_t> expanded_prefix;
+        auto append_prefix_split = [&](int msg_idx, int& prev_split, int max_split_exclusive) {
+            if (req.checkpoint_split_count >= 4 || !render_messages->is_array() || msg_idx < 0 ||
+                static_cast<std::size_t>(msg_idx) >= render_messages->size()) {
+                return;
+            }
+            Json slice = Json::array();
+            for (int k = 0; k <= msg_idx; ++k) {
+                slice.push_back((*render_messages)[static_cast<std::size_t>(k)]);
+            }
+            text::RenderedPrompt prefix_r;
+            try {
+                prefix_r = fmt.render(slice, tools_ref, chat_opts);
+            } catch (const text::ChatError&) {
+                return;
+            }
+            int unexpanded_split = static_cast<int>(prefix_r.ids.size()) - prefix_r.gen_prompt_tokens;
+            if (prefix_r.gen_prompt_tokens > 0 && placeholder_id >= 0 &&
+                std::find(prefix_r.ids.begin() + std::max(0, unexpanded_split), prefix_r.ids.end(),
+                          placeholder_id) != prefix_r.ids.end()) {
+                unexpanded_split = static_cast<int>(prefix_r.ids.size());
+            }
+            if (unexpanded_split <= 0) return;
+            const std::span<const int32_t> unexpanded_span(
+                prefix_r.ids.data(), static_cast<std::size_t>(unexpanded_split));
+            if (!expand_prefix_images(unexpanded_span, placeholder_id, rendered.ids, image_spans,
+                                      expanded_prefix)) {
+                return;
+            }
+            const int split_pos = static_cast<int>(expanded_prefix.size());
+            if (split_pos <= prev_split || split_pos >= max_split_exclusive ||
+                static_cast<std::size_t>(split_pos) > rendered.ids.size()) {
+                return;
+            }
+            if (std::equal(expanded_prefix.begin(), expanded_prefix.end(), rendered.ids.begin())) {
+                req.checkpoint_splits[static_cast<std::size_t>(req.checkpoint_split_count++)] =
+                    split_pos;
+                prev_split = split_pos;
+            }
+        };
+        if (options.cache_plan != nullptr && options.cache_plan->count > 0 &&
+            render_messages->is_array()) {
+            req.has_explicit_cache_control = true;
+            int prev_split = 0;
+            const int max_split_exclusive = static_cast<int>(rendered.ids.size()) + 1;
+            for (int i = 0; i < options.cache_plan->count && i < 4; ++i) {
+                append_prefix_split(options.cache_plan->message_indices[static_cast<std::size_t>(i)],
+                                    prev_split, max_split_exclusive);
+            }
         }
-        Json slice = Json::array();
-        for (int k = 0; k <= msg_idx; ++k) {
-            slice.push_back((*render_messages)[static_cast<std::size_t>(k)]);
-        }
-        text::RenderedPrompt prefix_r;
-        try {
-            prefix_r = fmt.render(slice, tools_ref, chat_opts);
-        } catch (const text::ChatError&) {
-            return;
-        }
-        const int split_pos = static_cast<int>(prefix_r.ids.size()) - prefix_r.gen_prompt_tokens;
-        if (split_pos <= prev_split || split_pos >= max_split_exclusive ||
-            static_cast<std::size_t>(split_pos) > rendered.ids.size()) {
-            return;
-        }
-        if (std::equal(prefix_r.ids.begin(),
-                       prefix_r.ids.begin() + static_cast<std::ptrdiff_t>(split_pos),
-                       rendered.ids.begin())) {
-            req.checkpoint_splits[static_cast<std::size_t>(req.checkpoint_split_count++)] =
-                split_pos;
-            prev_split = split_pos;
-        }
-    };
-    if (options.cache_plan != nullptr && options.cache_plan->count > 0 && render_messages->is_array()) {
-        req.has_explicit_cache_control = true;
-        int prev_split = 0;
-        const int max_split_exclusive = static_cast<int>(rendered.ids.size()) + 1;
-        for (int i = 0; i < options.cache_plan->count && i < 4; ++i) {
-            append_prefix_split(options.cache_plan->message_indices[static_cast<std::size_t>(i)],
-                                prev_split, max_split_exclusive);
-        }
-    }
-    if (req.checkpoint_split_count == 0) {
-        const int tail_tokens =
-            rendered.trailing_turn_tokens > rendered.gen_prompt_tokens
-                ? (rendered.trailing_turn_tokens + 1)
-                : rendered.gen_prompt_tokens;
-        const int end_split =
-            (tail_tokens > 0 && static_cast<std::size_t>(tail_tokens) < rendered.ids.size())
-                ? (static_cast<int>(rendered.ids.size()) - tail_tokens)
-                : 0;
-        int prev_split = 0;
-        if (render_messages->is_array() && render_messages->size() >= 2) {
-            const int prior_bound =
-                end_split > 0 ? end_split : static_cast<int>(rendered.ids.size());
-            append_prefix_split(static_cast<int>(render_messages->size()) - 2, prev_split,
-                                prior_bound);
-        }
-        if (end_split > prev_split && req.checkpoint_split_count < 4) {
-            req.checkpoint_splits[static_cast<std::size_t>(req.checkpoint_split_count++)] =
-                end_split;
+        if (req.checkpoint_split_count == 0) {
+            const int tail_tokens =
+                rendered.trailing_turn_tokens > rendered.gen_prompt_tokens
+                    ? (rendered.trailing_turn_tokens + 1)
+                    : rendered.gen_prompt_tokens;
+            const int end_split =
+                (tail_tokens > 0 && static_cast<std::size_t>(tail_tokens) < rendered.ids.size())
+                    ? (static_cast<int>(rendered.ids.size()) - tail_tokens)
+                    : 0;
+            int prev_split = 0;
+            if (render_messages->is_array() && render_messages->size() >= 2) {
+                const int prior_bound =
+                    end_split > 0 ? end_split : static_cast<int>(rendered.ids.size());
+                append_prefix_split(static_cast<int>(render_messages->size()) - 2, prev_split,
+                                    prior_bound);
+            }
+            if (end_split > prev_split && req.checkpoint_split_count < 4) {
+                req.checkpoint_splits[static_cast<std::size_t>(req.checkpoint_split_count++)] =
+                    end_split;
+            }
         }
     }
     if (const Json* lp = find_non_null(body, "logprobs")) {
@@ -772,6 +1036,9 @@ Json error_body(int status, std::string_view message, const std::optional<std::s
     const char* kind = status == 400   ? "invalid_request_error"
                        : status == 401 ? "authentication_error"
                        : status == 404 ? "not_found_error"
+                       : status == 405 ? "invalid_request_error"
+                       : status == 413 ? "invalid_request_error"
+                       : status == 429 ? "rate_limit_error"
                        : status == 503 ? "server_busy"
                                        : "server_error";
     return Json{{"error",

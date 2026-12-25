@@ -8,12 +8,48 @@
 #include "nn/nn_internal.h"
 
 #include <algorithm>
+#include <optional>
 #include <stdexcept>
 
 namespace seppia::nn {
 
 namespace {
-constexpr int k_head_strip_max_rows = 64;
+constexpr int k_head_strip_max_rows = 128;
+constexpr int k_head_vocab_strip_rows = 16384;
+
+std::optional<weights::Dense> slice_head_vocab_strip(const weights::Dense& w, int row_off,
+                                                     int chunk_rows) noexcept {
+    if (w.row_map != nullptr) {
+        if (w.layout != weights::DenseLayout::row_major || row_off < 0 || chunk_rows <= 0 ||
+            row_off > w.rows - chunk_rows) {
+            return std::nullopt;
+        }
+        weights::Dense sub = w;
+        sub.rows = chunk_rows;
+        sub.row_map = w.row_map + row_off;
+        return sub;
+    }
+    if (w.layout == weights::DenseLayout::s8tc_16x32) {
+        const weights::FormatSpec spec = weights::dense_spec(w.format);
+        if (row_off < 0 || chunk_rows <= 0 || row_off > w.rows - chunk_rows ||
+            w.scales != nullptr || w.zeros != nullptr || w.group_elems != 0 ||
+            spec.s8tc_tile_bytes == 0 || (w.cols % 32) != 0 || (w.cols % spec.qk) != 0 ||
+            (row_off % 16) != 0) {
+            return std::nullopt;
+        }
+        weights::Dense sub = w;
+        sub.rows = chunk_rows;
+        sub.swizzled_scales = nullptr;
+        if (w.data != nullptr) {
+            const std::size_t row_tile_bytes =
+                static_cast<std::size_t>(w.cols / 32) * spec.s8tc_tile_bytes;
+            sub.data = static_cast<const std::byte*>(w.data) +
+                       static_cast<std::size_t>(row_off / 16) * row_tile_bytes;
+        }
+        return sub;
+    }
+    return weights::slice_rows(w, row_off, chunk_rows, true);
+}
 }  // namespace
 
 HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& facts,
@@ -27,7 +63,7 @@ HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& fac
     if (kernels::dense::supports_block_gemm_120a(w, rows, facts, paths)) {
         return HeadPath::block_gemm_120a;
     }
-    if (rows <= kernels::dense::k_max_decode_m &&
+    if (rows <= kernels::dense::k_mx_mma_max_m &&
         kernels::dense::supports_mx_mma(w, rows, facts, paths)) {
         return HeadPath::mx_mma;
     }
@@ -41,6 +77,11 @@ HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& fac
         kernels::dense::supports_small_gemm_q8(
             w, std::min(rows, kernels::dense::k_small_gemm_max_m))) {
         return HeadPath::small_gemm_q8_strip;
+    }
+    if (rows <= k_head_strip_max_rows &&
+        kernels::dense::supports_mx_mma(
+            w, std::min(rows, kernels::dense::k_mx_mma_max_m), facts, paths)) {
+        return HeadPath::mx_mma_strip;
     }
     if (w.format != weights::DenseFormat::bf16 && rows <= k_head_strip_max_rows &&
         kernels::dense::supports_gemv(w, std::min(rows, kernels::dense::k_max_decode_m))) {
@@ -69,7 +110,10 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                     c.alloc_ws(kernels::dense::mxfp8_swizzled_scale_bytes(m_pad, in_features()));
                 auto y_bf16 = c.alloc<__nv_bfloat16>(m_pad, vocab_size());
                 auto blas_ws = c.alloc_ws(blas_workspace_bytes);
-                if (c.is_measuring()) return;
+                if (c.is_measuring()) {
+                    path = pick_head_path(w, x.rows, f, p, false);
+                    continue;
+                }
                 kernels::dense::quantize_mxfp8_rows(x.data, x.rows, m_pad, in_features(),
                                                     x_fp8.data, nullptr,
                                                     static_cast<uint8_t*>(x_sc_ws.data), c.stream);
@@ -156,6 +200,33 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                 }
                 return;
             }
+            case HeadPath::mx_mma_strip: {
+                const int strip_rows = std::min(x.rows, kernels::dense::k_mx_mma_max_m);
+                auto tmp = c.scope();
+                auto y_bf16 = c.alloc<__nv_bfloat16>(strip_rows, vocab_size());
+                std::size_t mx_ws_bytes = 0;
+                for (int off = 0; off < x.rows; off += strip_rows) {
+                    const int chunk = std::min(strip_rows, x.rows - off);
+                    mx_ws_bytes = std::max(
+                        mx_ws_bytes,
+                        kernels::dense::mx_mma_scratch_bytes(w.rows, w.cols, chunk, f));
+                }
+                auto mx_ws = mx_ws_bytes > 0 ? c.alloc_ws(mx_ws_bytes) : Workspace{};
+                if (c.is_measuring()) return;
+                const kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
+                const auto cols_u = static_cast<std::size_t>(in_features());
+                const auto vocab_u = static_cast<std::size_t>(vocab_size());
+                for (int off = 0; off < x.rows; off += strip_rows) {
+                    const int chunk = std::min(strip_rows, x.rows - off);
+                    kernels::dense::mx_mma_bf16(
+                        x.data + static_cast<std::size_t>(off) * cols_u, chunk, w, y_bf16.data, f,
+                        p, c.stream, mws);
+                    kernels::norm::bf16_to_f32(
+                        y_bf16.data, logits.data + static_cast<std::size_t>(off) * vocab_u,
+                        static_cast<std::size_t>(chunk) * vocab_u, c.stream);
+                }
+                return;
+            }
             case HeadPath::gemv_strip: {
                 if (c.is_measuring()) return;
                 const auto cols_u = static_cast<std::size_t>(in_features());
@@ -173,32 +244,24 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                 auto tmp = c.scope();
                 const bool need_dequant =
                     (w.format != weights::DenseFormat::bf16 || w.row_map != nullptr);
-                constexpr int k_nvfp4_strip_rows = 16384;
-                const bool strip_nvfp4 = need_dequant && w.format == weights::DenseFormat::nvfp4 &&
-                                         w.layout == weights::DenseLayout::row_major &&
-                                         w.row_map == nullptr && w.scales != nullptr &&
-                                         (w.cols % 16 == 0) && vocab_size() > k_nvfp4_strip_rows;
-                const int dequant_rows_n = strip_nvfp4 ? k_nvfp4_strip_rows : vocab_size();
+                const bool use_vocab_strip =
+                    need_dequant && vocab_size() > k_head_vocab_strip_rows &&
+                    slice_head_vocab_strip(w, 0, k_head_vocab_strip_rows).has_value();
+                const int dequant_rows_n = use_vocab_strip ? k_head_vocab_strip_rows : vocab_size();
                 auto w_dequant = need_dequant
                                      ? c.alloc<__nv_bfloat16>(dequant_rows_n, in_features())
                                      : Tensor<__nv_bfloat16>{};
                 auto blas_ws = c.alloc_ws(blas_workspace_bytes);
                 if (c.is_measuring()) return;
 
-                if (strip_nvfp4) {
+                if (use_vocab_strip) {
                     perf::state().note("head_dequant_fallback",
                                        "nn::LmHead fell back to bf16 dequant");
-                    const auto data_row_bytes = static_cast<std::size_t>(w.cols >> 1);
-                    const auto scale_row_bytes = static_cast<std::size_t>(w.cols >> 4);
-                    for (int off = 0; off < vocab_size(); off += k_nvfp4_strip_rows) {
-                        const int chunk = std::min(k_nvfp4_strip_rows, vocab_size() - off);
-                        weights::Dense sub = w;
-                        sub.rows = chunk;
-                        sub.data = static_cast<const std::byte*>(w.data) +
-                                   static_cast<std::size_t>(off) * data_row_bytes;
-                        sub.scales = static_cast<const std::byte*>(w.scales) +
-                                     static_cast<std::size_t>(off) * scale_row_bytes;
-                        kernels::dense::dequant_rows(sub, w_dequant.data, c.stream);
+                    for (int off = 0; off < vocab_size(); off += k_head_vocab_strip_rows) {
+                        const int chunk = std::min(k_head_vocab_strip_rows, vocab_size() - off);
+                        const auto sub = slice_head_vocab_strip(w, off, chunk);
+                        SEPPIA_CHECK(sub.has_value(), "nn::LmHead: failed to slice vocab strip");
+                        kernels::dense::dequant_rows(*sub, w_dequant.data, c.stream);
                         kernels::blas::bf16_gemm(x.data, in_features(), w_dequant.data,
                                                  in_features(), logits.data + off, vocab_size(),
                                                  true, x.rows, chunk, in_features(), blas_ws.data,

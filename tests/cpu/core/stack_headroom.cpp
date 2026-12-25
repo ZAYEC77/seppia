@@ -8,7 +8,7 @@
 #include "serve/history.h"
 #include "serve/trace.h"
 #include "seppia/gpu.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "text/chat.h"
 #include "text/grammar.h"
 #include "inkling2_chat_fixture.h"
@@ -173,11 +173,10 @@ void exercise_hot_stack_paths() {
         fp.static_dense_bytes = std::size_t{1500} << 20;
         fp.embed_bytes = std::size_t{500} << 20;
         fp.decode_scratch_bytes = std::size_t{128} << 20;
-        fp.prefill_peak_bytes = std::size_t{256} << 20;
-        fp.graph_overhead_bytes = std::size_t{128} << 20;
+        fp.prefill = gpu::WorkingSet{std::size_t{256} << 20};
         fp.default_kv_format = kv::Format::fp8;
         fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {
-            .page_tokens = 16, .bytes_per_page = std::size_t{160} << 10, .fixed_bytes = 0};
+            16, std::size_t{160} << 10, 0};
         fp.moe_layers.reserve(static_cast<std::size_t>(cfg.num_layers));
         for (int l = 0; l < cfg.num_layers; ++l) {
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{

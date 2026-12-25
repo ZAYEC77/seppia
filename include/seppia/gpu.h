@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace seppia::gpu {
 
@@ -66,6 +67,15 @@ enum class CtxMode : uint8_t {
 struct CtxLimit {
     CtxMode mode = CtxMode::fixed;
     int tokens = 65536;
+    bool is_uncapped = false;
+
+    static constexpr CtxLimit auto_uncapped() noexcept {
+        return CtxLimit{CtxMode::auto_fit, 0, true};
+    }
+
+    constexpr bool is_uncapped_auto() const noexcept {
+        return mode == CtxMode::auto_fit && is_uncapped;
+    }
 
     constexpr bool operator==(const CtxLimit&) const noexcept = default;
 };
@@ -129,6 +139,7 @@ struct Profile {
 };
 
 Facts read(int device_index = 0);
+std::vector<std::string> device_pci_bus_ids();
 
 bool is_supported(kv::Format fmt, const Facts& facts) noexcept;
 bool is_supported(weights::DenseFormat fmt, const Facts& facts) noexcept;

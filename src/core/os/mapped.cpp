@@ -45,6 +45,7 @@ constexpr std::size_t k_cached_probe_min_bytes = std::size_t{256} << 10;
 }  // namespace
 
 struct MappedFile::DirectState {
+    FileVersion version{};
     std::once_flag open_once;
     std::atomic<std::size_t> align_bytes{0};
 #ifdef _WIN32
@@ -61,6 +62,10 @@ struct MappedFile::DirectState {
     std::once_flag cache_fit_once;
     bool cold_use_cached = false;
 #endif
+    bool matches_inode(int fd) const noexcept {
+        const auto opened = file_version(fd);
+        return opened && opened->volume == version.volume && opened->file == version.file;
+    }
 #endif
     ~DirectState() noexcept {
 #ifdef _WIN32
@@ -84,34 +89,21 @@ MappedFile::MappedFile() noexcept = default;
 
 MappedFile::MappedFile(const fs::path& path) : path_(path) {
     auto direct = std::make_unique<DirectState>();
-#ifdef _WIN32
-    HANDLE file =
-        CreateFileW(path.c_str(), GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error(path_utf8(path) + ": cannot open (win32 error " +
-                                 std::to_string(GetLastError()) + ")");
+    const FileHandle handle = open_readonly(path);
+    const auto version = file_version(handle);
+    if (!version || !std::in_range<std::size_t>(version->size_bytes)) {
+        close_file(handle);
+        throw std::runtime_error(path_utf8(path) + ": cannot stat regular file");
     }
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file, &info) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
-        GetFileType(file) != FILE_TYPE_DISK) {
-        CloseHandle(file);
-        throw std::runtime_error(path_utf8(path) + ": not a regular file");
-    }
-    LARGE_INTEGER li{};
-    if (!GetFileSizeEx(file, &li) || li.QuadPart < 0) {
-        const DWORD err = GetLastError();
-        CloseHandle(file);
-        throw std::runtime_error(path_utf8(path) + ": cannot stat (win32 error " +
-                                 std::to_string(err) + ")");
-    }
-    size_ = static_cast<std::size_t>(li.QuadPart);
+    direct->version = *version;
+    size_ = static_cast<std::size_t>(version->size_bytes);
     if (size_ == 0) {
-        CloseHandle(file);
+        close_file(handle);
+        direct_ = std::move(direct);
         return;
     }
+#ifdef _WIN32
+    HANDLE file = reinterpret_cast<HANDLE>(handle);
     HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!map) {
         const DWORD err = GetLastError();
@@ -133,27 +125,7 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
     file_handle_ = file;
     map_handle_ = map;
 #else
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        throw std::runtime_error(path_utf8(path) + ": cannot open: " +
-                                 std::generic_category().message(errno));
-    }
-    struct stat st {};
-    if (::fstat(fd, &st) != 0) {
-        const int err = errno;
-        ::close(fd);
-        throw std::runtime_error(path_utf8(path) + ": cannot stat: " +
-                                 std::generic_category().message(err));
-    }
-    if (!S_ISREG(st.st_mode)) {
-        ::close(fd);
-        throw std::runtime_error(path_utf8(path) + ": not a regular file");
-    }
-    size_ = static_cast<std::size_t>(st.st_size);
-    if (size_ == 0) {
-        ::close(fd);
-        return;
-    }
+    const int fd = static_cast<int>(handle);
     void* view = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
     const int err = errno;
     ::close(fd);
@@ -165,6 +137,10 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
     data_ = static_cast<const std::byte*>(view);
 #endif
     direct_ = std::move(direct);
+}
+
+FileVersion MappedFile::version() const noexcept {
+    return direct_ ? direct_->version : FileVersion{};
 }
 
 MappedFile::~MappedFile() noexcept { close(); }
@@ -268,8 +244,10 @@ void MappedFile::advise_dontneed(std::size_t offset, std::size_t bytes) const no
             } else {
                 const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
                 if (fd >= 0) {
-                    (void)::posix_fadvise(fd, static_cast<off_t>(begin),
-                                          static_cast<off_t>(end - begin), POSIX_FADV_DONTNEED);
+                    if (direct_->matches_inode(fd)) {
+                        (void)::posix_fadvise(fd, static_cast<off_t>(begin),
+                                              static_cast<off_t>(end - begin), POSIX_FADV_DONTNEED);
+                    }
                     ::close(fd);
                 }
             }
@@ -399,10 +377,10 @@ std::size_t MappedFile::direct_align_bytes() const noexcept {
     if (!direct_ || size_ == 0 || path_.empty()) return 0;
     std::call_once(direct_->open_once, [&] {
 #ifdef _WIN32
-        HANDLE h = CreateFileW(path_.c_str(), GENERIC_READ,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                               OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
-                               nullptr);
+        if (file_handle_ == nullptr) return;
+        HANDLE h = ReOpenFile(static_cast<HANDLE>(file_handle_), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED);
         if (h != INVALID_HANDLE_VALUE) {
             std::size_t align = detail::k_direct_align_min_bytes;
             FILE_STORAGE_INFO storage{};
@@ -417,8 +395,13 @@ std::size_t MappedFile::direct_align_bytes() const noexcept {
 #elif defined(O_DIRECT)
         const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
         if (fd >= 0) {
-            direct_->direct_fd = fd;
-            direct_->align_bytes.store(detail::k_direct_align_min_bytes, std::memory_order_release);
+            if (direct_->matches_inode(fd)) {
+                direct_->direct_fd = fd;
+                direct_->align_bytes.store(detail::k_direct_align_min_bytes,
+                                           std::memory_order_release);
+            } else {
+                ::close(fd);
+            }
         }
 #endif
     });
@@ -543,10 +526,10 @@ void MappedFile::read_direct_batch(std::span<const DirectReadOp> ops) const {
 }
 
 bool MappedFile::prefers_file_backed_tail(std::size_t need_bytes) noexcept {
-#ifdef _WIN32
-    (void)need_bytes;
-    return true;
-#else
+    if (is_wddm_host()) {
+        (void)need_bytes;
+        return true;
+    }
     const HostMemInfo mem = host_mem_info();
     if (mem.total_bytes == 0) return false;
     const std::size_t reserve = std::min(
@@ -554,7 +537,6 @@ bool MappedFile::prefers_file_backed_tail(std::size_t need_bytes) noexcept {
         std::clamp(mem.total_bytes / 8, std::size_t{512} << 20, std::size_t{4} << 30));
     const std::size_t avail = mem.effective_available_bytes();
     return avail <= reserve || need_bytes > avail - reserve;
-#endif
 }
 
 bool MappedFile::prefers_cached_read() const noexcept {
@@ -567,6 +549,7 @@ bool MappedFile::prefers_cached_read() const noexcept {
 
 bool MappedFile::prefers_cached_read_cold() const noexcept {
 #ifdef __linux__
+    if (is_wddm_host()) return false;
     if (!direct_ || size_ == 0 || path_.empty()) return false;
     std::call_once(direct_->cache_fit_once, [&] {
         const HostMemInfo mem = host_mem_info();
@@ -612,8 +595,12 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
         std::call_once(direct_->cached_open_once, [&] {
             const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
             if (fd >= 0) {
-                (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-                direct_->cached_fd.store(fd, std::memory_order_release);
+                if (direct_->matches_inode(fd)) {
+                    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+                    direct_->cached_fd.store(fd, std::memory_order_release);
+                } else {
+                    ::close(fd);
+                }
             }
         });
         const int fd = direct_->cached_fd.load(std::memory_order_acquire);

@@ -2,7 +2,7 @@
 #include "models/common/exl3_host.h"
 #include "models/common/footprint.h"
 #include "models/common/registry.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "test_support.h"
 
 #include <cstddef>
@@ -143,15 +143,12 @@ void test_memory_plan_pruned_unembed_and_embed_residency() {
     SEPPIA_TEST_CHECK(!models::embed_needs_host_stage(models::EmbedResidency::mapped_host));
     SEPPIA_TEST_CHECK(models::embed_needs_host_stage(models::EmbedResidency::pinned_host));
 
-    const std::size_t est_q8 = models::estimate_pruned_unembed_bytes(
-        131072, 2560, weights::Storage::q8_0, weights::DenseFormat::q8_0, true);
+    weights::Dense head{.rows = 131072, .cols = 2560, .format = weights::DenseFormat::q8_0};
+    const std::size_t est_q8 = kernels::head::pruned::reserve_bytes(head, 131072);
     SEPPIA_TEST_CHECK(est_q8 > 0);
-    SEPPIA_TEST_EQ(models::estimate_pruned_unembed_bytes(
-                       131072, 2560, weights::Storage::q8_0, weights::DenseFormat::q8_0, false),
-                   std::size_t{0});
-    SEPPIA_TEST_EQ(models::estimate_pruned_unembed_bytes(
-                       131072, 2560, weights::Storage::i16, weights::DenseFormat::exl3, true),
-                   std::size_t{0});
+    SEPPIA_TEST_EQ(kernels::head::pruned::reserve_bytes(head, 0), std::size_t{0});
+    head.format = weights::DenseFormat::exl3;
+    SEPPIA_TEST_EQ(kernels::head::pruned::reserve_bytes(head, 131072), std::size_t{0});
 
     constexpr std::size_t k_mib = std::size_t{1} << 20;
     constexpr std::size_t k_gib = std::size_t{1} << 30;
@@ -177,8 +174,7 @@ void test_memory_plan_pruned_unembed_and_embed_residency() {
     fp_base.embed_bytes = 256 * k_mib;
     fp_base.lm_head_bytes = 256 * k_mib;
     fp_base.decode_scratch_bytes = 64 * k_mib;
-    fp_base.prefill_peak_bytes = 128 * k_mib;
-    fp_base.graph_overhead_bytes = 32 * k_mib;
+    fp_base.prefill = gpu::WorkingSet{128 * k_mib};
     fp_base.default_kv_format = kv::Format::k8v4;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         fp_base.kv_fallback[i] = kv::Format::k8v4;

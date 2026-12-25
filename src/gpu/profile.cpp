@@ -16,9 +16,25 @@ constexpr std::size_t k_min_l2_persist_max_bytes = std::size_t{16} << 20;
 constexpr int k_min_ctx_tokens = 16;
 constexpr int k_default_prefill_chunk_tokens = 2048;
 constexpr int k_hc_24g_prefill_chunk_tokens = 4096;
+constexpr int k_sparse_idx_24g_prefill_chunk_tokens = 8192;
+constexpr int k_sparse_idx_120_prefill_chunk_tokens = 16384;
 
-constexpr int default_24g_prefill_chunk(const ModelConfig& model) noexcept {
+constexpr bool is_static_hc_sparse_idx(const ModelConfig& model) noexcept {
+    return model.hc_count > 1 && model.hc_lowrank == 0 && model.indexer_budget > 0;
+}
+
+constexpr int default_sub30g_prefill_chunk(const Facts& facts, const ModelConfig& model) noexcept {
+    if (is_static_hc_sparse_idx(model) && facts.vram_bytes >= 20 * k_gib) {
+        return k_sparse_idx_24g_prefill_chunk_tokens;
+    }
     return model.hc_count > 1 ? k_hc_24g_prefill_chunk_tokens : k_default_prefill_chunk_tokens;
+}
+
+constexpr int default_120_prefill_chunk(const ModelConfig& model) noexcept {
+    if (is_static_hc_sparse_idx(model)) {
+        return k_sparse_idx_120_prefill_chunk_tokens;
+    }
+    return 8192;
 }
 
 constexpr bool supports_l2_persist(const Facts& facts) noexcept {
@@ -119,8 +135,8 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.precision.paths.moe_down_mxfp8 = MoeDownPath::fused_persistent;
             p.precision.paths.prefill_gemm = PrefillGemmPath::heuristic;
             p.precision.paths.sliding_prefill = SlidingPrefillPath::whole_chunk;
-            p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
-            p.prefill_chunk_tokens = default_24g_prefill_chunk(model);
+            p.ctx = CtxLimit::auto_uncapped();
+            p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = true;
             p.vision_mode = VisionMode::resident;
@@ -133,8 +149,8 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.precision.paths.moe_down_mxfp8 = MoeDownPath::split_k;
             p.precision.paths.prefill_gemm = PrefillGemmPath::pinned_algo;
             p.precision.paths.sliding_prefill = SlidingPrefillPath::split_1024_l2;
-            p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
-            p.prefill_chunk_tokens = default_24g_prefill_chunk(model);
+            p.ctx = CtxLimit::auto_uncapped();
+            p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = true;
             p.vision_mode = VisionMode::resident;
@@ -150,8 +166,8 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 (facts.l2_bytes == 0 || facts.l2_bytes >= slide_bias_1024_bytes(model))
                     ? SlidingPrefillPath::split_1024_l2
                     : SlidingPrefillPath::whole_chunk;
-            p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
-            p.prefill_chunk_tokens = 8192;
+            p.ctx = CtxLimit::auto_uncapped();
+            p.prefill_chunk_tokens = default_120_prefill_chunk(model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = false;
             p.vision_mode = VisionMode::resident;
@@ -162,10 +178,9 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 p.precision.dense =
                     facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::bf16;
                 p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
-                p.ctx = CtxLimit{CtxMode::auto_fit,
-                                 facts.vram_bytes >= 64 * k_gib ? 524288 : 512000};
+                p.ctx = CtxLimit::auto_uncapped();
                 p.prefill_chunk_tokens = (facts.cc() >= 120)
-                                             ? 8192
+                                             ? default_120_prefill_chunk(model)
                                              : (facts.vram_bytes >= 48 * k_gib ? 4096 : 2048);
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = false;
@@ -175,8 +190,8 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                                         ? weights::DenseFormat::fp8
                                         : weights::DenseFormat::int8;
                 p.precision.kv = kv::Format::k8v4;
-                p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
-                p.prefill_chunk_tokens = default_24g_prefill_chunk(model);
+                p.ctx = CtxLimit::auto_uncapped();
+                p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = true;
                 p.vision_mode = VisionMode::resident;
@@ -265,6 +280,8 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
                                         std::string(weights::name_of(*overrides.dense)) + "'");
         }
         p.precision.dense = *overrides.dense;
+    } else if (overrides.dense_repack == DenseRepackMode::native) {
+        p.precision.dense = weights::DenseFormat::bf16;
     }
     if (overrides.kv) {
         if (!is_supported(*overrides.kv, facts)) {
@@ -287,7 +304,7 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
         p.precision.draft = *overrides.draft;
     }
     if (overrides.ctx) {
-        if (overrides.ctx->tokens < k_min_ctx_tokens) {
+        if (!overrides.ctx->is_uncapped_auto() && overrides.ctx->tokens < k_min_ctx_tokens) {
             throw std::invalid_argument("gpu::pick: ctx tokens must be >= 16");
         }
         p.ctx = *overrides.ctx;
@@ -315,6 +332,21 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
     if (po.l2_hints) p.precision.paths.l2_hints = *po.l2_hints;
     if (po.pdl) p.precision.paths.pdl = *po.pdl;
 
+    if (!is_supported(p.precision.dense, facts)) {
+        throw std::invalid_argument("gpu::pick: unsupported dense format '" +
+                                    std::string(weights::name_of(p.precision.dense)) +
+                                    "' on sm_" + std::to_string(facts.cc()));
+    }
+    if (!is_supported(p.precision.kv, facts)) {
+        throw std::invalid_argument("gpu::pick: unsupported KV format '" +
+                                    std::string(kv::name_of(p.precision.kv)) +
+                                    "' on sm_" + std::to_string(facts.cc()));
+    }
+    if (!is_supported(p.precision.vision, facts)) {
+        throw std::invalid_argument("gpu::pick: unsupported vision format '" +
+                                    std::string(name_of(p.precision.vision)) +
+                                    "' on sm_" + std::to_string(facts.cc()));
+    }
     if (p.precision.paths.l2_hints == L2HintMode::evict_first && !facts.has_l2_evict_first) {
         throw std::invalid_argument("gpu::pick: l2_hints=evict_first is unsupported (" +
                                     l2_hints_off_reason(facts) + ")");

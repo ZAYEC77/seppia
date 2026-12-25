@@ -6,11 +6,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -55,6 +58,15 @@ constexpr std::string_view name_of(CacheIsolation mode) noexcept {
 constexpr std::optional<CacheIsolation> parse_cache_isolation(std::string_view text) noexcept {
     return lookup_value(k_cache_isolation_names, text);
 }
+
+struct TenantKey {
+    uint64_t ns = 0;
+    bool parkable = true;
+
+    constexpr bool operator==(const TenantKey&) const noexcept = default;
+};
+static_assert(std::is_trivially_copyable_v<TenantKey>);
+static_assert(!std::is_polymorphic_v<TenantKey>);
 
 constexpr uint64_t effective_tenant_ns(CacheIsolation mode, uint64_t tenant_ns) noexcept {
     return mode == CacheIsolation::off ? 0ULL : tenant_ns;
@@ -121,7 +133,7 @@ struct Fingerprint {
     uint64_t edit_hash = 0;
     uint64_t drafter_hash = 0;
     kv::Format kv_format = kv::Format::int8;
-    uint32_t layout_version = 4;
+    uint32_t layout_version = 5;
     uint32_t kv_page_tokens = 16;
     RecurrentStateDtype recurrent_state_dtype = RecurrentStateDtype::fp32;
 
@@ -165,6 +177,7 @@ struct Settings {
     HostMode host_mode = HostMode::auto_size;
     std::size_t host_budget_bytes = 0;
     std::optional<std::size_t> planned_host_budget_bytes;
+    std::optional<std::size_t> platform_pin_budget_bytes;
     std::optional<std::filesystem::path> disk_dir;
     std::optional<std::size_t> disk_budget_bytes;
     int min_park_tokens = 256;
@@ -193,6 +206,28 @@ class Store {
 
     virtual std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob,
                                                uint64_t protected_id = 0) = 0;
+    virtual std::optional<uint64_t> park_chunks(
+        Entry entry, std::span<const std::span<const std::byte>> chunks,
+        uint64_t protected_id = 0) {
+        if (chunks.empty()) return park_bytes(std::move(entry), {}, protected_id);
+        if (chunks.size() == 1) return park_bytes(std::move(entry), chunks[0], protected_id);
+        std::size_t total_bytes = 0;
+        for (const std::span<const std::byte> chunk : chunks) {
+            if (chunk.size() > std::numeric_limits<std::size_t>::max() - total_bytes) {
+                throw std::overflow_error("tier::Store::park_chunks: total bytes overflow");
+            }
+            total_bytes += chunk.size();
+        }
+        std::vector<std::byte> merged(total_bytes);
+        std::size_t off = 0;
+        for (const std::span<const std::byte> chunk : chunks) {
+            if (!chunk.empty()) {
+                std::memcpy(merged.data() + off, chunk.data(), chunk.size());
+                off += chunk.size();
+            }
+        }
+        return park_bytes(std::move(entry), merged, protected_id);
+    }
     virtual bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) = 0;
 
     virtual std::optional<uint64_t> park_chunked(Entry entry, std::size_t total_bytes,
@@ -206,9 +241,12 @@ class Store {
     }
 
     virtual bool restore_chunked(uint64_t id, std::size_t total_bytes,
-                                 const ChunkReader& read_chunk, Stream stream) {
+                                 const ChunkReader& read_chunk, Stream stream,
+                                 CancelToken cancel = {}) {
+        if (cancel.is_requested()) return false;
         std::vector<std::byte> blob(total_bytes);
         if (!restore_bytes(id, blob)) return false;
+        if (cancel.is_requested()) return false;
         return total_bytes == 0 || read_chunk(0, total_bytes, blob.data(), false, stream);
     }
 
@@ -217,6 +255,7 @@ class Store {
     virtual Stats stats() const = 0;
     virtual std::vector<std::shared_ptr<const Meta>> list_entries() const { return {}; }
     virtual std::size_t flush_to_disk() { return 0; }
+    virtual void drain_evicted_ids(std::vector<uint64_t>& /*out*/) {}
 };
 
 inline constexpr std::size_t k_default_disk_budget_bytes = std::size_t{16} << 30;

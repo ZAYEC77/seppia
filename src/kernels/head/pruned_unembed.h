@@ -11,11 +11,11 @@
 namespace seppia::kernels::head::pruned {
 
 inline constexpr int k_min_hidden = 512;
-inline constexpr int k_max_hidden = 8192;
+inline constexpr int k_k_tile_hidden = 8192;
 inline constexpr int k_max_rows = 8;
 inline constexpr int k_max_batch_rows = 32;
 inline constexpr int k_max_top_k = 64;
-inline constexpr int k_max_k_tiles = k_max_hidden / 256;
+inline constexpr int k_k_tile_count = k_k_tile_hidden / 256;
 inline constexpr int k_max_ctas = 512;
 inline constexpr std::size_t k_align_bytes = 256;
 
@@ -36,11 +36,11 @@ constexpr MmaMode default_mma_mode(int cc_major) noexcept {
     return cc_major >= 10 ? MmaMode::s8 : MmaMode::b1_xor;
 }
 
-static_assert((k_min_hidden % 256) == 0 && (k_max_hidden % 256) == 0 &&
-              k_max_k_tiles == 32);
+static_assert((k_min_hidden % 256) == 0 && (k_k_tile_hidden % 256) == 0 &&
+              k_k_tile_count == 32);
 
 constexpr bool is_supported_cols(int cols) noexcept {
-    return cols >= k_min_hidden && cols <= k_max_hidden && (cols % 256) == 0;
+    return cols >= k_min_hidden && (cols % 256) == 0;
 }
 
 constexpr bool supports_format(
@@ -122,18 +122,21 @@ constexpr bool supports_format(
     return false;
 }
 
+constexpr bool supports_layout(const weights::Dense& w) noexcept {
+    return w.rows > 0 && is_supported_cols(w.cols) && w.row_map == nullptr &&
+           supports_format(w.format, w.layout) &&
+           (w.format == weights::DenseFormat::nvfp4 || w.global_scale == 1.0f) &&
+           (w.format != weights::DenseFormat::int4 || w.group_elems == 128);
+}
+
 constexpr bool supports_weights(const weights::Dense& w) noexcept {
-    if (w.data == nullptr || w.rows <= 0 || !is_supported_cols(w.cols) ||
-        w.row_map != nullptr || !supports_format(w.format, w.layout)) {
-        return false;
-    }
+    if (w.data == nullptr || !supports_layout(w)) return false;
     const weights::FormatSpec spec = weights::dense_spec(w.format);
-    if (w.format != weights::DenseFormat::nvfp4 && w.global_scale != 1.0f) return false;
     if (w.layout == weights::DenseLayout::s8tc_16x32) {
         return w.scales == nullptr;
     }
     if (w.format == weights::DenseFormat::int4) {
-        return w.scales != nullptr && w.group_elems == 128;
+        return w.scales != nullptr;
     }
     if (w.format == weights::DenseFormat::q8_0) {
         return true;
@@ -166,7 +169,11 @@ struct Index {
     int rows = 0;
     int cols = 0;
     int pass1_ctas = 0;
+    int topk_ctas = 0;
+    int device = -1;
     MmaMode mma_mode = MmaMode::auto_select;
+    weights::DenseFormat format{};
+    weights::DenseLayout layout{};
 };
 
 struct Workspace {
@@ -214,21 +221,25 @@ constexpr IndexBytes index_bytes(int rows, int cols = 2304) noexcept {
                       p01 + 2 * p1 + m4 + m2 + m1 + 2 * rw + mu_b + acc_b};
 }
 
-inline constexpr std::size_t k_bplanes_bytes =
-    static_cast<std::size_t>(k_max_batch_rows) * 2 * k_max_k_tiles * 32 * 2 * sizeof(uint32_t);
-
 inline constexpr std::size_t k_header_bytes = math::align_up(
-    k_bplanes_bytes +
-        sizeof(float) * (6 * k_max_batch_rows + 3 * k_max_batch_rows * k_max_ctas +
-                         k_max_batch_rows * k_max_top_k) +
+    sizeof(float) * (6 * k_max_batch_rows + 3 * k_max_batch_rows * k_max_ctas +
+                     k_max_batch_rows * k_max_top_k) +
         sizeof(uint64_t) * k_max_batch_rows +
         sizeof(int32_t) * (k_max_batch_rows + k_max_batch_rows * k_max_ctas +
                            k_max_batch_rows * k_max_top_k) +
         sizeof(uint32_t) * 16,
     k_align_bytes);
 
-constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
-    if (max_m <= 0 || max_m > k_max_batch_rows || rows <= 0) return 0;
+constexpr std::size_t b_planes_bytes(int cols) noexcept {
+    const int htiles = cols / 256;
+    const int eff_tiles = htiles < k_k_tile_count ? k_k_tile_count : htiles;
+    return math::align_up(static_cast<std::size_t>(k_max_batch_rows) * 2u *
+                              static_cast<std::size_t>(eff_tiles) * 32u * 2u * sizeof(uint32_t),
+                          k_align_bytes);
+}
+
+constexpr std::size_t workspace_bytes(int max_m, int rows, int cols = k_k_tile_hidden) noexcept {
+    if (max_m <= 0 || max_m > k_max_batch_rows || rows <= 0 || !is_supported_cols(cols)) return 0;
     const std::size_t v = static_cast<std::size_t>(rows);
     const std::size_t est =
         math::align_up(static_cast<std::size_t>(max_m) * v * sizeof(float), k_align_bytes);
@@ -237,11 +248,31 @@ constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
     const std::size_t topk_elems = static_cast<std::size_t>(max_m) * k_max_ctas * k_max_top_k;
     const std::size_t topk_vals = math::align_up(topk_elems * sizeof(float), k_align_bytes);
     const std::size_t topk_ids = math::align_up(topk_elems * sizeof(int32_t), k_align_bytes);
-    return k_header_bytes + est + surv_rows + surv_masks + topk_vals + topk_ids;
+    return k_header_bytes + b_planes_bytes(cols) + est + surv_rows + surv_masks + topk_vals +
+           topk_ids;
 }
 
 constexpr std::size_t reserve_bytes(int rows, int cols = 2304) noexcept {
-    return index_bytes(rows, cols).total_bytes + workspace_bytes(k_max_rows, rows);
+    return index_bytes(rows, cols).total_bytes + workspace_bytes(k_max_rows, rows, cols);
+}
+
+struct Allocation {
+    int rows = 0;
+    std::size_t index_bytes = 0;
+    std::size_t workspace_bytes = 0;
+
+    constexpr std::size_t total_bytes() const noexcept { return index_bytes + workspace_bytes; }
+};
+
+constexpr Allocation allocation(const weights::Dense& head, int vocab_rows) noexcept {
+    if (vocab_rows <= 0 || !supports_layout(head)) return {};
+    const int rows = head.rows < vocab_rows ? head.rows : vocab_rows;
+    return {rows, index_bytes(rows, head.cols).total_bytes,
+            workspace_bytes(k_max_rows, rows, head.cols)};
+}
+
+constexpr std::size_t reserve_bytes(const weights::Dense& head, int vocab_rows) noexcept {
+    return allocation(head, vocab_rows).total_bytes();
 }
 
 inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = 2304, int sms = 0,
@@ -280,14 +311,15 @@ inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = 2304
     return idx;
 }
 
-void build(const weights::Dense& w, const Index& idx, Stream stream);
+void build(const weights::Dense& w, Index& idx, Stream stream);
 
 void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx, int32_t* out,
             const Workspace& ws, Stream stream, Stats* stats_dev = nullptr, float softcap = 30.0f,
-            float* max_prob_out = nullptr);
+            float* max_prob_out = nullptr, int vocab_limit = 0);
 
 void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const Index& idx,
           int32_t* ids_out, float* vals_out, const Workspace& ws, Stream stream,
-          Stats* stats_dev = nullptr, bool round_bf16_out = true);
+          Stats* stats_dev = nullptr, bool round_bf16_out = true,
+          const int32_t* active_k_dev = nullptr);
 
 }  // namespace seppia::kernels::head::pruned

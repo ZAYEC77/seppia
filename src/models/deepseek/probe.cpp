@@ -1,23 +1,37 @@
 #include "models/deepseek/probe.h"
+#include "models/deepseek/vision_layout.h"
 
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/os.h"
+#include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/deepseek/expert_layout.h"
+#include "models/deepseek/names.h"
 #include "models/deepseek/prompt.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
-#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace seppia::models::deepseek {
+
+draft::Kind sidecar_drafter(const checkpoint::Bundle& bundle) {
+    return bundle.contains("mtp.main_proj.weight") && bundle.contains("mtp.0.hc_attn.fn.weight")
+               ? draft::Kind::dspark : draft::Kind::none;
+}
+
+draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& cfg) {
+    return cfg.has_mtp ? sidecar_drafter(bundle) : draft::Kind::none;
+}
+
 namespace {
 
 bool matches_arch(std::string_view lower_arch) noexcept {
@@ -148,7 +162,7 @@ void parse_schedule_json(const nlohmann::json& root, const nlohmann::json& text,
         s.vision.merge_size = json_int(*vcfg, "spatial_merge_size", s.vision.merge_size);
         s.vision.rms_norm_eps = json_float(*vcfg, "rms_norm_eps", s.vision.rms_norm_eps);
         s.vision.rope_theta = json_float(*vcfg, "rope_theta", s.vision.rope_theta);
-        s.vision.grid.tile_px = s.vision.patch_size * s.vision.merge_size;
+        s.vision.grid.tile_px = vision_host::area(s.vision.patch_size, s.vision.merge_size);
     }
     validate_schedule(s, num_layers);
 }
@@ -201,6 +215,20 @@ void parse_schedule_gguf(const gguf::File& file, std::string_view pfx, int num_l
                              gguf_int(file, pfx, "mtp.expert_count", s.mtp_experts));
     s.mtp_top_k = gguf_int(file, pfx, "dspark.expert_used_count",
                            gguf_int(file, pfx, "mtp.expert_used_count", s.mtp_top_k));
+
+    s.vision.hidden_size = gguf_int(file, "clip.vision.", "embedding_length", s.vision.hidden_size);
+    s.vision.num_layers = gguf_int(file, "clip.vision.", "block_count", s.vision.num_layers);
+    s.vision.num_heads = gguf_int(file, "clip.vision.", "attention.head_count", s.vision.num_heads);
+    s.vision.head_dim = s.vision.num_heads > 0 ? (s.vision.hidden_size / s.vision.num_heads)
+                                               : s.vision.head_dim;
+    s.vision.intermediate_size =
+        gguf_int(file, "clip.vision.", "feed_forward_length", s.vision.intermediate_size);
+    s.vision.patch_size = gguf_int(file, "clip.vision.", "patch_size", s.vision.patch_size);
+    s.vision.merge_size = gguf_int(file, "clip.vision.", "spatial_merge_size", s.vision.merge_size);
+    s.vision.rms_norm_eps =
+        gguf_float(file, "clip.vision.", "attention.layer_norm_epsilon", s.vision.rms_norm_eps);
+    s.vision.rope_theta = gguf_float(file, "clip.", "rope.freq_base", s.vision.rope_theta);
+    s.vision.grid.tile_px = vision_host::area(s.vision.patch_size, s.vision.merge_size);
     validate_schedule(s, num_layers);
 }
 
@@ -332,6 +360,9 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
         cfg.ple_embed_dim = (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram * ple_hdim;
     }
     cfg.ple_vocab_base = gguf_int(file, pfx, "engram.vocab_size", cfg.ple_vocab_base);
+    cfg.has_vision = file.kv_bool("clip.has_vision_encoder").value_or(false) ||
+                     file.kv_i64("clip.vision.block_count").value_or(0) > 0 ||
+                     file.find("v.patch_embd.weight") != nullptr;
     cfg.kv_heads = 1;
     cfg.rope_kind = RopeKind::interleaved;
     cfg.router_score = RouterScore::softplus_sqrt;
@@ -403,23 +434,16 @@ Schedule Schedule::default_schedule(int num_layers) {
 
 Schedule Schedule::from_model_path(const std::filesystem::path& model_path,
                                    const ModelConfig& cfg) {
+    if (model_path.empty()) return Schedule::default_schedule(cfg.num_layers);
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
     Schedule s{};
-    if (checkpoint::is_gguf_file(resolved)) {
-        const gguf::File file(resolved);
-        const std::string arch(file.kv_string("general.architecture").value_or("deepseek41"));
-        parse_schedule_gguf(file, arch + ".", cfg.num_layers, s);
+    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
+        const std::string arch(pg->kv_string("general.architecture").value_or("deepseek41"));
+        parse_schedule_gguf(*pg, arch + ".", cfg.num_layers, s);
         return s;
     }
-    const std::filesystem::path dir =
-        std::filesystem::is_directory(resolved) ? resolved : resolved.parent_path();
-    const std::filesystem::path cfg_path = dir / "config.json";
-    if (std::filesystem::is_regular_file(cfg_path)) {
-        std::ifstream f(cfg_path);
-        if (!f) {
-            throw std::runtime_error("deepseek::Schedule: cannot open " + os::path_utf8(cfg_path));
-        }
-        const nlohmann::json root = nlohmann::json::parse(f);
+    if (const auto cfg_text = checkpoint::read_optional_meta_text(resolved, "config.json")) {
+        const nlohmann::json root = nlohmann::json::parse(*cfg_text);
         const nlohmann::json& text =
             (root.contains("text_config") && root["text_config"].is_object()) ? root["text_config"]
                                                                               : root;
@@ -481,66 +505,126 @@ int Schedule::kv_bytes_per_token(bool fp16) const noexcept {
     return total > 0 ? total : (fp16 ? k_kv_bytes_fp16 : k_kv_bytes_fp8);
 }
 
+namespace {
+
+constexpr std::array<std::string_view, 2> k_deepseek_embed_stems = {
+    "language_model.model.embed_tokens",
+    "pack.embed",
+};
+constexpr std::array<std::string_view, 1> k_deepseek_head_stems = {
+    "pack.lm_head",
+};
+constexpr std::array<std::string_view, 5> k_deepseek_vision_prefixes = {
+    "vision_model.",
+    "aligner.",
+    "image_start",
+    "image_newline",
+    "image_end",
+};
+constexpr std::array<std::string_view, 1> k_deepseek_drafter_prefixes = {
+    "dspark.",
+};
+constexpr std::array<std::string_view, 2> k_deepseek_layer_prefixes = {
+    "language_model.model.layers.",
+    "pack.layers.",
+};
+constexpr std::array<std::string_view, 3> k_deepseek_host_table_markers = {
+    "engram_embd",
+    "engram_table",
+    "engram.table",
+};
+
+constexpr TensorNamingSchema k_deepseek_schema{
+    .embed_stems = k_deepseek_embed_stems,
+    .head_stems = k_deepseek_head_stems,
+    .vision_prefixes = k_deepseek_vision_prefixes,
+    .drafter_prefixes = k_deepseek_drafter_prefixes,
+    .layer_prefixes = k_deepseek_layer_prefixes,
+    .host_table_markers = k_deepseek_host_table_markers,
+    .native_drafter = native_drafter,
+    .sidecar_drafter = sidecar_drafter,
+};
+
+draft::Kind drafter_for_path(const std::filesystem::path& path) {
+    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
+    if (path.empty()) return draft::Kind::none;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) return draft::Kind::none;
+    try {
+        return sidecar_drafter(checkpoint::Bundle(path));
+    } catch (const std::exception&) {
+        return draft::Kind::none;
+    }
+}
+
+}  // namespace
+
 gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
-    gpu::ModelFootprint fp = probe_standard_footprint(in.model_path, in.config, in.profile,
-                                                      in.loras, in.vision_path, in.ple_path,
-                                                      in.drafter_path, in.has_drafter,
-                                                      in.use_pruned_unembed);
-    fp.supports_nvme_experts = true;
-    fp.supports_kv_grow = false;
-    if (in.config.max_position_embeddings > 0) {
-        fp.max_position_embeddings = in.config.max_position_embeddings;
-    }
-    if (!in.model_path.empty()) {
-        std::vector<std::filesystem::path> extras;
-        if (in.ple_path.has_value() && !in.ple_path->empty()) extras.push_back(*in.ple_path);
-        const checkpoint::Bundle bundle(in.model_path, extras);
-        std::size_t host_table_bytes = 0;
-        for (const std::string_view name : bundle.names()) {
-            if (name.find("engram_embd") != std::string_view::npos ||
-                name.find("engram_table") != std::string_view::npos ||
-                name.find("engram.table") != std::string_view::npos) {
-                if (const checkpoint::TensorInfo* ti = bundle.find(name); ti != nullptr) {
-                    const std::size_t b = storage_tensor_bytes(*ti, in.profile.precision.dense);
-                    host_table_bytes += ti->bytes;
-                    fp.static_dense_bytes =
-                        fp.static_dense_bytes > b ? (fp.static_dense_bytes - b) : 0;
-                }
-            }
+    FootprintProbeInput eff = in;
+    eff.use_pruned_unembed = false;
+    if (eff.config.hidden == 0) eff.config = default_config();
+    const ModelConfig& cfg = eff.config;
+    auto select = [](DenseTensor& tensor, const FootprintProbeInput&, const checkpoint::Bundle&) {
+        return tensor.encoded();
+    };
+    checkpoint::Bundle bundle;
+    const Schedule sched = Schedule::from_model_path(eff.model_path, cfg);
+    const auto adapters = [&](const checkpoint::Bundle& source) {
+        const auto gm = resolve_global_tensors(source);
+        const auto layers = resolve_layers(source, cfg, sched);
+        return open_adapters(gm, layers, cfg, sched, eff.loras);
+    };
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(eff, k_deepseek_schema, &bundle, select, {}, adapters);
+    if (!fp.moe_layers.empty()) {
+        SEPPIA_CHECK(fp.moe_layers.size() == checked::narrow<std::size_t>(cfg.num_layers),
+                     "deepseek: missing expert layer");
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            auto& layer = fp.moe_layers[static_cast<std::size_t>(l)];
+            SEPPIA_CHECK(layer.layer == l, "deepseek: unexpected expert layer");
+            const auto tm = resolve_layer_tensors(bundle, l, sched.is_kv_source(l),
+                                                  sched.is_index_source(l), sched.is_engram_layer(l));
+            layer = inspect_layer_experts(bundle, tm, cfg, l).layout;
         }
-        fp.aux_mmap_bytes += host_table_bytes;
     }
-    const Schedule sched = Schedule::from_model_path(in.model_path, in.config);
+    fp.supports_cpu_miss_compute = false;
+    fp.supports_nvme_experts = true;
+    fp.kv_backing = gpu::KvBacking::linear;
+    fp.supports_embed_host = false;
+    if (cfg.max_position_embeddings > 0) {
+        fp.max_position_embeddings = cfg.max_position_embeddings;
+    }
     const std::size_t bpt_fp8 = static_cast<std::size_t>(sched.kv_bytes_per_token(false));
     const std::size_t bpt_fp16 = static_cast<std::size_t>(sched.kv_bytes_per_token(true));
     const std::size_t ring_fp8 =
-        static_cast<std::size_t>(in.config.num_layers) * k_window_ring_slots * 528u;
+        static_cast<std::size_t>(cfg.num_layers) * k_window_ring_slots * 528u;
     const std::size_t ring_fp16 =
-        static_cast<std::size_t>(in.config.num_layers) * k_window_ring_slots * 1024u;
+        static_cast<std::size_t>(cfg.num_layers) * k_window_ring_slots * 1024u;
     int min_ratio = 2;
-    for (int l = 0; l < in.config.num_layers; ++l) {
+    for (int l = 0; l < cfg.num_layers; ++l) {
         if (sched.is_kv_source(l)) {
             min_ratio = std::min(min_ratio, std::max(1, sched.compress_ratio_of(l)));
         }
     }
-    const int probe_ctx = in.config.max_position_embeddings > 0
-                              ? std::min(in.config.max_position_embeddings, k_max_context_tokens)
+    const int probe_ctx = cfg.max_position_embeddings > 0
+                              ? std::min(cfg.max_position_embeddings, k_max_context_tokens)
                               : k_orig_max_pos;
     const int max_comp = std::max(1, (probe_ctx + min_ratio - 1) / min_ratio);
-    const int block_sz = in.config.candidate_block_size > 0 ? in.config.candidate_block_size
-                                                            : k_candidate_block_size;
+    const int block_sz = cfg.candidate_block_size > 0 ? cfg.candidate_block_size
+                                                      : k_candidate_block_size;
     const std::size_t score_scratch = static_cast<std::size_t>(k_prefill_chunk_tokens) *
                                       static_cast<std::size_t>(max_comp) * sizeof(float);
     const std::size_t mask_bytes =
         static_cast<std::size_t>(k_prefill_chunk_tokens) *
         static_cast<std::size_t>(std::max(1, (max_comp + block_sz - 1) / block_sz));
     const std::size_t state_misc_bytes =
-        static_cast<std::size_t>(in.config.num_layers) * 8u * 1024u +
-        static_cast<std::size_t>(8) * static_cast<std::size_t>(std::max(0, in.config.vocab_size)) *
+        static_cast<std::size_t>(cfg.num_layers) * 8u * 1024u +
+        static_cast<std::size_t>(8) * static_cast<std::size_t>(std::max(0, cfg.vocab_size)) *
             sizeof(float);
-    fp.prefill_peak_bytes = vram::sat_add(
-        fp.prefill_peak_bytes,
-        vram::sat_add(score_scratch, vram::sat_add(mask_bytes, state_misc_bytes)));
+    fp.prefill = gpu::WorkingSet{vram::sat_add(
+        fp.prefill.minimum_bytes,
+        vram::sat_add(score_scratch, vram::sat_add(mask_bytes, state_misc_bytes)))};
+    fp.aliases_prefill_decode_scratch = true;
     fp.default_kv_format = kv::Format::fp8;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
@@ -548,13 +632,17 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         const bool supported = is_16 || fmt == kv::Format::fp8;
         fp.kv_fallback[i] = is_16 ? kv::Format::bf16 : kv::Format::fp8;
         fp.kv_by_format[i] = supported
-                                 ? gpu::KvFormatFootprint{
-                                       .page_tokens = 16,
-                                       .bytes_per_page = (is_16 ? bpt_fp16 : bpt_fp8) * 16u,
-                                       .fixed_bytes = is_16 ? ring_fp16 : ring_fp8,
-                                   }
+                                 ? gpu::KvFormatFootprint{16, (is_16 ? bpt_fp16 : bpt_fp8) * 16u,
+                                                          is_16 ? ring_fp16 : ring_fp8}
                                  : gpu::KvFormatFootprint{};
     }
+    const bool is_bf16_kv = (eff.profile.precision.kv == kv::Format::bf16);
+    const std::size_t ring_bytes = is_bf16_kv ? ring_fp16 : ring_fp8;
+    const std::size_t ckpt_logits_bytes =
+        static_cast<std::size_t>(std::max(1, cfg.vocab_size)) * sizeof(float);
+    fp.has_slot_checkpoints = true;
+    fp.bytes_per_checkpoint = ring_bytes + ckpt_logits_bytes;
+    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ring_bytes);
     return fp;
 }
 
@@ -584,6 +672,18 @@ kv::Format validate_runtime_contract(kv::Format kv_fmt, const edit::Plan& edit_p
     return kv_fmt;
 }
 
+static vision_host::Layout probe_vision(const checkpoint::Bundle& bundle,
+                                        const FootprintProbeInput& in) {
+    if (!vision_host::find_first(bundle, {"vision_model.patch_embed.proj.weight",
+                                          "vision_tower.patch_embed.weight", "v.patch_embd.weight"})) {
+        return {};
+    }
+    if (!vision_host::has_projection(bundle, {"aligner.fc2.weight", "mm.2.weight"},
+                                     in.config.hidden, in.config.hidden)) return {};
+    const auto schedule = Schedule::from_model_path(in.model_path, in.config);
+    return plan_vision_weights(schedule.vision, in.config.hidden).footprint();
+}
+
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::deepseek,
@@ -596,13 +696,19 @@ const Family& family() noexcept {
         .probe_footprint = &probe_deepseek_footprint,
         .caps =
             FamilyCaps{
+                .has_runtime = true,
                 .default_drafter = draft::Kind::dspark,
                 .default_drafter_requires_mtp = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
                 .supports_vision_resident = true,
+                .supports_tier_parking = false,
                 .max_verify_nodes = 8,
+                .batch = {.max_slots = 1, .recommended_max_slots = 1,
+                          .checkpoint_slots = 1, .max_spec_verify_rows = 0},
             },
+        .drafter_for_path = &drafter_for_path,
+        .probe_vision = &probe_vision,
     };
     return k_family;
 }

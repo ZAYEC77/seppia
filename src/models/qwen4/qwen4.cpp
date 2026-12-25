@@ -7,6 +7,7 @@
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/common/footprint.h"
@@ -30,41 +31,18 @@ namespace seppia::models::qwen4 {
 namespace {
 
 constexpr std::size_t k_align_bytes = model::k_align_bytes;
-constexpr std::size_t k_prefill_vram_headroom_bytes = std::size_t{512} << 20;
-constexpr double k_mib_bytes = 1048576.0;
 
 std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<Qwen4Runtime>(cfg, std::move(edit_plan));
 }
 
 void report_cache(const Weights& w, Stream stream) noexcept {
-    if (stream == nullptr) return;
-    kernels::moe::cache::Stats sum{};
-    int layers = 0;
+    std::vector<const kernels::moe::cache::Stats*> stat_ptrs;
+    stat_ptrs.reserve(w.layers.size());
     for (const LayerWeights& lw : w.layers) {
-        if (!lw.moe.cache.is_backed()) continue;
-        kernels::moe::cache::Stats s{};
-        if (cudaMemcpyAsync(&s, lw.moe.cache.stats, sizeof(s), cudaMemcpyDeviceToHost, stream) !=
-            cudaSuccess) {
-            (void)cudaGetLastError();
-            return;
-        }
-        cuda::drain_teardown(stream);
-        sum.hits += s.hits;
-        sum.misses += s.misses;
-        ++layers;
+        if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
     }
-    const unsigned long long loads = sum.hits + sum.misses;
-    if (layers == 0 || loads == 0) return;
-    char msg[192];
-    std::snprintf(msg, sizeof(msg),
-                  "qwen4: moe-cache hit rate %.1f%% (%llu hits, %llu misses, %d layers)",
-                  100.0 * static_cast<double>(sum.hits) / static_cast<double>(loads), sum.hits,
-                  sum.misses, layers);
-    try {
-        log::info(msg);
-    } catch (...) {
-    }
+    model::report_moe_cache_stats("qwen4", stat_ptrs, stream);
 }
 
 }  // namespace
@@ -99,24 +77,6 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             }
         }
     }
-    if (cfg_.policy.quant_override_dir.has_value() && !cfg_.policy.quant_override_dir->empty()) {
-        throw std::invalid_argument("qwen4: --quant-override-dir is not supported on Qwen4 models");
-    }
-    if (cfg_.policy.embed != weights::DenseFormat::bf16) {
-        throw std::invalid_argument(
-            "qwen4: --layer-policy embed override is not supported on Qwen4 models");
-    }
-    const auto has_layer_override = [&](const std::vector<weights::DenseFormat>& fmts) {
-        return std::any_of(fmts.begin(), fmts.end(), [&](weights::DenseFormat f) {
-            return f != cfg_.profile.precision.dense;
-        });
-    };
-    if (has_layer_override(cfg_.policy.wproj) || has_layer_override(cfg_.policy.wo)) {
-        throw std::invalid_argument(
-            "qwen4: per-layer --layer-policy overrides are not supported on Qwen4 models "
-            "(only head:<fmt> is supported)");
-    }
-
     state_->kv_fmt = require_kv_format(cfg_.profile.precision.kv);
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
@@ -145,34 +105,24 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
 
-    if (cfg_.vision_mode != gpu::VisionMode::off) {
-        std::optional<std::filesystem::path> vpath = cfg_.vision_path;
-        if (!vpath.has_value()) vpath = vision::find_vision_weights(cfg_.model_path);
-        if (vpath.has_value()) {
-            const bool allow_resident = (cfg_.vision_mode == gpu::VisionMode::resident);
-            vision_ = std::make_unique<vision::VitMergerEncoder>(
-                *vpath, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
-                stream_.get(), allow_resident);
-        }
+    if (cfg_.vision_mode != gpu::VisionMode::off && !cfg_.vision_path && cfg_.is_vision_explicit) {
+        throw std::invalid_argument(
+            "qwen4: vision requested without a vision projector checkpoint");
+    }
+    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
+        vision_ = std::make_unique<vision::VitMergerEncoder>(
+            *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
+            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident,
+            vision::VitMergerConfig::standard_27l(), cfg_.vision_layout);
     }
 
-    const gpu::Paths& paths = cfg_.profile.precision.paths;
-    auto& ps = perf::state();
-    ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
-    const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
-    ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
-        ps.prefill_gemm_pin.hit(true);
-    } else if (gpu::prefers_pinned_prefill_gemm(cfg_.facts)) {
-        ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
-    }
     const bool has_s8tc_moe = std::any_of(
         weights_->layers.begin(), weights_->layers.end(), [](const LayerWeights& lw) noexcept {
             return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
                    lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
         });
-    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
-                   "bf16 dequant MMA", false);
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, has_s8tc_moe, true);
+    auto& ps = perf::state();
     if (weights_->exl3_lru_disabled) {
         ps.note("exl3_no_lru", "EXL3 experts bypass GPU LRU cache and run resident/mapped");
     }
@@ -185,6 +135,7 @@ Qwen4Runtime::~Qwen4Runtime() noexcept {
     if (weights_ != nullptr && weights_->spill_moe != nullptr) weights_->spill_moe->abort();
     if (state_) state_->ple_prefetch.shutdown();
     clear_all_graphs();
+    if (state_) state_->kv_resident.release();
     vision_.reset();
     cuda::clear_l2_access_window(stream_.get());
     if (state_ && state_->aux_stream) {
@@ -283,11 +234,20 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
 
     const kv::Format fmt = state_->kv_fmt;
     const bool sealed = kv::is_sealed(fmt);
-    const KvLayerBytes max_b = single_layer_kv_bytes(fmt, ctx_tokens, model_);
+    const int padded_ctx = checked::narrow<int>(
+        checked::round_up(ctx_tokens, kernels::attn::k_kv_page_tokens));
+    const KvLayerBytes max_b = single_layer_kv_bytes(fmt, padded_ctx, model_);
+    const bool use_kv_res =
+        cfg_.memory_plan.uses_kv_resident() && !sealed && state_->num_full > 0;
+    const int res_pages = use_kv_res ? cfg_.memory_plan.resident_pages : 0;
+    const KvLayerBytes kv_alloc_b =
+        use_kv_res
+            ? single_layer_kv_bytes(fmt, res_pages * kernels::attn::k_kv_page_tokens, model_)
+            : max_b;
     const std::size_t sb = sealed ? kv::seal_sink_visit_bytes(model_) : 0;
     const std::size_t wb = sealed ? kv::seal_win_visit_bytes(model_) : 0;
-    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
 
+    state_->kv_resident.release();
     for (int f = 0; f < state_->num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
         state_->kv_k_heaps[fi].release();
@@ -295,18 +255,23 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         state_->kv_aux_heaps[fi].release();
         state_->qsa_pool_heaps[fi].release();
 
-        state_->kv_k_heaps[fi].reserve(max_b.k);
+        state_->kv_k_heaps[fi].reserve(kv_alloc_b.k);
         state_->kv_k[f] = state_->kv_k_heaps[fi].base();
-        state_->kv_v_heaps[fi].reserve(max_b.v);
+        state_->kv_v_heaps[fi].reserve(kv_alloc_b.v);
         state_->kv_v[f] = state_->kv_v_heaps[fi].base();
-        if (max_b.aux > 0) {
-            state_->kv_aux_heaps[fi].reserve(max_b.aux);
+        if (kv_alloc_b.aux > 0) {
+            state_->kv_aux_heaps[fi].reserve(kv_alloc_b.aux);
             state_->kv_aux[f] = state_->kv_aux_heaps[fi].base();
         } else {
             state_->kv_aux[f] = nullptr;
         }
         state_->qsa_pool_heaps[fi].reserve(max_b.pool);
         state_->qsa_k_pool[f] = reinterpret_cast<uint8_t*>(state_->qsa_pool_heaps[fi].base());
+        if (use_kv_res) {
+            state_->kv_k_heaps[fi].grow(kv_alloc_b.k, kv_alloc_b.k);
+            state_->kv_v_heaps[fi].grow(kv_alloc_b.v, kv_alloc_b.v);
+            if (kv_alloc_b.aux > 0) state_->kv_aux_heaps[fi].grow(kv_alloc_b.aux, kv_alloc_b.aux);
+        }
     }
 
     const int slots = std::max(1, state_->max_slots + state_->checkpoint_slots);
@@ -317,8 +282,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     state_->kv_aux_page_stride = static_cast<int64_t>(page_b.aux);
     state_->sink_slot_stride = static_cast<int64_t>(math::align_up(sb, k_align_bytes));
     state_->win_slot_stride = static_cast<int64_t>(math::align_up(wb, k_align_bytes));
-    state_->qsa_tail_slot_stride = static_cast<int64_t>(
-        math::align_up(static_cast<std::size_t>(ratio) * idx_hd, std::size_t{64}));
+    state_->qsa_tail_slot_stride = static_cast<int64_t>(qsa_tail_slot_stride_elems(model_));
     state_->gdn_conv_slot_stride =
         static_cast<int64_t>(math::align_up(gdn_conv_layer_elems(model_), std::size_t{64}));
     state_->gdn_rec_layer_stride =
@@ -326,10 +290,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     state_->gdn_rec_slot_stride =
         static_cast<int64_t>(state_->num_gdn) * state_->gdn_rec_layer_stride;
     state_->ple_conv_slot_stride =
-        state_->has_ple
-            ? static_cast<int64_t>(
-                  math::align_up(ple_conv_state_bytes(model_) / sizeof(float), std::size_t{64}))
-            : 0;
+        static_cast<int64_t>(ple_conv_slot_stride_elems(model_, state_->has_ple));
 
     if (sealed) {
         const std::size_t sink_layer_b =
@@ -389,6 +350,35 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                                                  : k_kv_grow_init_tokens;
     state_->kv_grow_active = cfg_.kv_grow && has_vmm && ctx_tokens > want_init;
     state_->init_mapped_ctx = state_->kv_grow_active ? want_init : ctx_tokens;
+    if (use_kv_res) {
+        const int budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
+        const int top_blocks = std::max(1, budget / std::max(1, ratio));
+        const int pt = kernels::attn::k_kv_page_tokens;
+        const int max_pages = padded_ctx / pt;
+        const int init_pages = math::ceil_div(state_->init_mapped_ctx, pt);
+        const int prefill_cap =
+            std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
+        const int stage_pages =
+            std::max(math::ceil_div(prefill_cap, pt) + 2, math::ceil_div(budget, pt) + 2);
+        std::vector<model::KvResidentPlaneSpec> planes(
+            static_cast<std::size_t>(state_->num_full),
+            model::KvResidentPlaneSpec{page_b.k, page_b.v, page_b.aux});
+        state_->kv_resident.init(
+            model::KvResidentConfig{
+                .num_layers = state_->num_full,
+                .max_pages = max_pages,
+                .resident_pages = res_pages,
+                .initial_pages = init_pages,
+                .max_active_slots = std::max(1, state_->max_slots),
+                .sparse_block_tokens = ratio,
+                .max_selected_blocks_per_row = top_blocks,
+                .max_step_rows = std::max(k_max_step_rows, std::max(1, state_->max_slots) * 8),
+                .prefill_stage_pages = stage_pages,
+                .planes = planes,
+                .headroom_bytes = 0,
+            },
+            stream_.get());
+    }
     state_->mapped_ctx = 0;
     set_kv_mapped_tokens(state_->init_mapped_ctx);
 
@@ -689,17 +679,16 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
         state_->ple_active_slot = 0;
         state_->ple_row_bytes = weights_->ple_table.row_bytes();
         const int n_heads = weights_->ple_table.params().n_heads;
-        const int chunk_cap = std::max(k_max_step_rows, cfg_.profile.prefill_chunk_tokens);
         const std::size_t per_tok_bytes = static_cast<std::size_t>(n_heads) * state_->ple_row_bytes;
-        std::size_t max_ring_bytes = k_max_ple_ring_bytes;
-        if (!os::has_ram_headroom(max_ring_bytes * 2u, os::host_pin_headroom_bytes())) {
-            max_ring_bytes = std::min(max_ring_bytes, std::size_t{8} << 20);
-        }
-        const std::size_t want_bytes =
-            std::min(max_ring_bytes, static_cast<std::size_t>(chunk_cap) * per_tok_bytes);
-        const std::size_t stage_bytes = math::align_up(
-            std::max(want_bytes, static_cast<std::size_t>(k_max_step_rows) * per_tok_bytes),
-            k_align_bytes);
+        const std::size_t stage_bytes = choose_ple_ring_bytes(PleRingBudget{
+            .chunk_tokens = cfg_.profile.prefill_chunk_tokens,
+            .min_step_rows = k_max_step_rows,
+            .per_tok_bytes = per_tok_bytes,
+            .vram_bytes = cfg_.facts.vram_bytes,
+            .ram_avail_bytes = os::ram_available_bytes(),
+            .ram_headroom_bytes = os::host_pin_headroom_bytes(),
+            .host_pin_limit_bytes = os::host_pin_limit_bytes(),
+        });
         state_->ple_max_stage_tokens = static_cast<int>(stage_bytes / per_tok_bytes);
         for (int s = 0; s < 2; ++s) {
             const auto idx = static_cast<std::size_t>(s);
@@ -720,9 +709,9 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
         std::max(max_batch_rows,
                  static_cast<int>(pick_step_row_bucket(k_max_step_rows, cfg_.facts.vram_bytes))),
         1, k_max_step_rows);
-    const uint8_t base_probe_flags =
-        static_cast<uint8_t>((edit_plan_.is_active() ? k_step_flag_cvec_steer : uint8_t{0}) |
-                             k_step_flag_sparse_qsa);
+    const uint8_t base_probe_flags = static_cast<uint8_t>(
+        (edit_plan_.is_active() ? k_step_flag_cvec_steer : uint8_t{0}) | k_step_flag_sparse_qsa |
+        (state_->kv_resident.is_active() ? k_step_flag_kv_resident : uint8_t{0}));
 
     auto probe = [&](const StepGraphKey& key) {
         nn::Ctx m = nn::Ctx::measure();
@@ -752,7 +741,7 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
         }
     }
 
-    for (uint8_t br : k_step_row_buckets_48g) {
+    for (uint8_t br : k_step_row_buckets) {
         if (static_cast<int>(br) > cap_rows) continue;
         const uint8_t probe_slots = static_cast<uint8_t>(
             std::min<int>(std::max(1, state_->max_slots), static_cast<int>(br)));
@@ -783,6 +772,12 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
         }
     }
     return decode_bytes;
+}
+
+std::size_t Qwen4Runtime::measure_step_scratch_bytes(const StepGraphKey& key) const {  // dead-wiring-ok: test-hook
+    nn::Ctx m = nn::Ctx::measure();
+    forward_step(m, key, nullptr);
+    return m.total_bytes();
 }
 
 std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
@@ -855,34 +850,8 @@ void Qwen4Runtime::allocate_scratch() {
     if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
         cap = std::min(cap, state_->ple_max_stage_tokens);
     }
-    auto measure_peak = [&](int cap_m) -> std::size_t {
-        return measure_prefill_peak_for_cap(
-            cap_m, [&](int m) { return measure_prefill_scratch_bytes(m); });
-    };
-    std::size_t peak_prefill = measure_peak(cap);
-    if (cap > k_min_vram_clamped_chunk) {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        const std::size_t avail_bytes = free_bytes + state_->prefill_scratch.capacity_bytes();
-        const std::size_t reserve_bytes =
-            pruned_unembed_reserve_bytes() +
-            std::max(k_prefill_vram_headroom_bytes, cfg_.vram_floor_bytes);
-        const std::size_t budget_bytes =
-            avail_bytes > reserve_bytes ? (avail_bytes - reserve_bytes) : 0;
-        const int req_cap = cap;
-        while (cap > k_min_vram_clamped_chunk && peak_prefill > budget_bytes) {
-            cap = std::max(k_min_vram_clamped_chunk, cap / 2);
-            peak_prefill = measure_peak(cap);
-        }
-        if (cap < req_cap) {
-            char msg[160];
-            std::snprintf(msg, sizeof(msg),
-                          "qwen4: clamped prefill_chunk %d -> %d to fit VRAM (scratch %.0f MiB)",
-                          req_cap, cap, static_cast<double>(peak_prefill) / k_mib_bytes);
-            log::info(msg);
-        }
-    }
+    const std::size_t peak_prefill = measure_prefill_peak_for_cap(
+        cap, [&](int m) { return measure_prefill_scratch_bytes(m); });
     state_->prefill_chunk_cap = cap;
     state_->prefill_scratch.resize(std::max(peak_prefill, std::size_t{4096}));
 }
@@ -898,7 +867,8 @@ namespace {
 
 model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
                                              const ModelConfig& model, const RuntimeConfig& cfg,
-                                             Stream stream, int target_tokens, bool is_grow) {
+                                             Stream stream, int target_tokens, bool is_grow,
+                                             std::function<void()> before_remap) {
     const int pt = kernels::attn::k_kv_page_tokens;
     const bool is_initial = is_grow && state.mapped_ctx == 0;
     const KvLayerBytes page_b = single_layer_kv_bytes(state.kv_fmt, pt, model);
@@ -906,14 +876,21 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
         (is_grow && !is_initial)
             ? single_layer_kv_bytes(state.kv_fmt, k_kv_grow_step_tokens, model)
             : KvLayerBytes{};
+    const int target_pages = math::ceil_div(target_tokens, pt);
+    const bool kv_res = state.kv_resident.is_active();
+    if (kv_res && is_grow) {
+        state.kv_resident.ensure_pages(target_pages, stream);
+    }
     std::vector<model::KvVmmPlane> planes;
-    planes.reserve(static_cast<std::size_t>(state.num_full) * 4u);
+    planes.reserve(static_cast<std::size_t>(state.num_full) * (kv_res ? 1u : 4u));
     for (int f = 0; f < state.num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
-        planes.push_back({&state.kv_k_heaps[fi], state.kv_k[f], page_b.k, step.k});
-        planes.push_back({&state.kv_v_heaps[fi], state.kv_v[f], page_b.v, step.v});
-        if (page_b.aux > 0) {
-            planes.push_back({&state.kv_aux_heaps[fi], state.kv_aux[f], page_b.aux, step.aux});
+        if (!kv_res) {
+            planes.push_back({&state.kv_k_heaps[fi], state.kv_k[f], page_b.k, step.k});
+            planes.push_back({&state.kv_v_heaps[fi], state.kv_v[f], page_b.v, step.v});
+            if (page_b.aux > 0) {
+                planes.push_back({&state.kv_aux_heaps[fi], state.kv_aux[f], page_b.aux, step.aux});
+            }
         }
         planes.push_back(
             {&state.qsa_pool_heaps[fi], state.qsa_k_pool[f], page_b.pool, step.pool});
@@ -921,19 +898,18 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
     const model::ElasticVmmContext ctx{
         .kv_planes = planes,
         .reservoir = &state.kv_reservoir,
-        .moe_bank = &weights.moe_cache,
-        .spill_moe = weights.spill_moe.get(),
+        .moe_bank = kv_res ? nullptr : &weights.moe_cache,
+        .spill_moe = kv_res ? nullptr : weights.spill_moe.get(),
         .stream = stream,
         .aux_sync_stream = nullptr,
         .vram_floor_bytes = cfg.vram_floor_bytes,
-        .grow_headroom_bytes = gpu::k_kv_grow_headroom_bytes,
-        .init_mapped_pages = std::max(1, state.init_mapped_ctx / pt),
-        .max_pages = std::max(1, state.max_ctx / pt),
-        .current_mapped_pages = state.mapped_ctx / pt,
+        .init_mapped_pages = std::max(1, math::ceil_div(state.init_mapped_ctx, pt)),
+        .max_pages = std::max(1, math::ceil_div(state.max_ctx, pt)),
+        .current_mapped_pages = math::ceil_div(state.mapped_ctx, pt),
         .is_initial_map = is_initial,
         .log_prefix = "qwen4",
+        .before_remap = std::move(before_remap),
     };
-    const int target_pages = math::ceil_div(target_tokens, pt);
     return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
                    : model::ElasticVmmController::shrink(ctx, target_pages);
 }
@@ -956,7 +932,8 @@ void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
 
 void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
     const model::ElasticVmmResult res =
-        run_qwen4_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_tokens, true);
+        run_qwen4_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_tokens, true,
+                             [this] { clear_all_graphs(); });
     if (res.graphs_invalidated) clear_all_graphs();
     state_->mapped_kv_pages = res.mapped_pages;
     state_->mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
@@ -964,7 +941,8 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
 
 void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     const model::ElasticVmmResult res =
-        run_qwen4_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_tokens, false);
+        run_qwen4_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_tokens, false,
+                             [this] { clear_all_graphs(); });
     if (res.graphs_invalidated) clear_all_graphs();
     state_->mapped_kv_pages = res.mapped_pages;
     state_->mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
@@ -978,61 +956,6 @@ bool Qwen4Runtime::can_use_pruned_unembed() const noexcept {
 std::size_t Qwen4Runtime::pruned_unembed_reserve_bytes() const noexcept {
     if (!can_use_pruned_unembed()) return 0;
     return state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
-}
-
-std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
-    FinalizeReserveInput in{};
-    in.model = model_;
-    in.kv_fmt = state_->kv_fmt;
-    in.max_ctx_tokens = std::max(state_->max_ctx, cfg_.max_ctx_tokens);
-    in.prefill_chunk_tokens = cfg_.profile.prefill_chunk_tokens;
-    in.ple_max_stage_tokens = state_->ple_max_stage_tokens;
-    in.est_free_bytes = !cfg_.memory_plan.cards.empty()
-                            ? cfg_.memory_plan.cards[0].estimated_free_vram_bytes
-                            : (cfg_.facts.vram_bytes / 4u);
-    in.plan_scratch_bytes = !cfg_.memory_plan.cards.empty()
-                                ? cfg_.memory_plan.cards[0].scratch_and_graph_bytes
-                                : std::size_t{0};
-    in.vram_floor_bytes = cfg_.vram_floor_bytes;
-    in.pruned_unembed_bytes = pruned_unembed_reserve_bytes();
-    in.batch_pool_initialized = state_->batch_pool_initialized;
-    in.has_ple = state_->has_ple;
-    in.enable_spec = cfg_.enable_spec;
-    in.kv_grow = cfg_.kv_grow;
-
-    if (!in.batch_pool_initialized) {
-        in.slot_state_bytes = measure_slot_state_bytes();
-        in.spec_verify_row_bytes = measure_spec_verify_row_bytes();
-        const std::size_t pre_pool_avail = vram::sat_sub(
-            vram::sat_add(in.est_free_bytes, in.plan_scratch_bytes), in.vram_floor_bytes);
-        const bool tight_vram =
-            cfg_.memory_plan.has_spilled_experts || pre_pool_avail < (std::size_t{2} << 30);
-        const int planned_slots = std::max(1, cfg_.memory_plan.recommended_max_slots);
-        const int solo_rows = cfg_.enable_spec ? k_max_decode_m : 1;
-        const int max_verify_cap =
-            std::min(k_max_spec_verify_rows, draft::k_batch_max_verify_rows);
-        int reserve_decode_rows = tight_vram ? solo_rows : std::max(solo_rows, planned_slots);
-        if (weights_ != nullptr && weights_->spill_moe != nullptr) {
-            reserve_decode_rows = std::min(reserve_decode_rows, k_spill_max_decode_rows);
-        }
-        reserve_decode_rows = std::min(reserve_decode_rows, max_verify_cap);
-        try {
-            in.measured_decode_scratch_bytes = measure_decode_scratch_bytes(reserve_decode_rows);
-            const int chunk = resolve_finalize_prefill_chunk(in);
-            auto measure_peak = [&](int cap_m) -> std::size_t {
-                return measure_prefill_peak_for_cap(
-                    cap_m, [&](int m) { return measure_prefill_scratch_bytes(m); });
-            };
-            in.measured_prefill_scratch_bytes =
-                clamp_prefill_chunk_to_vram(chunk, k_min_vram_clamped_chunk, in.est_free_bytes,
-                                            in.plan_scratch_bytes, in.pruned_unembed_bytes,
-                                            in.vram_floor_bytes,
-                                            estimate_non_prefill_reserve_bytes(in), measure_peak)
-                    .scratch_bytes;
-        } catch (...) {
-        }
-    }
-    return estimate_finalize_reserve_bytes(in);
 }
 
 void Qwen4Runtime::init_pruned_unembed() {
@@ -1074,6 +997,9 @@ void Qwen4Runtime::reset_state() {
                                    sizeof(state_->step_in_dev->prev_slot_accepted), stream_.get()));
         CUDA_CHECK(cudaMemsetAsync(&state_->step_in_dev->cur_gdn_bank, 0, sizeof(int32_t),
                                    stream_.get()));
+    }
+    if (state_->kv_resident.is_active()) {
+        state_->kv_resident.reset_maps(stream_.get());
     }
     for (int f = 0; f < state_->num_full; ++f) {
         const std::size_t mapped_b =

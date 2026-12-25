@@ -41,6 +41,7 @@ struct JobSpec {
     std::array<int, 4> checkpoint_splits{0, 0, 0, 0};
     int checkpoint_split_count = 0;
     uint64_t tenant_ns = 0;
+    bool cache_parkable = true;
     int max_new_tokens = 0;
     Sampling sampling{};
     std::string request_id;
@@ -48,6 +49,7 @@ struct JobSpec {
     std::string trace_id;
     std::string span_id;
     std::string model_id;
+    bool cache_prompt = true;
 };
 
 struct JobSnapshot {
@@ -88,9 +90,11 @@ class Job {
     const std::array<int, 4> checkpoint_splits;
     const int checkpoint_split_count;
     const uint64_t tenant_ns;
+    const bool cache_parkable;
     const int max_new_tokens;
     const Sampling sampling;
     const Clock::time_point submitted_at;
+    const bool cache_prompt;
 
     void cancel(CancelReason reason = CancelReason::client_disconnect) noexcept {
         if (reason == CancelReason::none) return;
@@ -111,6 +115,8 @@ class Job {
     CancelToken cancel_token() const noexcept { return CancelToken{&cancel_reason_}; }
 
     void set_wake_callback(std::function<void()> cb);
+    void set_completion_sentinel(std::shared_ptr<void> sentinel);
+    void release_completion_sentinel() noexcept;
 
     std::optional<Clock::time_point> started_at() const;
     int reused_tokens() const noexcept { return reused_tokens_.load(std::memory_order_acquire); }
@@ -159,6 +165,7 @@ class Job {
     mutable std::mutex mu_;
     mutable std::condition_variable cv_;
     std::function<void()> wake_cb_;
+    std::shared_ptr<void> completion_sentinel_;
     std::deque<int32_t> tokens_;
     std::deque<TokenLogprob> logprobs_;
     std::optional<std::string> failure_;

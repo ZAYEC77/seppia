@@ -1,8 +1,14 @@
 #include "engine/options.h"
 
+#include "core/checked.h"
+#include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "engine/plan.h"
 #include "models/common/dflash2_config.h"
+#include "models/common/spec/policy.h"
+#include "models/common/spec/window.h"
+#include "models/common/spill/host.h"
 
 #include <nlohmann/json.hpp>
 
@@ -21,10 +27,8 @@
 namespace seppia {
 namespace {
 
-constexpr int k_default_auto_ctx_cap_tokens = 512000;
 constexpr int k_min_ctx_tokens = 16;
 constexpr int k_max_draft_tokens = 16;
-constexpr std::size_t k_max_vram_budget_bytes = std::size_t{1024} << 30;
 
 constexpr std::pair<std::string_view, gpu::L2HintMode> k_l2_hint_names[] = {
     {"off", gpu::L2HintMode::off},
@@ -47,27 +51,33 @@ constexpr std::array<std::pair<std::string_view, weights::DenseFormat>, 3> k_dra
     {"bf16", weights::DenseFormat::bf16},
 }};
 
-std::size_t parse_unit_bytes(std::string_view key, std::string_view spec, bool allow_off) {
+std::size_t parse_unit_bytes(std::string_view key, std::string_view spec, bool allow_off,
+                             std::size_t max_bytes) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, "empty size");
-    if (allow_off && (lower == "off" || lower == "none" || lower == "0")) return 0;
+    if (allow_off && is_off_token(lower)) return 0;
     if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
         parse::fail(key, spec,
                     allow_off ? "explicit unit suffix required (e.g. 512M, 4G, 16GiB, or off)"
                               : "explicit unit suffix required (e.g. 512M, 4G, 16GiB)");
     }
-    return parse::bytes(key, spec);
+    const std::size_t bytes = parse::bytes(key, spec);
+    if (bytes > max_bytes) parse::fail(key, spec, "exceeds maximum allowed size");
+    return bytes;
 }
 
-std::optional<std::size_t> parse_unit_auto_off_bytes(std::string_view key, std::string_view spec) {
+std::optional<std::size_t> parse_unit_auto_off_bytes(std::string_view key, std::string_view spec,
+                                                     std::size_t max_bytes) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, "empty budget");
     if (lower == "auto") return std::nullopt;
-    if (lower == "off" || lower == "none" || lower == "0") return std::size_t{0};
+    if (is_off_token(lower)) return std::size_t{0};
     if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
         parse::fail(key, spec, "explicit unit suffix required (e.g. 512M, 4G, 16GiB, auto, or off)");
     }
-    return parse::bytes(key, spec);
+    const std::size_t bytes = parse::bytes(key, spec);
+    if (bytes > max_bytes) parse::fail(key, spec, "exceeds maximum allowed size");
+    return bytes;
 }
 
 void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides& overrides) {
@@ -144,36 +154,127 @@ std::string first_non_empty_env(const char* a, const char* b) {
 }
 
 std::optional<std::size_t> parse_auto_off_mib_bytes(std::string_view key, std::string_view spec,
-                                                    std::string_view empty_label) {
+                                                    std::string_view empty_label,
+                                                    std::size_t max_bytes) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, empty_label);
     if (lower == "auto") return std::nullopt;
-    if (lower == "off" || lower == "none" || lower == "0") return std::size_t{0};
+    if (is_off_token(lower)) return std::size_t{0};
     const bool is_mib = std::isdigit(static_cast<unsigned char>(lower.back())) != 0;
     const std::optional<std::size_t> bytes = parse::try_bytes(is_mib ? lower + "mb" : lower);
-    if (!bytes.has_value()) {
-        parse::fail(key, spec, "wanted auto, off, MiB, or a size with a unit (e.g. 512, 1gb)");
+    if (!bytes.has_value() || *bytes > max_bytes) {
+        parse::fail(key, spec, "wanted auto, off, MiB, or a bounded size with a unit (e.g. 512, 1gb)");
     }
     return *bytes;
 }
 
+bool looks_like_vision_path(std::string_view trimmed) noexcept {
+    if (trimmed.find('/') != std::string_view::npos ||
+        trimmed.find('\\') != std::string_view::npos) {
+        return true;
+    }
+    const std::string lower = parse::ascii_lower(trimmed);
+    if (lower.ends_with(".gguf") || lower.ends_with(".safetensors") ||
+        lower.ends_with(".seppia") || lower.ends_with(".basalt")) {
+        return true;
+    }
+    std::error_code ec;
+    return std::filesystem::exists(os::path_from_utf8(trimmed), ec);
+}
+
 }  // namespace
+
+bool is_off_token(std::string_view spec) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
+    return lower == "off" || lower == "none" || lower == "0" || lower == "false";
+}
+
+std::filesystem::path default_kv_disk_dir() {
+    if (const std::string env_dir = env::str("SEPPIA_KV_DISK_DIR"); !env_dir.empty()) {
+        const std::string_view trimmed = parse::trim_ascii(env_dir);
+        const std::string lower = parse::ascii_lower(trimmed);
+        if (!trimmed.empty() && !is_off_token(trimmed) && lower != "auto") {
+            return os::path_from_utf8(trimmed);
+        }
+    }
+    if (const std::string xdg = env::str("XDG_CACHE_HOME"); !xdg.empty()) {
+        const std::string_view trimmed = parse::trim_ascii(xdg);
+        if (!trimmed.empty()) {
+            const std::filesystem::path xdg_path = os::path_from_utf8(trimmed);
+            if (xdg_path.is_absolute()) {
+                return xdg_path / "seppia" / "kv";
+            }
+        }
+    }
+    const std::filesystem::path home = os::home_dir();
+    if (home.empty() || !home.is_absolute()) {
+        throw std::invalid_argument(
+            "cannot resolve default KV disk cache directory: neither XDG_CACHE_HOME nor HOME is "
+            "set to an absolute path; pass --kv-disk DIR or SEPPIA_KV_DISK_DIR");
+    }
+    return home / ".cache" / "seppia" / "kv";
+}
+
+PathWithScale parse_scale_suffix(std::string_view key, std::string_view raw, bool require_scale) {
+    const std::string_view part = parse::trim_ascii(raw);
+    if (part.empty()) parse::fail(key, raw, "empty path entry");
+    const std::size_t colon = part.rfind(':');
+    bool has_scale = false;
+    if (colon != std::string_view::npos) {
+        const bool is_drive =
+            colon == 1 && std::isalpha(static_cast<unsigned char>(part[0])) != 0;
+        const std::string_view tail = part.substr(colon + 1);
+        const bool has_sep = tail.find('/') != std::string_view::npos ||
+                             tail.find('\\') != std::string_view::npos;
+        has_scale = !is_drive && !has_sep;
+    }
+    if (has_scale) {
+        const std::string_view path_sv = parse::trim_ascii(part.substr(0, colon));
+        const std::string_view scale_sv = parse::trim_ascii(part.substr(colon + 1));
+        if (path_sv.empty()) parse::fail(key, raw, "empty path before scale");
+        const float scale = parse::number<float>(key, raw, scale_sv);
+        if (!std::isfinite(scale)) parse::fail(key, raw, "scale must be finite");
+        return PathWithScale{os::path_from_utf8(path_sv), scale, true};
+    }
+    if (require_scale) parse::fail(key, raw, "expected PATH:SCALE");
+    return PathWithScale{os::path_from_utf8(part), 1.0f, false};
+}
 
 gpu::CtxLimit parse_ctx_limit(std::string_view spec) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail("ctx", spec, "empty context limit");
     if (lower == "auto") {
-        return gpu::CtxLimit{gpu::CtxMode::auto_fit, k_default_auto_ctx_cap_tokens};
+        return gpu::CtxLimit::auto_uncapped();
     }
     if (lower.starts_with("auto:")) {
         const std::string_view cap_str = std::string_view(lower).substr(5);
         const int cap = parse::number<int>("ctx", spec, cap_str);
-        if (cap <= 0) parse::fail("ctx", spec, "auto cap must be positive");
+        if (cap < k_min_ctx_tokens) parse::fail("ctx", spec, "auto cap must be >= 16");
         return gpu::CtxLimit{gpu::CtxMode::auto_fit, cap};
     }
     const int tokens = parse::number<int>("ctx", spec, lower);
-    if (tokens <= 0) parse::fail("ctx", spec, "must be positive or 'auto'");
+    if (tokens < k_min_ctx_tokens) parse::fail("ctx", spec, "must be >= 16 or 'auto'");
     return gpu::CtxLimit{gpu::CtxMode::fixed, tokens};
+}
+
+void parse_kv_resident(std::string_view key, std::string_view spec,
+                       gpu::KvResidentMode& mode_out, int& tokens_out) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
+    if (lower.empty()) parse::fail(key, spec, "empty value; expected auto, off, or positive tokens");
+    if (lower == "auto") {
+        mode_out = gpu::KvResidentMode::auto_pick;
+        tokens_out = 0;
+        return;
+    }
+    if (lower == "off" || lower == "false" || lower == "none") {
+        mode_out = gpu::KvResidentMode::off;
+        tokens_out = 0;
+        return;
+    }
+    const int tokens = parse::number<int>(key, spec, lower);
+    if (tokens <= 0) parse::fail(key, spec, "must be positive, auto, or off");
+    mode_out = gpu::KvResidentMode::fixed;
+    tokens_out = tokens;
 }
 
 void parse_host_budget(std::string_view spec, tier::Settings& tier) {
@@ -184,7 +285,7 @@ void parse_host_budget(std::string_view spec, tier::Settings& tier) {
         tier.host_budget_bytes = 0;
         return;
     }
-    if (lower == "off" || lower == "none" || lower == "0") {
+    if (is_off_token(lower)) {
         tier.host_mode = tier::HostMode::disabled;
         tier.host_budget_bytes = 0;
         return;
@@ -194,6 +295,9 @@ void parse_host_budget(std::string_view spec, tier::Settings& tier) {
                     "explicit unit suffix required (e.g. 512M, 4G, 16GiB, auto, or off)");
     }
     const std::size_t bytes = parse::bytes("--kv-host-budget", spec);
+    if (bytes > k_max_ram_budget_bytes) {
+        parse::fail("--kv-host-budget", spec, "exceeds maximum allowed size");
+    }
     if (bytes == 0) {
         tier.host_mode = tier::HostMode::disabled;
         tier.host_budget_bytes = 0;
@@ -201,6 +305,12 @@ void parse_host_budget(std::string_view spec, tier::Settings& tier) {
     }
     tier.host_mode = tier::HostMode::fixed_bytes;
     tier.host_budget_bytes = bytes;
+}
+
+std::size_t parse_disk_budget(std::string_view key, std::string_view spec) {
+    const std::size_t bytes = parse_unit_bytes(key, spec, false, k_max_disk_budget_bytes);
+    if (bytes == 0) parse::fail(key, spec, "must be positive");
+    return bytes;
 }
 
 std::optional<int> parse_checkpoint_slots(std::string_view key, std::string_view spec) {
@@ -212,7 +322,7 @@ std::optional<int> parse_checkpoint_slots(std::string_view key, std::string_view
 std::size_t parse_vram_budget(std::string_view key, std::string_view spec) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, "empty VRAM budget");
-    if (lower == "auto" || lower == "off" || lower == "none" || lower == "0") return 0;
+    if (lower == "auto" || is_off_token(lower)) return 0;
     if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
         parse::fail(key, spec, "wanted auto or a size with a unit (e.g. 8gb, 12gb, 16gb, 12288mb)");
     }
@@ -226,7 +336,7 @@ std::size_t parse_vram_budget(std::string_view key, std::string_view spec) {
 std::size_t parse_vram_reserve(std::string_view key, std::string_view spec) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, "empty VRAM reserve");
-    if (lower == "0" || lower == "off" || lower == "none") return 0;
+    if (is_off_token(lower)) return 0;
     const bool is_mib = std::isdigit(static_cast<unsigned char>(lower.back())) != 0;
     const std::optional<std::size_t> bytes = parse::try_bytes(is_mib ? lower + "mb" : lower);
     if (!bytes.has_value() || *bytes > k_max_vram_budget_bytes) {
@@ -236,7 +346,7 @@ std::size_t parse_vram_reserve(std::string_view key, std::string_view spec) {
 }
 
 std::optional<std::size_t> parse_moe_host(std::string_view key, std::string_view spec) {
-    return parse_auto_off_mib_bytes(key, spec, "empty MoE host budget");
+    return parse_auto_off_mib_bytes(key, spec, "empty MoE host budget", k_max_ram_budget_bytes);
 }
 
 std::vector<int> parse_peer_gpus(std::string_view key, std::string_view spec) {
@@ -294,6 +404,10 @@ void parse_vision_spec(std::string_view key, std::string_view spec,
         mode_out = gpu::VisionMode::dynamic;
         return;
     }
+    if (!looks_like_vision_path(trimmed)) {
+        parse::fail(key, spec,
+                    "expected auto, on, off, resident, dynamic, or a vision weights path");
+    }
     path_out = os::path_from_utf8(trimmed);
     if (!mode_out.has_value() || *mode_out == gpu::VisionMode::off) {
         mode_out = gpu::VisionMode::resident;
@@ -307,32 +421,13 @@ PleIoPreference parse_ple_io(std::string_view key, std::string_view spec) {
 }
 
 std::optional<std::size_t> parse_ple_cache(std::string_view key, std::string_view spec) {
-    return parse_auto_off_mib_bytes(key, spec, "empty PLE cache budget");
+    return parse_auto_off_mib_bytes(key, spec, "empty PLE cache budget", k_max_ram_budget_bytes);
 }
 
 edit::ControlVector parse_control_vector_item(std::string_view key, std::string_view raw,
                                               bool require_scale) {
-    const std::string_view part = parse::trim_ascii(raw);
-    if (part.empty()) parse::fail(key, raw, "empty control vector entry");
-    const std::size_t colon = part.rfind(':');
-    bool has_scale = false;
-    if (colon != std::string_view::npos) {
-        const bool is_drive =
-            colon == 1 && std::isalpha(static_cast<unsigned char>(part[0])) != 0;
-        const std::string_view tail = part.substr(colon + 1);
-        const bool has_sep = tail.find('/') != std::string_view::npos ||
-                             tail.find('\\') != std::string_view::npos;
-        has_scale = !is_drive && !has_sep;
-    }
-    if (has_scale) {
-        const std::string_view path_sv = parse::trim_ascii(part.substr(0, colon));
-        const std::string_view scale_sv = parse::trim_ascii(part.substr(colon + 1));
-        if (path_sv.empty()) parse::fail(key, raw, "empty control vector path");
-        const float scale = parse::number<float>(key, raw, scale_sv);
-        return edit::ControlVector{os::path_from_utf8(path_sv), scale};
-    }
-    if (require_scale) parse::fail(key, raw, "expected PATH:SCALE");
-    return edit::ControlVector{os::path_from_utf8(part), 1.0f};
+    const PathWithScale parsed = parse_scale_suffix(key, raw, require_scale);
+    return edit::ControlVector{parsed.path, parsed.scale};
 }
 
 void append_control_vectors(std::string_view key, std::string_view spec,
@@ -453,6 +548,10 @@ Options options_from_env(Options base) {
     if (!env::str("SEPPIA_PROMPT_SKIP").empty()) {
         base.allow_prompt_skip = parse_env_bool("SEPPIA_PROMPT_SKIP");
     }
+    if (const std::string v = env::str("SEPPIA_DFLASH2_VOCAB"); !v.empty()) {
+        base.drafter.vocab_override =
+            std::max(0, parse::number<int>("SEPPIA_DFLASH2_VOCAB", v, v));
+    }
     if (const std::string v = env::str("SEPPIA_DFLASH2_HOST_CODEBOOKS"); !v.empty()) {
         if (parse::ascii_lower(parse::trim_ascii(v)) == "auto") {
             base.drafter.host_codebooks.reset();
@@ -483,6 +582,9 @@ Options options_from_env(Options base) {
                 parse_env_bool("SEPPIA_VISION") ? gpu::VisionMode::resident : gpu::VisionMode::off;
         }
     }
+    if (!env::str("SEPPIA_VISION_RESIDENT").empty()) {
+        base.prefer_vision_resident = parse_env_bool("SEPPIA_VISION_RESIDENT");
+    }
     if (const std::string v = env::str("SEPPIA_VRAM_BUDGET"); !v.empty()) {
         base.vram_budget_bytes = parse_vram_budget("SEPPIA_VRAM_BUDGET", v);
     }
@@ -490,28 +592,23 @@ Options options_from_env(Options base) {
         base.vram_reserve_bytes = parse_vram_reserve("SEPPIA_VRAM_RESERVE_MIB", v);
     }
     if (const std::string v = env::str("SEPPIA_VRAM_RESERVE"); !v.empty()) {
-        const std::size_t bytes = parse_unit_bytes("SEPPIA_VRAM_RESERVE", v, true);
-        if (bytes > k_max_vram_budget_bytes) {
-            parse::fail("SEPPIA_VRAM_RESERVE", v, "wanted size in [0, 1024gb]");
-        }
-        base.vram_reserve_bytes = bytes;
+        base.vram_reserve_bytes =
+            parse_unit_bytes("SEPPIA_VRAM_RESERVE", v, true, k_max_vram_budget_bytes);
     }
     if (const std::string v = env::str("SEPPIA_MOE_HOST_MB"); !v.empty()) {
         base.moe_host_bytes = parse_moe_host("SEPPIA_MOE_HOST_MB", v);
     }
     if (const std::string v = env::str("SEPPIA_MOE_HOST_BUDGET"); !v.empty()) {
-        base.moe_host_bytes = parse_unit_auto_off_bytes("SEPPIA_MOE_HOST_BUDGET", v);
+        base.moe_host_bytes =
+            parse_unit_auto_off_bytes("SEPPIA_MOE_HOST_BUDGET", v, k_max_ram_budget_bytes);
     }
     apply_env_named("SEPPIA_SPILL_MODE", base.spill_mode, k_spill_mode_names);
     if (!env::str("SEPPIA_LM_HEAD_Q6").empty()) {
         base.lm_head_q6 = parse_env_bool("SEPPIA_LM_HEAD_Q6");
     }
     if (const std::string v = env::str("SEPPIA_LAYER_POLICY"); !v.empty()) {
-        auto saved_dir = base.weight_overrides.quant_override_dir;
-        base.weight_overrides = weights::parse_overrides(v);
-        if (!base.weight_overrides.quant_override_dir.has_value()) {
-            base.weight_overrides.quant_override_dir = std::move(saved_dir);
-        }
+        weights::validate_overrides_syntax(v);
+        base.layer_policy_spec = v;
     }
     if (const std::string v = env::str("SEPPIA_QUANT_OVERRIDE_DIR"); !v.empty()) {
         base.weight_overrides.quant_override_dir = os::path_from_utf8(v);
@@ -537,18 +634,19 @@ Options options_from_env(Options base) {
         parse_host_budget(v, base.tier);
     }
     if (const std::string v = env::str("SEPPIA_KV_DISK_DIR"); !v.empty()) {
-        const std::string lo = parse::ascii_lower(v);
-        if (lo == "off") {
+        const std::string_view trimmed = parse::trim_ascii(v);
+        const std::string lo = parse::ascii_lower(trimmed);
+        if (trimmed.empty() || is_off_token(lo)) {
             base.tier.disk_dir.reset();
             base.tier.disk_budget_bytes.reset();
         } else if (lo == "auto") {
-            base.tier.disk_dir = os::home_dir() / ".cache" / "seppia" / "kv";
+            base.tier.disk_dir = default_kv_disk_dir();
         } else {
-            base.tier.disk_dir = os::path_from_utf8(v);
+            base.tier.disk_dir = os::path_from_utf8(trimmed);
         }
     }
     if (const std::string v = env::str("SEPPIA_KV_DISK_BUDGET"); !v.empty()) {
-        base.tier.disk_budget_bytes = parse_unit_bytes("SEPPIA_KV_DISK_BUDGET", v, false);
+        base.tier.disk_budget_bytes = parse_disk_budget("SEPPIA_KV_DISK_BUDGET", v);
     }
     if (const std::string v = env::str("SEPPIA_MIN_PARK_TOKENS"); !v.empty()) {
         base.tier.min_park_tokens = parse::number<int>("SEPPIA_MIN_PARK_TOKENS", v, v);
@@ -564,6 +662,10 @@ Options options_from_env(Options base) {
     }
     if (!env::str("SEPPIA_KV_GROW").empty()) {
         base.kv_grow = parse_env_bool("SEPPIA_KV_GROW");
+    }
+    if (const std::string v = env::str("SEPPIA_KV_RESIDENT"); !v.empty()) {
+        parse_kv_resident("SEPPIA_KV_RESIDENT", v, base.kv_resident_mode,
+                          base.kv_resident_tokens);
     }
     if (!env::str("SEPPIA_PRUNED_UNEMBED").empty()) {
         base.use_pruned_unembed = parse_env_bool("SEPPIA_PRUNED_UNEMBED");
@@ -588,6 +690,9 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_ITL_TARGET_MS"); !v.empty()) {
         base.itl_target_ms = parse::number<int>("SEPPIA_ITL_TARGET_MS", v, v);
     }
+    if (const std::string v = env::str("SEPPIA_KV_IDLE_RECLAIM_MS"); !v.empty()) {
+        base.kv_idle_reclaim_ms = parse::number<int>("SEPPIA_KV_IDLE_RECLAIM_MS", v, v);
+    }
     apply_env_named("SEPPIA_L2_HINTS", base.overrides.paths.l2_hints, k_l2_hint_names);
     apply_env_named("SEPPIA_PDL", base.overrides.paths.pdl, k_pdl_names);
     apply_env_named("SEPPIA_MOE_MMA", base.overrides.paths.moe_mma, k_moe_mma_names);
@@ -607,14 +712,33 @@ void validate_options(const Options& options) {
     if (options.itl_target_ms < 0) {
         throw std::invalid_argument("--itl-target-ms must be non-negative");
     }
+    if (options.kv_idle_reclaim_ms < 0) {
+        throw std::invalid_argument("--kv-idle-reclaim-ms must be non-negative");
+    }
     if (options.cache_isolation != tier::CacheIsolation::global &&
         options.cache_isolation != tier::CacheIsolation::tenant &&
         options.cache_isolation != tier::CacheIsolation::off) {
         throw std::invalid_argument("--cache-isolation must be global, tenant, or off");
     }
+    if (options.vram_budget_bytes > k_max_vram_budget_bytes) {
+        throw std::invalid_argument("--vram-budget exceeds maximum allowed bound");
+    }
     if (options.vram_reserve_bytes.has_value() &&
         *options.vram_reserve_bytes > k_max_vram_budget_bytes) {
         throw std::invalid_argument("--vram-reserve exceeds maximum allowed bound");
+    }
+    if (options.moe_host_bytes.has_value() && *options.moe_host_bytes > k_max_ram_budget_bytes) {
+        throw std::invalid_argument("--moe-host-budget exceeds maximum allowed bound");
+    }
+    if (options.ple_cache_bytes.has_value() && *options.ple_cache_bytes > k_max_ram_budget_bytes) {
+        throw std::invalid_argument("--ple-cache exceeds maximum allowed bound");
+    }
+    if (options.vision_path.has_value() &&
+        options.overrides.vision_mode == gpu::VisionMode::off) {
+        throw std::invalid_argument("--vision-path cannot be combined with --vision off");
+    }
+    if (options.layer_policy_spec.has_value()) {
+        weights::validate_overrides_syntax(*options.layer_policy_spec);
     }
     std::unordered_set<int> peer_seen;
     for (int pid : options.peer_gpu_ids) {
@@ -636,6 +760,14 @@ void validate_options(const Options& options) {
             throw std::invalid_argument("--plan-reclaim contains duplicate card index");
         }
     }
+    if (options.kv_resident_mode == gpu::KvResidentMode::fixed) {
+        if (options.kv_resident_tokens <= 0) {
+            throw std::invalid_argument("--kv-resident tokens must be positive");
+        }
+        if (options.overrides.kv.has_value() && kv::is_sealed(*options.overrides.kv)) {
+            throw std::invalid_argument("--kv-resident cannot be combined with sealed KV format");
+        }
+    }
     if (options.kv_pool_tokens.has_value() && *options.kv_pool_tokens < k_min_ctx_tokens) {
         throw std::invalid_argument("kv_pool_tokens must be >= 16");
     }
@@ -646,15 +778,16 @@ void validate_options(const Options& options) {
         options.kv_pool_floor_tokens > *options.kv_pool_tokens) {
         throw std::invalid_argument("kv_pool_floor_tokens must be <= kv_pool_tokens");
     }
-    if (options.overrides.ctx.has_value() && options.overrides.ctx->tokens <= 0) {
-        throw std::invalid_argument("--ctx tokens must be positive");
+    if (options.overrides.ctx.has_value() && !options.overrides.ctx->is_uncapped_auto() &&
+        options.overrides.ctx->tokens < k_min_ctx_tokens) {
+        throw std::invalid_argument("--ctx tokens must be >= 16");
     }
     if (options.overrides.prefill_chunk_tokens.has_value() &&
         *options.overrides.prefill_chunk_tokens <= 0) {
         throw std::invalid_argument("--prefill-chunk must be positive");
     }
-    if (options.overrides.draft.has_value()) {
-        const weights::DenseFormat df = *options.overrides.draft;
+    if (options.overrides.draft || options.drafter.weight_format_explicit) {
+        const auto df = options.overrides.draft.value_or(options.drafter.weight_format);
         if (df != weights::DenseFormat::int4 && df != weights::DenseFormat::int8 &&
             df != weights::DenseFormat::bf16) {
             throw std::invalid_argument("--quant drafter=... must be int4, int8, or bf16");
@@ -762,11 +895,15 @@ void validate_options(const Options& options) {
         throw std::invalid_argument("--min-park-tokens must be non-negative");
     }
     if (options.tier.host_mode == tier::HostMode::fixed_bytes &&
-        options.tier.host_budget_bytes == 0) {
-        throw std::invalid_argument("--kv-host-budget must be positive for fixed_bytes mode");
+        (options.tier.host_budget_bytes == 0 ||
+         options.tier.host_budget_bytes > k_max_ram_budget_bytes)) {
+        throw std::invalid_argument(
+            "--kv-host-budget must be in (0, 16384gb] for fixed_bytes mode");
     }
-    if (options.tier.disk_budget_bytes.has_value() && *options.tier.disk_budget_bytes == 0) {
-        throw std::invalid_argument("--kv-disk-budget must be positive when set");
+    if (options.tier.disk_budget_bytes.has_value() &&
+        (*options.tier.disk_budget_bytes == 0 ||
+         *options.tier.disk_budget_bytes > k_max_disk_budget_bytes)) {
+        throw std::invalid_argument("--kv-disk-budget must be in (0, 65536gb] when set");
     }
     if (!std::isfinite(options.edit.steer_scale)) {
         throw std::invalid_argument("--steer-scale must be finite");
@@ -803,6 +940,24 @@ void validate_options(const Options& options) {
     }
 }
 
+weights::Policy resolve_weight_policy(const Options& options, weights::DenseFormat base_dense,
+                                      bool is_embed_host, const ModelConfig& model) {
+    const ModelConfig eff_model =
+        model.num_layers > 0 ? model : ModelConfig::inkling2_mini();
+    weights::LayerOverrides eff_overrides = options.weight_overrides;
+    if (options.layer_policy_spec.has_value()) {
+        auto saved_dir = eff_overrides.quant_override_dir;
+        eff_overrides = weights::parse_overrides(*options.layer_policy_spec, eff_model);
+        if (!eff_overrides.quant_override_dir.has_value()) {
+            eff_overrides.quant_override_dir = std::move(saved_dir);
+        }
+    }
+    if (options.lm_head_q6 && !eff_overrides.head.has_value()) {
+        eff_overrides.head = weights::DenseFormat::q6_k;
+    }
+    return weights::resolve(base_dense, is_embed_host, eff_overrides, eff_model);
+}
+
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
                                 const ModelConfig& model) {
     validate_options(options);
@@ -812,12 +967,8 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
             "--suffix-corpus needs a drafter: use --drafter auto|suffix|hybrid|dflash2, "
             "not --drafter none or --profile none");
     }
-    weights::LayerOverrides eff_overrides = options.weight_overrides;
-    if (options.lm_head_q6 && !eff_overrides.head.has_value()) {
-        eff_overrides.head = weights::DenseFormat::q6_k;
-    }
     const weights::Policy policy =
-        weights::resolve(profile.precision.dense, profile.is_embed_host, eff_overrides);
+        resolve_weight_policy(options, profile.precision.dense, profile.is_embed_host, model);
     return ResolvedOptions{options, profile, policy};
 }
 
@@ -831,16 +982,21 @@ std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions
     if (!has_drafter || resolved.profile.drafter == draft::Kind::none) {
         return std::nullopt;
     }
+    const models::Family* fam = models::find_family(detected.family);
     const std::optional<draft::Kind> requested = options.overrides.drafter;
     const bool allow_dflash2 = !requested.has_value() || *requested == draft::Kind::dflash2 ||
                                *requested == draft::Kind::hybrid;
     if (allow_dflash2) {
-        if (auto path = dflash2::discover_checkpoint(options.model_path); path.has_value()) {
+        const dflash2::ArchMatcherFn arch_matcher = fam != nullptr ? fam->matches_arch : nullptr;
+        if (auto path = dflash2::discover_checkpoint(options.model_path, &detected.config,
+                                                     arch_matcher);
+            path.has_value()) {
             return path;
         }
     }
     const bool allow_sidecar = !has_native_mtp &&
                                (!requested.has_value() || *requested == draft::Kind::mtp ||
+                                *requested == draft::Kind::dspark ||
                                 *requested == draft::Kind::hybrid);
     if (allow_sidecar) {
         if (auto path = models::discover_sidecar_drafter(detected.family, options.model_path);
@@ -875,20 +1031,10 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
         .profile = resolved.profile,
         .has_drafter = has_drafter,
         .use_pruned_unembed = options.use_pruned_unembed,
+        .drafter_vocab_override = options.drafter.vocab_override,
+        .dense_repack = options.overrides.dense_repack,
+        .weight_policy = resolved.weight_policy,
     };
-}
-
-bool has_attachable_drafter(const ResolvedOptions& resolved, const models::DetectedModel& detected,
-                            const models::FootprintProbeInput& probe_in,
-                            const gpu::ModelFootprint& footprint) noexcept {
-    if (resolved.profile.drafter == draft::Kind::none) return false;
-    if (resolved.profile.drafter == draft::Kind::suffix ||
-        resolved.options.drafter.suffix_corpus_path.has_value()) {
-        return true;
-    }
-    if (probe_in.drafter_path.has_value() && !probe_in.drafter_path->empty()) return true;
-    if (detected.config.has_mtp || detected.config.num_nextn_predict_layers > 0) return true;
-    return footprint.drafter_bytes > 0;
 }
 
 DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
@@ -914,7 +1060,7 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
     std::string off_reason;
     if (!requested.has_value() && kind != draft::Kind::none) {
         if (has_dflash2_path) {
-            kind = draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
+            kind = draft::Kind::dflash2;
         } else {
             const models::Family* fam = models::find_family(detected.family);
             draft::Kind path_kind = draft::Kind::none;
@@ -939,6 +1085,9 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
             }
         }
     }
+    if (kind == draft::Kind::dflash2 && has_dflash2_path && draft_settings.has_dflash2_suffix) {
+        kind = draft::Kind::hybrid;
+    }
     if (draft_settings.suffix_corpus_path.has_value() &&
         (kind == draft::Kind::dflash2 || kind == draft::Kind::dspark || kind == draft::Kind::mtp)) {
         kind = draft::Kind::hybrid;
@@ -960,6 +1109,8 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     req.kv_format = resolved.profile.precision.kv;
     req.is_kv_format_explicit = resolved.options.overrides.kv.has_value();
     req.kv_grow = resolved.options.kv_grow;
+    req.kv_resident_mode = resolved.options.kv_resident_mode;
+    req.kv_resident_tokens = resolved.options.kv_resident_tokens;
     req.kv_pool_tokens = resolved.options.kv_pool_tokens;
     req.kv_pool_floor_tokens = resolved.options.kv_pool_floor_tokens;
     req.kv_host_mode = resolved.options.tier.host_mode;
@@ -970,156 +1121,463 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     req.vram_reserve_bytes = resolved.options.vram_reserve_bytes;
     req.moe_host_bytes = resolved.options.moe_host_bytes;
     req.spill_mode = resolved.options.spill_mode;
-    req.lm_head_q6 = resolved.options.lm_head_q6 &&
-                     resolved.weight_policy.head == weights::DenseFormat::q6_k;
+    req.lm_head_q6 = resolved.weight_policy.head == weights::DenseFormat::q6_k &&
+                     (resolved.options.lm_head_q6 ||
+                      resolved.profile.precision.dense != weights::DenseFormat::q6_k);
     req.has_dynamic_moe_lora = std::any_of(
         resolved.options.loras.begin(), resolved.options.loras.end(),
         [](const LoraAdapterSpec& l) noexcept { return l.mode == LoraMode::dynamic; });
     req.is_embed_host = resolved.options.overrides.is_embed_host;
     req.vision_mode = resolved.profile.vision_mode;
-    req.is_vision_explicit = resolved.options.overrides.vision_mode.has_value();
+    req.is_vision_explicit = resolved.options.overrides.vision_mode.has_value() ||
+                             resolved.options.vision_path.has_value();
     req.has_drafter = has_drafter;
     req.dense_repack = resolved.options.overrides.dense_repack;
     req.ple_io = resolved.options.ple_io;
     req.ple_cache_bytes = resolved.options.ple_cache_bytes;
     req.peer_gpu_ids = resolved.options.peer_gpu_ids;
     req.reclaim_bytes = resolved.options.plan_reclaim_bytes;
+    req.use_cuda_graphs = resolved.options.use_cuda_graphs;
+    req.charge_park_bounce = resolved.options.cache_isolation != tier::CacheIsolation::off;
+    req.charge_blas_workspace = true;
     return req;
 }
 
-MemoryPlanResult plan_model_memory(const ResolvedOptions& resolved,
-                                   const models::DetectedModel& detected,
-                                   std::span<const gpu::DeviceSnapshot> devices,
-                                   const gpu::HostSnapshot& host, bool vmm_supported,
-                                   bool enable_spec) {
-    const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
-    auto run_once = [&](bool allow_drafter) -> MemoryPlanResult {
-        MemoryPlanResult out{};
-        out.probe_in = build_footprint_probe_input(resolved, detected, allow_drafter);
-        if (!devices.empty()) out.probe_in.facts = devices[0].facts;
-        out.footprint = models::probe_footprint(detected, out.probe_in);
-        out.has_drafter =
-            allow_drafter &&
-            has_attachable_drafter(resolved, detected, out.probe_in, out.footprint);
-        gpu::PlanRequest req = build_plan_request(resolved, out.has_drafter);
-        if (req.kv_grow && !vmm_supported) req.kv_grow = false;
-        out.plan = gpu::plan_memory(devices, host, out.footprint, req);
-        return out;
-    };
-
-    MemoryPlanResult res = run_once(wants_drafter);
-    if (!res.plan.is_feasible && res.has_drafter &&
-        !resolved.options.overrides.drafter.has_value()) {
-        MemoryPlanResult retry = run_once(false);
-        if (retry.plan.is_feasible) {
-            retry.drafter_dropped_for_vram = true;
-            return retry;
-        }
+models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
+                                           bool allow_pruned_unembed, bool enable_multi_shape) {
+    if (selection.drafter_measurement_deferred) {
+        throw std::runtime_error("DFlash2 placement requires a runtime measurement provider");
     }
-    return res;
+    selection.sources.revalidate();
+    const ResolvedOptions& resolved = selection.resolved;
+    const gpu::MemoryPlan& memory_plan = selection.plan;
+    models::RuntimeConfig cfg{};
+    cfg.model_path = resolved.options.model_path;
+    cfg.vision_path = resolved.options.vision_path;
+    cfg.ple_path = resolved.options.ple_path;
+    cfg.drafter_path = resolved.options.drafter.weights_path;
+    cfg.ple_io = (memory_plan.resolved_ple_io != PleIoPreference::auto_pick)
+                     ? memory_plan.resolved_ple_io
+                     : resolved.options.ple_io;
+    cfg.ple_cache_bytes = resolved.options.ple_cache_bytes;
+    cfg.loras.reserve(resolved.options.loras.size());
+    for (const LoraAdapterSpec& lora : resolved.options.loras) {
+        cfg.loras.emplace_back(lora.path, lora.strength);
+    }
+    cfg.vision_mode = memory_plan.vision_mode;
+    if (cfg.vision_mode != gpu::VisionMode::off && selection.footprint.vision_bytes) {
+        cfg.vision_layout = models::vision_host::Layout{selection.footprint.vision_bytes,
+                                                       selection.footprint.vision_dynamic_peak_bytes,
+                                                       resolved.profile.precision.vision};
+    }
+    cfg.is_vision_explicit =
+        (resolved.options.overrides.vision_mode.has_value() &&
+         *resolved.options.overrides.vision_mode != gpu::VisionMode::off) ||
+        (resolved.options.vision_path.has_value() && !resolved.options.vision_path->empty());
+    cfg.allow_prompt_skip = resolved.options.allow_prompt_skip;
+    cfg.model = selection.detected.config;
+    cfg.facts = selection.facts;
+    cfg.profile = resolved.profile;
+    if (memory_plan.pool.prefill_chunk_tokens > 0) {
+        cfg.profile.prefill_chunk_tokens = memory_plan.pool.prefill_chunk_tokens;
+    }
+    cfg.policy = resolved.weight_policy;
+    cfg.memory_plan = memory_plan;
+    cfg.has_user_vram_limit = resolved.options.vram_budget_bytes > 0 ||
+                              resolved.options.vram_reserve_bytes.has_value();
+    if (cfg.has_user_vram_limit && memory_plan.cards.empty()) {
+        throw std::invalid_argument("runtime: missing planned VRAM floor");
+    }
+    cfg.vram_floor_bytes =
+        !memory_plan.cards.empty() ? memory_plan.cards[0].vram_floor_bytes : std::size_t{0};
+    const int ctx_tokens =
+        memory_plan.fitted_ctx_tokens > 0
+            ? memory_plan.fitted_ctx_tokens
+            : (resolved.profile.ctx.is_uncapped_auto()
+                   ? (cfg.model.max_position_embeddings > 0 ? cfg.model.max_position_embeddings
+                                                            : 65536)
+                   : resolved.profile.ctx.tokens);
+    cfg.max_ctx_tokens = ctx_tokens;
+    cfg.cap_ctx_tokens = ctx_tokens;
+    cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
+    cfg.use_pruned_unembed = allow_pruned_unembed;
+    cfg.kv_grow = resolved.options.kv_grow && selection.vmm_supported &&
+                  selection.footprint.supports_kv_grow();
+    cfg.enable_spec = selection.has_drafter() || enable_multi_shape;
+    cfg.extra_weights = resolved.options.extra_weights;
+    cfg.verify_pack = resolved.options.verify_pack;
+    return cfg;
 }
 
-draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::MemoryPlan& plan,
-                                   const AutoSpecContext& ctx) {
-    const std::size_t dense_bytes =
-        !plan.cards.empty() ? plan.cards[0].static_weights_bytes : std::size_t{0};
-    std::size_t total_card_expert_vram = 0;
-    for (const gpu::CardAllocation& card : plan.cards) {
-        total_card_expert_vram += card.expert_vram_bytes;
-    }
-    const std::size_t total_expert_bytes =
-        !plan.has_spilled_experts
-            ? total_card_expert_vram
-            : ((plan.expert_disjoint_host_bytes > 0)
-                   ? (total_card_expert_vram + plan.expert_disjoint_host_bytes)
-                   : ((plan.expert_backing == gpu::ExpertBacking::file_mmap)
-                          ? std::max(total_card_expert_vram, plan.expert_mmap_bytes)
-                          : (total_card_expert_vram + plan.expert_ram_bytes +
-                             plan.expert_mmap_bytes)));
-    const std::size_t single_expert_bytes =
-        (ctx.model.experts > 0)
-            ? (total_expert_bytes / static_cast<std::size_t>(ctx.model.experts))
-            : std::size_t{0};
-    const bool is_dflash2_selected =
-        ctx.drafter_kind == draft::Kind::dflash2 ||
-        (ctx.drafter_kind == draft::Kind::hybrid && ctx.has_dflash2_path);
-    const weights::DenseFormat preferred_fmt =
-        (resolved.profile.precision.dense == weights::DenseFormat::bf16)
-            ? weights::DenseFormat::bf16
-            : weights::DenseFormat::int8;
+namespace {
 
-    int dflash_block_size = 8;
-    std::size_t dflash_bf16_bytes = 0;
-    std::size_t dflash_int8_bytes = 0;
-    if (is_dflash2_selected && ctx.has_dflash2_path && ctx.dflash2_path.has_value()) {
-        try {
-            const dflash2::Config dcfg = dflash2::load_config(*ctx.dflash2_path);
-            dflash_block_size = dcfg.block_size;
-            const std::size_t free_above_floor =
-                ctx.vram_headroom_bytes > 0 ? ctx.vram_headroom_bytes : ctx.avail_vram_bytes;
-            const int full_cap =
-                dcfg.has_full_attention_layer()
-                    ? dflash2::default_full_ring_cap(free_above_floor,
-                                                     dcfg.full_attention_ring_bytes_per_token(),
-                                                     ctx.draft_ctx_tokens)
-                    : 0;
-            const std::size_t base_i8_no_cb = dflash2::estimate_dflash2_vram_bytes(
-                dcfg, weights::DenseFormat::int8, ctx.draft_ctx_tokens, true, full_cap);
-            const std::size_t cb_i8_bytes =
-                (dcfg.vocab_size > 0 && dcfg.selector_rank > 0)
-                    ? dflash2::plan_codebook_layout(dcfg.vocab_size, dcfg.selector_rank,
-                                                    weights::DenseFormat::int8)
-                          .total_bytes
-                    : std::size_t{0};
-            const std::size_t vram_reserve =
-                ctx.avail_vram_bytes > ctx.vram_headroom_bytes
-                    ? (ctx.avail_vram_bytes - ctx.vram_headroom_bytes)
-                    : std::size_t{0};
-            const bool host_cb = dflash2::should_use_host_codebooks(
-                resolved.options.drafter.host_codebooks, ctx.avail_vram_bytes, vram_reserve,
-                base_i8_no_cb, cb_i8_bytes);
-            dflash_bf16_bytes = dflash2::estimate_dflash2_vram_bytes(
-                dcfg, weights::DenseFormat::bf16, ctx.draft_ctx_tokens, host_cb, full_cap);
-            dflash_int8_bytes = dflash2::estimate_dflash2_vram_bytes(
-                dcfg, weights::DenseFormat::int8, ctx.draft_ctx_tokens, host_cb, full_cap);
-        } catch (const std::exception& e) {
-            if (ctx.probe_warning != nullptr) {
-                *ctx.probe_warning = "auto-quant probe failed (" + std::string(e.what()) +
-                                     "); keeping " + std::string(weights::name_of(preferred_fmt));
+bool requires_drafter(const Options& options) {
+    const draft::Settings& s = options.drafter;
+    return (options.overrides.drafter && *options.overrides.drafter != draft::Kind::none) ||
+           options.overrides.draft || s.weights_path || s.weight_format_explicit ||
+           s.host_codebooks || s.max_tokens_explicit || s.suffix_corpus_path || s.shortlist_path ||
+           s.max_active_experts > 0 || s.expert_profile_path || s.vocab_override > 0 ||
+           s.min_confidence_explicit || s.tree_mode != draft::TreeMode::auto_pick || s.tree_nodes > 0;
+}
+
+gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
+                             const gpu::PlanRequest& req, const draft::Settings& settings,
+                             int target_vocab, const dflash2::Config& config) {
+    const auto limit = req.context_limit(fp, hw.devices.front().total_vram_bytes);
+    dflash2::PlacementInput input{
+        .drafter_path = *settings.weights_path,
+        .facts = hw.devices.front().facts,
+        .unembed = fp.drafter.unembed,
+        .target_vocab = target_vocab,
+        .max_ctx_tokens = limit.tokens,
+        .host_codebooks = settings.host_codebooks,
+        .max_tokens = settings.max_tokens_explicit ? settings.max_tokens : 0,
+        .vocab_override = settings.vocab_override,
+    };
+    if (req.lm_head_q6 && fp.lm_head_q6_bytes > 0 && fp.lm_head_q6_bytes < fp.lm_head_bytes) {
+        input.unembed = {.rows = fp.drafter.unembed.rows,
+                         .cols = fp.drafter.unembed.cols,
+                         .format = weights::DenseFormat::q6_k};
+    }
+    fp.drafter.storage = {};
+    const int cap = std::min(limit.tokens, input.full_ring_cap);
+    gpu::MemoryPlan rejected{};
+    for (const auto format : draft::dflash2_formats(settings.weight_format,
+                                                   settings.weight_format_explicit)) {
+        input.format = format;
+        auto choices = hw.measure_drafter(input);
+        if (choices.empty()) continue;
+        fp.drafter.choices = std::move(choices);
+        auto plan = gpu::plan_memory(hw.devices, hw.host, fp, req);
+        if (limit.mode == gpu::CtxMode::auto_fit && config.has_full_attention_layer() &&
+            (!plan.is_feasible || plan.fitted_ctx_tokens < cap)) {
+            auto trial = req;
+            gpu::MemoryPlan resized_best{};
+            const gpu::Interval span{k_min_ctx_tokens, cap, true};
+            const auto best_tokens = gpu::largest_fitting({&span, 1}, [&](int tokens) {
+                trial.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, tokens};
+                for (auto& choice : fp.drafter.choices) {
+                    choice = dflash2::resize_placement(config, choice, tokens);
+                }
+                auto resized = gpu::plan_memory(hw.devices, hw.host, fp, trial);
+                if (resized.is_feasible && resized.fitted_ctx_tokens == tokens) {
+                    resized_best = std::move(resized);
+                    return true;
+                }
+                return false;
+            });
+            if (best_tokens) {
+                plan = std::move(resized_best);
+            } else if (plan.is_feasible) {
+                throw std::logic_error("DFlash2: no feasible ring for the fitted context");
+            }
+        }
+        if (!plan.is_feasible) {
+            if (rejected.reject_reason.empty()) rejected = std::move(plan);
+            continue;
+        }
+        const auto& choice = plan.drafter_placement;
+        if (!choice || choice->format != format ||
+            (input.host_codebooks && choice->host_codebooks != *input.host_codebooks)) {
+            throw std::logic_error("DFlash2: selected placement differs from request");
+        }
+        return plan;
+    }
+    if (fp.drafter.choices.empty()) {
+        rejected.reject_reason = "DFlash2: unsupported " +
+                                 std::string(weights::name_of(settings.weight_format)) + " layout";
+    }
+    return rejected;
+}
+
+}  // namespace
+
+uint64_t PlanHardware::snapshot_id() const noexcept {
+    uint64_t id = math::k_fnv1a64_offset;
+    const auto mix = [&](auto value) { id = math::hash_combine(id, static_cast<uint64_t>(value)); };
+    for (const auto& device : devices) {
+        mix(device.device_id);
+        mix(device.total_vram_bytes);
+        mix(device.cuda_free_bytes);
+        mix(device.has_nvml_free);
+        if (device.has_nvml_free) mix(device.nvml_free_bytes);
+        mix(device.vmm_granularity_bytes);
+        mix(device.supports_p2p_to_primary);
+        mix(device.supports_nvfp4_gemm);
+        mix(device.is_unified_memory);
+        mix(device.is_wddm);
+    }
+    mix(vmm_supported);
+    mix(host.mem.total_bytes);
+    mix(host.mem.available_bytes);
+    mix(host.mem.commit_available_bytes);
+    mix(host.mem.reclaimable_ws_bytes);
+    mix(host.pinned_bytes);
+    mix(host.pin_limit_bytes);
+    mix(host.pin_headroom_bytes);
+    mix(host.page_bytes);
+    mix(host.has_pin_limit_override);
+    mix(host.is_windows);
+    mix(host.is_wddm_host);
+    mix(host.supports_avx2);
+    mix(host.usable_physical_cores);
+    mix(host.platform_pin_budget_bytes.has_value());
+    if (host.platform_pin_budget_bytes.has_value()) mix(*host.platform_pin_budget_bytes);
+    return id;
+}
+
+MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel detected,
+                                   const PlanHardware& hardware, bool enable_spec) {
+    if (hardware.devices.empty()) throw std::invalid_argument("plan_model_memory: no devices");
+    const auto& primary = hardware.devices.front();
+    MemoryPlanResult out{};
+    out.detected = std::move(detected);
+    out.facts = primary.facts;
+    if (primary.total_vram_bytes > 0) out.facts.vram_bytes = primary.total_vram_bytes;
+    out.vmm_supported = hardware.vmm_supported;
+    const ModelConfig& model = out.detected.config;
+    ResolvedOptions& resolved = out.resolved;
+    resolved = resolve_options(options, out.facts, model);
+    draft::Settings& settings = resolved.options.drafter;
+    settings.max_tokens_explicit =
+        settings.max_tokens_explicit || settings.max_tokens != draft::Settings{}.max_tokens;
+    out.drafter_required = enable_spec && requires_drafter(resolved.options);
+    const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
+    auto probe = build_footprint_probe_input(resolved, out.detected, wants_drafter);
+    probe.facts = out.facts;
+    probe.supports_nvfp4_gemm = primary.supports_nvfp4_gemm;
+    const auto vision = models::resolve_vision(out.detected.family, probe);
+    if (!vision.path) {
+        if (options.overrides.vision_mode && *options.overrides.vision_mode != gpu::VisionMode::off) {
+            throw std::invalid_argument("requested vision unavailable: no compatible checkpoint");
+        }
+        resolved.profile.vision_mode = gpu::VisionMode::off;
+    } else {
+        const auto* family = models::find_family(out.detected.family);
+        if (!options.overrides.vision_mode && options.prefer_vision_resident && family &&
+            family->caps.supports_vision_resident) {
+            resolved.options.overrides.vision_mode = gpu::VisionMode::resident;
+            resolved.profile.vision_mode = gpu::VisionMode::resident;
+        }
+        resolved.profile.precision.vision = vision.layout.format;
+    }
+    if (!wants_drafter) probe.drafter_path.reset();
+    settings.weights_path = probe.drafter_path;
+    out.sources = Sources::capture(resolved, probe, vision);
+    out.edit = edit::parse(resolved.options.edit, model);
+    out.has_dflash2_path = settings.weights_path &&
+                           dflash2::is_dflash2_checkpoint(*settings.weights_path);
+    if (out.has_dflash2_path && hardware.measure_drafter) {
+        probe.profile.drafter = draft::Kind::dflash2;
+        probe.drafter_path.reset();
+    }
+    const auto measure = [&](bool with_drafter) {
+        if (!with_drafter) {
+            probe.has_drafter = false;
+            probe.profile.drafter = draft::Kind::none;
+            probe.drafter_path.reset();
+        }
+        auto fp = models::probe_footprint(out.detected, probe, vision);
+        fp.static_dense_bytes = checked::add(fp.static_dense_bytes, out.edit.blob.size());
+        return fp;
+    };
+    const bool declared = model.has_mtp || model.num_nextn_predict_layers > 0;
+    const bool may_have_weights = declared || settings.weights_path || !probe.model_path.empty() ||
+                                  !probe.extra_weights.empty() || options.overrides.drafter;
+    out.footprint = measure(wants_drafter && may_have_weights);
+    const bool known_source = !probe.model_path.empty() || settings.weights_path.has_value();
+    const auto native = out.footprint.drafter.native;
+    DrafterResolution choice{};
+    if (enable_spec) {
+        const bool available = known_source ? native != draft::Kind::none : declared;
+        choice = resolve_drafter(resolved, out.detected, settings, out.has_dflash2_path, available);
+        if (known_source && !out.has_dflash2_path && choice.uses_native_loader(false)) {
+            const auto* family = models::find_family(out.detected.family);
+            const auto requested = options.overrides.drafter.value_or(choice.kind);
+            if (native == draft::Kind::none ||
+                (requested != draft::Kind::hybrid && requested != native) ||
+                (choice.kind == draft::Kind::hybrid && !family->caps.supports_native_hybrid)) {
+                choice = {draft::Kind::none, "incompatible native weights"};
             }
         }
     }
+    resolved.profile.drafter = choice.kind;
+    if (out.drafter_required && !out.has_drafter()) {
+        if (choice.off_reason.empty()) choice.off_reason = "drafter disabled";
+        throw std::invalid_argument("requested drafter unavailable: " + choice.off_reason);
+    }
+    if (probe.has_drafter && !out.has_drafter()) {
+        out.footprint = measure(false);
+        settings.weights_path.reset();
+    }
+    if (choice.kind == draft::Kind::dflash2 && !out.has_dflash2_path) {
+        throw std::invalid_argument("requested DFlash2 checkpoint unavailable");
+    }
+    const bool dflash = out.has_dflash2_path &&
+                        (choice.kind == draft::Kind::dflash2 || choice.kind == draft::Kind::hybrid);
+    if (out.has_dflash2_path && !dflash) {
+        throw std::invalid_argument("DFlash2 checkpoint incompatible with requested drafter");
+    }
+    using weights::DenseFormat;
+    const bool mtp = choice.kind == draft::Kind::mtp ||
+                     (choice.kind == draft::Kind::hybrid && !dflash);
+    const auto preferred = mtp ? DenseFormat::int4
+                               : resolved.profile.precision.dense == DenseFormat::bf16
+                                     ? DenseFormat::bf16 : DenseFormat::int8;
+    if (options.overrides.draft) {
+        settings.weight_format = *options.overrides.draft;
+        settings.weight_format_explicit = true;
+    } else if (!settings.weight_format_explicit) {
+        settings.weight_format = preferred;
+    }
+    auto request = [&](bool with_drafter) {
+        auto req = build_plan_request(resolved, with_drafter);
+        req.kv_grow = req.kv_grow && hardware.vmm_supported;
+        req.pressures = hardware.pressures;
+        req.preferred_prefill_tokens = resolved.profile.prefill_chunk_tokens;
+        const auto* family = models::find_family(out.detected.family);
+        if (!family) throw std::invalid_argument("missing runtime geometry");
+        const auto& batch = family->caps.batch;
+        const int checkpoint_cap = out.footprint.has_slot_checkpoints ? batch.checkpoint_slots : 0;
+        const int target_checkpoints =
+            resolved.options.cache_isolation == tier::CacheIsolation::off
+                ? 0
+                : std::min(checkpoint_cap, resolved.options.checkpoint_slots.value_or(1));
+        gpu::PoolLimits pool_limits{
+            .max_slots = batch.max_slots,
+            .recommended_max_slots = batch.recommended_max_slots,
+            .target_active_slots =
+                resolved.options.max_batch_slots ? resolved.options.max_batch_slots : 2,
+            .checkpoint_slots = checkpoint_cap,
+            .target_checkpoint_slots = target_checkpoints,
+            .max_spec_verify_rows =
+                std::min(batch.max_spec_verify_rows, draft::k_batch_max_verify_rows),
+            .hybrid_max_decode_rows = models::k_spill_max_decode_rows,
+            .auto_expand_slots = resolved.options.max_batch_slots == 0,
+            .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
+        };
+        if (enable_spec && with_drafter && batch.max_spec_verify_rows > 0) {
+            if (choice.kind != draft::Kind::suffix) {
+                pool_limits.max_neural_slots =
+                    mtp ? models::k_mtp_max_neural_slots : out.footprint.drafter.max_neural_slots;
+                pool_limits.use_drafter_placement_neural_cap = true;
+            }
+            if (choice.kind == draft::Kind::suffix || choice.kind == draft::Kind::hybrid ||
+                (choice.kind == draft::Kind::dflash2 && settings.has_dflash2_suffix)) {
+                pool_limits.max_suffix_slots = batch.max_slots;
+            }
+        }
+        req.pool_limits = pool_limits;
+        return req;
+    };
+    gpu::MemoryPlan& plan = out.plan;
+    const auto req = request(out.has_drafter());
+    int block_size = 0;
+    if (dflash) {
+        const dflash2::Config config = dflash2::load_config(*settings.weights_path);
+        const auto* family = models::find_family(out.detected.family);
+        if (!dflash2::is_compatible(config, model, family ? family->matches_arch : nullptr)) {
+            throw std::invalid_argument("DFlash2 checkpoint incompatible with target model");
+        }
+        block_size = config.block_size;
+        out.drafter_measurement_deferred = hardware.measure_drafter == nullptr;
+        if (hardware.measure_drafter) {
+            plan = place_dflash2(hardware, out.footprint, req, settings, model.vocab_size, config);
+        }
+    }
+    if (!dflash || !hardware.measure_drafter) {
+        plan = gpu::plan_memory(hardware.devices, hardware.host, out.footprint, req);
+    }
+    if (!plan.is_feasible && out.has_drafter() && !out.drafter_required) {
+        auto footprint = measure(false);
+        auto retry = gpu::plan_memory(hardware.devices, hardware.host, footprint, request(false));
+        if (retry.is_feasible) {
+            plan = std::move(retry);
+            out.drafter_dropped_for_vram =
+                !dflash || !hardware.measure_drafter || !out.footprint.drafter.choices.empty();
+            out.footprint = std::move(footprint);
+            resolved.profile.drafter = draft::Kind::none;
+            out.has_dflash2_path = false;
+            out.drafter_measurement_deferred = false;
+            settings.weights_path.reset();
+            choice = {draft::Kind::none, out.drafter_dropped_for_vram
+                                              ? "insufficient VRAM" : "unsupported drafter layout"};
+        }
+    }
+    resolved.profile.is_embed_host = plan.is_embed_host;
+    resolved.profile.vision_mode = plan.vision_mode;
+    if (plan.vision_mode != gpu::VisionMode::off) resolved.options.vision_path = vision.path;
+    resolved.profile.precision.kv = plan.resolved_kv_format;
+    resolved.weight_policy = resolve_weight_policy(
+        options, resolved.profile.precision.dense, plan.is_embed_host, model);
+    resolved.weight_policy.dense_fp8_repack = plan.dense_fp8_repack;
+    models::validate_family_plan(out.detected.family, plan, resolved.weight_policy,
+                                 resolved.profile.precision.dense);
+    out.sources.revalidate();
+    plan.source_id = out.sources.id();
+    plan.snapshot_id = hardware.snapshot_id();
+    if (options.vram_budget_bytes) plan.vram_budget_bytes = options.vram_budget_bytes;
+    plan.has_unresolved_costs = out.drafter_measurement_deferred;
+    plan.mem_bw_gbps = out.facts.mem_bw_gbps;
+    if (!plan.is_feasible) {
+        plan.resident_ratio = 0.0;
+        return out;
+    }
+    const auto residency = gpu::summarize_residency(plan, model.num_layers, model.experts);
+    plan.resident_layers = residency.resident_layers;
+    plan.total_layers = residency.total_layers;
+    plan.resident_ratio = residency.resident_ratio;
+    if (!enable_spec) return out;
+    settings.placement = plan.drafter_placement;
+    if (settings.placement) {
+        out.reduced_draft_format = settings.weight_format != settings.placement->format;
+        settings.weight_format = settings.placement->format;
+    }
+    if (out.has_drafter()) resolved.profile.precision.draft = settings.weight_format;
+    const auto spec = plan_auto_spec(resolved, out.detected, choice, block_size);
+    settings.max_verify_nodes = spec.max_verify_nodes;
+    settings.initial_mtp_depth = spec.initial_mtp_depth;
+    plan.spec_plan = gpu::SpecPlanSummary{spec.is_auto, choice.kind, spec.max_verify_nodes,
+                                           spec.initial_mtp_depth, spec.drafter_format,
+                                           spec.summary_label};
+    return out;
+}
 
-    const models::Family* fam = models::find_family(ctx.family);
-    draft::AutoSpecInput auto_in{};
-    auto_in.mem_bw_gbps = static_cast<double>(ctx.facts.mem_bw_gbps);
-    auto_in.pcie_bw_gbps = 25.0;
-    auto_in.vram_total_bytes = ctx.facts.vram_bytes;
-    auto_in.vram_headroom_bytes = ctx.vram_headroom_bytes;
-    auto_in.num_experts = ctx.model.experts;
-    auto_in.top_k = ctx.model.top_k;
-    auto_in.expert_bytes = single_expert_bytes;
-    auto_in.dense_bytes = dense_bytes;
-    auto_in.resident_ratio = ctx.residency.resident_ratio;
-    auto_in.is_spill_active = ctx.is_spill_active;
-    auto_in.drafter_kind = ctx.drafter_kind;
-    auto_in.has_dflash2_checkpoint = ctx.has_dflash2_path;
-    auto_in.checkpoint_block_size = dflash_block_size;
-    auto_in.model_max_verify_nodes =
-        (fam != nullptr && fam->caps.max_verify_nodes > 0) ? fam->caps.max_verify_nodes : 16;
-    auto_in.model_max_mtp_depth = ctx.model.max_mtp_depth > 0 ? ctx.model.max_mtp_depth : 3;
-    auto_in.drafter_bf16_bytes = dflash_bf16_bytes;
-    auto_in.drafter_int8_bytes = dflash_int8_bytes;
-    auto_in.drafter_budgeted_bytes = ctx.drafter_budgeted_bytes;
-    auto_in.preferred_format = preferred_fmt;
-    auto_in.drafter_kind_explicit = resolved.options.overrides.drafter.has_value();
-    auto_in.weight_format_explicit = resolved.options.overrides.draft.has_value();
-    auto_in.explicit_weight_format =
-        resolved.options.overrides.draft.value_or(resolved.options.drafter.weight_format);
-    auto_in.max_tokens_explicit = resolved.options.drafter.max_tokens_explicit;
-    auto_in.explicit_max_tokens = resolved.options.drafter.max_tokens;
-    auto_in.off_reason = ctx.drafter_off_reason;
-    return draft::solve_auto_spec_budget(auto_in);
+DrafterResolution validate_runtime_drafter(const MemoryPlanResult& selection,
+                                           bool has_native_mtp, bool has_shared_embed) {
+    const DrafterResolution choice{selection.plan.spec_plan.value().kind, {}};
+    if (choice.kind == draft::Kind::none || choice.kind == draft::Kind::suffix) return choice;
+    const auto& options = selection.resolved.options;
+    const bool needs_native = choice.uses_native_loader(selection.has_dflash2_path);
+    if (has_shared_embed && (!needs_native || has_native_mtp || options.drafter.weights_path)) {
+        return choice;
+    }
+    const std::string reason = has_shared_embed ? "no native MTP weights" : "no shared embeddings";
+    if (selection.drafter_required) throw std::runtime_error("requested drafter: " + reason);
+    return {draft::Kind::none, reason};
+}
+
+draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,
+                                   const models::DetectedModel& detected,
+                                   const DrafterResolution& choice, int dflash2_block_size) {
+    const auto* family = models::find_family(detected.family);
+    const auto& settings = resolved.options.drafter;
+    draft::AutoSpecInput in{};
+    in.drafter_kind = choice.kind;
+    in.has_dflash2_checkpoint = dflash2_block_size > 0;
+    in.checkpoint_block_size = dflash2_block_size;
+    if (family) {
+        in.max_dflash2_cascade_passes = family->caps.max_dflash2_cascade_passes;
+        in.model_max_verify_nodes = family->caps.max_verify_nodes;
+    }
+    in.model_max_mtp_depth = detected.config.max_mtp_depth;
+    in.drafter_format = settings.weight_format;
+    in.drafter_kind_explicit = resolved.options.overrides.drafter.has_value();
+    in.weight_format_explicit = settings.weight_format_explicit;
+    in.max_tokens_explicit = settings.max_tokens_explicit;
+    in.explicit_max_tokens = settings.max_tokens;
+    in.off_reason = choice.off_reason;
+    return draft::solve_auto_spec_budget(in);
 }
 
 }  // namespace seppia

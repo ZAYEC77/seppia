@@ -315,7 +315,7 @@ static_assert(!std::is_polymorphic_v<QsaIndexSelect>);
 
 inline constexpr int k_qsa_u16_min_m = 64;
 inline constexpr int k_qsa_u16_max_q_heads = 4;
-inline constexpr int k_qsa_u16_max_top_blocks = 512;
+inline constexpr int k_qsa_u16_max_top_blocks = k_qsa_max_top_blocks;
 
 constexpr std::size_t qsa_prefill_u16_row_bytes(int max_blocks) noexcept {
     if (max_blocks <= 0) return 0;
@@ -358,6 +358,8 @@ struct GqaDecode {
     GqaShape shape{};
     int sms = 0;
     int window = 0;
+    const int32_t* res_table = nullptr;
+    int res_table_pages = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecode>);
 static_assert(!std::is_polymorphic_v<GqaDecode>);
@@ -438,19 +440,21 @@ struct GqaPrefill {
     int64_t aux_page_stride_bytes = 0;
     int cc = 0;
     int window = 0;
+    const int32_t* res_table = nullptr;
+    int res_table_pages = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaPrefill>);
 static_assert(!std::is_polymorphic_v<GqaPrefill>);
 
 inline constexpr int k_gqa_prefill_unpack_max_kv = 16384;
-inline constexpr int k_gqa_i8tc_max_bm_blocks = 32256;
+inline constexpr int k_gqa_sparse_u8_max_blocks = 0x00FFFFFE;
 
 constexpr bool can_group_sparse_u8_i8(const GqaPrefill& args, int kv_len) noexcept {
     return args.compress_ratio >= 1 && args.compress_ratio <= 16 &&
            (16 % args.compress_ratio) == 0 && args.top_blocks > 0 &&
            args.top_blocks <= k_qsa_max_top_blocks && args.selected_blocks != nullptr &&
            args.pos_dev == nullptr && args.shape.head_dim == 256 && kv_len > 0 &&
-           ((kv_len + args.compress_ratio - 1) / args.compress_ratio) <= k_gqa_i8tc_max_bm_blocks;
+           ((kv_len + args.compress_ratio - 1) / args.compress_ratio) <= k_gqa_sparse_u8_max_blocks;
 }
 
 std::size_t gqa_prefill_scratch_bytes(kv::Format format, int kv_len,
@@ -481,6 +485,16 @@ struct GqaPackKvPaged {
     void* k_win = nullptr;
     void* v_win = nullptr;
     GqaShape shape{};
+    const int32_t* res_table = nullptr;
+    int res_table_pages = 0;
+    const uint64_t* host_chunks = nullptr;
+    int host_slab_pages = 512;
+    std::size_t host_k_slab_offset_bytes = 0;
+    std::size_t host_v_slab_offset_bytes = 0;
+    std::size_t host_aux_slab_offset_bytes = 0;
+    int64_t host_k_page_stride_bytes = 0;
+    int64_t host_v_page_stride_bytes = 0;
+    int64_t host_aux_page_stride_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaPackKvPaged>);
 static_assert(!std::is_polymorphic_v<GqaPackKvPaged>);
@@ -510,6 +524,16 @@ struct GqaPackKvSlots {
     int64_t win_slot_stride_bytes = 0;
     void* seal_kv_stash = nullptr;
     GqaShape shape{};
+    const int32_t* res_table = nullptr;
+    int res_table_pages = 0;
+    const uint64_t* host_chunks = nullptr;
+    int host_slab_pages = 512;
+    std::size_t host_k_slab_offset_bytes = 0;
+    std::size_t host_v_slab_offset_bytes = 0;
+    std::size_t host_aux_slab_offset_bytes = 0;
+    int64_t host_k_page_stride_bytes = 0;
+    int64_t host_v_page_stride_bytes = 0;
+    int64_t host_aux_page_stride_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaPackKvSlots>);
 static_assert(!std::is_polymorphic_v<GqaPackKvSlots>);
@@ -606,6 +630,7 @@ struct GqaDecodePaged {
     const TreeSpec* slot_trees = nullptr;
     int bucket_slots = 0;
     int max_rows = 0;
+    int max_slot_m = 0;
     const int32_t* selected_blocks = nullptr;
     int top_blocks = 0;
     int compress_ratio = k_qsa_compress_ratio;
@@ -621,9 +646,32 @@ struct GqaDecodePaged {
     int sms = 0;
     int window = 0;
     int64_t ring_slot_stride_bytes = 0;
+    const int32_t* res_table = nullptr;
+    int res_table_pages = 0;
 };
 static_assert(std::is_trivially_copyable_v<GqaDecodePaged>);
 static_assert(!std::is_polymorphic_v<GqaDecodePaged>);
+
+struct GqaDecodePagedPlan {
+    int max_slot_m = 0;
+    int m_groups = 0;
+    bool use_dense_slot = false;
+};
+
+constexpr GqaDecodePagedPlan plan_gqa_decode_paged(int bucket_slots, int max_rows,
+                                                   int max_slot_m_hint, bool has_tree,
+                                                   bool has_sparse) noexcept {
+    constexpr int k_dense_slot_rows_per_cta = 8;
+    if (bucket_slots <= 0 || max_rows <= 0) return {};
+    const int ceil_avg = (max_rows + bucket_slots - 1) / bucket_slots;
+    const int max_slot_m = (max_slot_m_hint > 0)
+                               ? (max_slot_m_hint < max_rows ? max_slot_m_hint : max_rows)
+                               : ceil_avg;
+    const int m_groups = (max_slot_m + k_dense_slot_rows_per_cta - 1) / k_dense_slot_rows_per_cta;
+    const bool use_dense_slot = !has_tree && !has_sparse && max_rows > bucket_slots &&
+                                (bucket_slots * m_groups < max_rows);
+    return {max_slot_m, m_groups, use_dense_slot};
+}
 
 std::size_t gqa_decode_paged_scratch_bytes(int max_rows, const GqaShape& shape = {}) noexcept;
 bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream);

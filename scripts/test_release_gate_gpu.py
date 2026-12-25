@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
+import math
 import os
 import struct
 import sys
@@ -48,6 +50,14 @@ SAMPLE_BASELINE = {
         "B1_tight_20g_qwen4": {
             "model_id": "qwen4_iq4xs",
             "vram_budget_gb": 20,
+            "kv_format": "int8",
+            "prefill_tok_s": 14200.0,
+            "pool_slots": 2,
+            "server_batch_max": 2,
+            "checkpoint_slots": 1,
+            "verify_rows": 48,
+            "neural_slots": 2,
+            "suffix_slots": 2,
             "moe_resident_slots": 218,
             "moe_total_experts": 256,
             "moe_slot_floor": 200,
@@ -82,7 +92,180 @@ SAMPLE_BASELINE = {
 
 
 class ReleaseGateGpuTests(unittest.TestCase):
+    def test_tight_server_repeats_continuation_but_measures_the_original_pair(self) -> None:
+        log = "engine: batch pool slots=2 ckpt=1 verify_rows=48 neural=2 suffix=2\n" + SAMPLE_STDERR
+        repeat = log.splitlines()[-1].replace("0.375s", "0.275s").replace("2032", "2048").replace(
+            "prefilled=16", "prefilled=0"
+        )
+        startup = {
+            "kv": {"format": "int8", "max_tokens": 65536, "reserved_pages": 4096,
+                   "mapped_pages": 512},
+            "batch": {"max": 2}, "prefill_chunk_tokens": 4096, "drafter": {"kind": "dflash2"},
+            "moe_cache": {"live_slots": 241, "max_slots": 244},
+            "spill": {"min_layer_live_slots": 241},
+        }
+        stats = [startup] + [
+            dict(startup, last_request={
+                "prompt_tokens": 2048, "reused_tokens": reused, "generated_tokens": 64,
+                "reuse": "extend" if reused else "none", "decode_s": seconds, "spec_rounds": rounds,
+            })
+            for reused, seconds, rounds in ((0, 0.380, 18), (2032, 0.375, 16), (2048, 0.275, 12))
+        ]
+
+        def replay(answers, plan):
+            with (
+                tempfile.TemporaryDirectory() as d,
+                mock.patch.object(gate, "managed_server") as server,
+                mock.patch.object(gate, "_http_json", side_effect=stats if plan else stats[2:3]) as http,
+                mock.patch.object(gate, "_chat_completion", side_effect=answers) as chat,
+            ):
+                path = Path(d) / "server.log"
+                path.write_text(log + (repeat + "\n" if plan else ""), encoding="utf-8")
+                server.return_value.__enter__.return_value = ("http://test", path)
+                result = gate._run_reuse(path, path, [], 0, "int8", "fixture", tight_plan=plan)
+                self.assertEqual(http.call_count, 4 if plan else 1)
+                self.assertEqual(chat.call_count, 3 if plan else 2)
+                if plan:
+                    self.assertEqual(chat.call_args_list[1], chat.call_args_list[2])
+                return result
+
+        feasible = {"is_feasible": True}
+        measured = replay(["cold", "warm", "warm"], feasible)
+        ordinary = replay(["cold", "warm"], None)
+        self.assertEqual(measured["spec_rounds"], 16)
+        self.assertEqual(measured["moe_resident_slots"], 241)
+        self.assertEqual(measured["repeat_reused_tokens"], 2048)
+        self.assertNotIn("repeat_reused_tokens", ordinary)
+        for key in ("prefill_tok_s", "decode_tok_s", "verify_rounds_s", "reused_pct"):
+            self.assertEqual(measured[key], ordinary[key])
+        for left, right in (("warm", "changed"), ("", "")):
+            with self.assertRaisesRegex(ValueError, "greedy continuation"):
+                replay(["cold", left, right], feasible)
+
+    def test_tight_working_set_checks_the_live_prefix_and_every_turn(self) -> None:
+        initial = {
+            "kv": {"format": "int8", "max_tokens": 65536, "reserved_pages": 4096,
+                   "mapped_pages": 512},
+            "batch": {"max": 2},
+            "prefill_chunk_tokens": 4096,
+            "drafter": {"kind": "hybrid"},
+            "moe_cache": {"live_slots": 126, "max_slots": 129},
+            "spill": {"min_layer_live_slots": 126},
+        }
+        pool = {"pool_slots": 2, "checkpoint_slots": 1, "verify_rows": 48,
+                "neural_slots": 2, "suffix_slots": 2, "moe_resident_slots": 64}
+        samples = [initial]
+        turns = []
+        for tokens, reused, generated, seconds in (
+            (3905, 0, 64, 0.345), (3912, 3888, 53, 0.196), (3912, 3904, 53, 0.190)
+        ):
+            mode = "checkpoint" if reused else "none"
+            sample = copy.deepcopy(initial)
+            sample["last_request"] = {
+                "prompt_tokens": tokens, "reused_tokens": reused, "generated_tokens": generated,
+                "reuse": mode, "decode_s": seconds, "spec_rounds": 14,
+            }
+            samples.append(sample)
+            turns.append({
+                "generated": generated, "decode_s": seconds, "kv_format": "int8",
+                "accept_rate": 3.0, "prefilled": tokens - reused, "reused": reused, "reuse_mode": mode,
+            })
+
+        measured = gate._tight_working_set(pool, samples, turns)
+        self.assertEqual(measured["moe_resident_slots"], 126)
+        self.assertEqual(measured["repeat_reused_tokens"], 3904)
+        for key in gate.POOL_FIELDS:
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, key):
+                gate._tight_working_set({**pool, key: pool[key] - 1}, samples, turns)
+        for i in range(len(samples)):
+            for path, wrong in (
+                ("kv.format", "fp8"), ("kv.max_tokens", 65535), ("kv.reserved_pages", 4095),
+                ("kv.mapped_pages", 128), ("kv.mapped_pages", 4097), ("batch.max", 1),
+                ("prefill_chunk_tokens", 3072), ("moe_cache.live_slots", 64),
+                ("spill.min_layer_live_slots", 120), ("moe_cache.max_slots", 125),
+            ):
+                mutated = copy.deepcopy(samples)
+                part, _, field = path.rpartition(".")
+                row = mutated[i][part] if part else mutated[i]
+                row[field] = wrong
+                with self.subTest(turn=i, field=path, wrong=wrong), self.assertRaises(ValueError):
+                    gate._tight_working_set(pool, mutated, turns)
+        for i in range(1, 4):
+            for field, wrong in (("spec_rounds", 0), ("decode_s", 0), ("generated_tokens", 0),
+                                 ("prompt_tokens", 0), ("reused_tokens", 2048)):
+                mutated = copy.deepcopy(samples)
+                mutated[i]["last_request"][field] = wrong
+                with self.subTest(turn=i, field=field), self.assertRaises(ValueError):
+                    gate._tight_working_set(pool, mutated, turns)
+        for incomplete in (samples[:3], samples + [samples[-1]]):
+            with self.assertRaises(ValueError):
+                gate._tight_working_set(pool, incomplete, turns)
+        with self.assertRaises(ValueError):
+            gate._tight_working_set(pool, samples, turns[:2])
+        with self.assertRaises(ValueError):
+            gate._tight_working_set(pool, samples, [turns[0], turns[2], turns[1]])
+
+    def test_server_timeout_and_failed_start_keep_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            log = root / "failure.log"
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                with gate.managed_server(Path(sys.executable), root, [], 0, 0, log_path=log):
+                    self.fail("unexpected readiness")
+            self.assertTrue(log.is_file())
+            with self.assertRaisesRegex(RuntimeError, "exited early"):
+                with gate.managed_server(Path(sys.executable), root, [], 0, 5, log_path=log):
+                    self.fail("unexpected readiness")
+            self.assertIn(b"serve", log.read_bytes())
+
+    if sys.platform.startswith("linux"):
+        def test_instrumented_child_stops_even_if_its_parent_exits(self) -> None:
+            import select
+
+            supervisor = """
+import subprocess, sys
+child = subprocess.Popen(sys.argv[2:])
+if sys.argv[1] == 'wait':
+    sys.exit(child.wait())
+"""
+            child = """
+import os, signal, sys
+os.setpgid(0, 0)
+signal.alarm(20)
+with open(sys.argv[1], 'w') as pipe:
+    print(os.getpid(), file=pipe)
+signal.pause()
+"""
+            for mode in ("wait", "exit"):
+                with self.subTest(mode=mode), tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    pipe = root / "ready"
+                    os.mkfifo(pipe)
+                    prefix = (sys.executable, "-c", supervisor, mode)
+                    with open(pipe, "r+b", buffering=0) as ready, contextlib.ExitStack() as stack:
+                        cmd = [sys.executable, "-c", child, str(pipe)]
+                        with gate.logged_process(cmd, root / "session.log", prefix=prefix) as proc:
+                            self.assertTrue(select.select([ready], [], [], 5)[0])
+                            pid = int(ready.readline())
+                            self.assertEqual(os.getsid(pid), proc.pid)
+                            self.assertEqual(os.getpgid(pid), pid)
+                            handle = os.pidfd_open(pid)
+                            stack.callback(os.close, handle)
+                            if mode == "exit":
+                                self.assertEqual(proc.wait(timeout=5), 0)
+                        self.assertTrue(select.select([handle], [], [], 5)[0], "orphaned child")
+
     def test_perf_and_telemetry_parsers(self) -> None:
+        line = ("[seppia:perf] decode_graph=OFF(disabled by config) spec_graph=N/A "
+                "moe_mma=OFF(bf16 dequant MMA) kv_format=fp8 reuse=none reused=0 prefilled=33 generated=21")
+        eager, = gate.parse_perf_lines(line)["records"]
+        self.assertEqual(eager["decode_graph"], "OFF(disabled by config)")
+        self.assertEqual((eager["kv_format"], eager["generated"]), ("fp8", 21))
+        damaged, = gate.parse_perf_lines(line.replace("config)", "config)extra"))["records"]
+        self.assertNotEqual(damaged["decode_graph"], eager["decode_graph"])
+        unclosed = line.replace("config) spec_graph=N/A", "config spec_graph=ON(replays=3)")
+        broken, = gate.parse_perf_lines(unclosed)["records"]
+        self.assertEqual(broken["spec_graph"], "ON(replays=3)")
         perf = gate.parse_perf_lines(SAMPLE_STDERR)
         self.assertEqual(len(perf["records"]), 2)
         self.assertEqual(perf["perf_warns"], [])
@@ -144,6 +327,124 @@ class ReleaseGateGpuTests(unittest.TestCase):
             self.assertEqual(gate.evaluate_case_floors(cid, m), [])
         self.assertEqual(gate.compare_against_baseline(current, SAMPLE_BASELINE), [])
 
+    def test_locked_3090_regression_and_exact_floors(self) -> None:
+        cid = "A1_kv_8bit_reuse"
+        row = dict(SAMPLE_BASELINE["cases"][cid], model_id="cyber_q4_k_m", kv_format="seal3",
+                   verify_rounds_s=119.0, fitted_ctx_tokens=501056, accept_rate=2.70)
+        baseline = dict(SAMPLE_BASELINE, cases={cid: row})
+        slower = dict(row, verify_rounds_s=80.0, fitted_ctx_tokens=411856, accept_rate=3.33)
+        failures = gate.compare_against_baseline({cid: slower}, baseline)
+        self.assertEqual(len(failures), 2)
+        table = gate.format_baseline_comparison_table({cid: slower}, baseline)
+        self.assertEqual(table.count("FAIL"), 2)
+        for key in ("prefill_tok_s", "decode_tok_s", "verify_rounds_s", "fitted_ctx_tokens"):
+            limit = row[key] if key == "fitted_ctx_tokens" else row[key] * 0.97
+            below = limit - 1 if isinstance(limit, int) else math.nextafter(limit, 0)
+            for value in (below, limit, limit + 1):
+                with self.subTest(key=key, value=value):
+                    result = gate.compare_against_baseline({cid: dict(row, **{key: value})}, baseline)
+                    self.assertEqual(bool(result), value < limit, result)
+            missing = row.copy()
+            del missing[key]
+            self.assertIn(key, str(gate.compare_against_baseline({cid: missing}, baseline)))
+
+    def test_ratchet_rejects_invalid_numbers_on_both_sides(self) -> None:
+        cid = "A1_kv_8bit_reuse"
+        row = dict(SAMPLE_BASELINE["cases"][cid], verify_rounds_s=100, fitted_ctx_tokens=512,
+                   truetok_core_score=0.90)
+        invalid = (True, False, None, "99", [], {}, float("inf"), float("-inf"), float("nan"),
+                   -1, 10**400)
+        for key in ("prefill_tok_s", "decode_tok_s", "verify_rounds_s", "fitted_ctx_tokens",
+                    "accept_rate", "reused_pct", "truetok_core_score"):
+            for value in invalid:
+                with self.subTest(key=key, value=value):
+                    bad = dict(row, **{key: value})
+                    self.assertIn(key, str(gate.evaluate_case_floors(cid, bad)))
+                    for old, new in ((bad, row), (row, bad)):
+                        failures = gate.compare_against_baseline({cid: new}, dict(SAMPLE_BASELINE, cases={cid: old}))
+                        self.assertIn(key, str(failures))
+        for key in ("prefill_tok_s", "decode_tok_s", "verify_rounds_s", "fitted_ctx_tokens"):
+            self.assertIn(key, str(gate.evaluate_case_floors(cid, dict(row, **{key: 0}))))
+        self.assertTrue(gate.evaluate_case_floors(cid, dict(row, fitted_ctx_tokens=1.5)))
+
+    def test_malformed_baseline_and_wrong_workload(self) -> None:
+        cid = "A1_kv_8bit_reuse"
+        row = dict(SAMPLE_BASELINE["cases"][cid], drafter_kind="dflash2", expert_backing="pinned_ram")
+        baseline = dict(SAMPLE_BASELINE, cases={cid: row})
+        for key, value in (("model_id", "other"), ("kv_format", "seal3"), ("drafter_kind", "none"),
+                           ("expert_backing", "file_mmap")):
+            for new in (dict(row, **{key: value}), {k: v for k, v in row.items() if k != key}):
+                self.assertIn(key, str(gate.compare_against_baseline({cid: new}, baseline)))
+        for key, value in (("schema_version", "1"), ("schema_version", True),
+                           ("ratchet_policy", []), ("ratchet_policy", {"min_decode_ratio": 0}),
+                           ("ratchet_policy", {"min_verify_ratio": float("nan")}),
+                           ("cases", {}), ("cases", {cid: None}), ("cases", {cid: {}}),
+                           ("cases", {cid: dict(row, status="ERROR")})):
+            bad = dict(baseline, **{key: value})
+            self.assertTrue(gate.compare_against_baseline({cid: row}, bad), bad)
+        for status in ("PLANNED", "SKIPPED", "ERROR"):
+            self.assertTrue(gate.compare_against_baseline({cid: dict(row, status=status)}, baseline))
+        self.assertEqual(gate.compare_against_baseline({cid: dict(row, verify_rounds_s=120.0)},
+                                                       baseline), [])
+
+    def test_paired_request_telemetry_and_stale_stats(self) -> None:
+        turn = gate.parse_perf_lines(SAMPLE_STDERR)["records"][-1]
+        stats = {"kv": {"format": "int8", "max_tokens": 8192}, "drafter": {"kind": "dflash2"},
+                 "last_request": {"generated_tokens": 64, "decode_s": 0.3752, "spec_rounds": 15}}
+        metrics = gate._decode_measurements(stats, turn, "int8")
+        self.assertEqual(metrics["decode_tok_s"], round(63 / 0.3752, 2))
+        self.assertEqual(metrics["verify_rounds_s"], 15 / 0.3752)
+        self.assertEqual(metrics["fitted_ctx_tokens"], 8192)
+        self.assertEqual(metrics["spec_rounds"], 15)
+        self.assertEqual(metrics["decode_s"], 0.3752)
+        self.assertEqual(gate.evaluate_case_floors("paired", metrics), [])
+        for key, val in (("decode_s", 0), ("decode_s", 0.38), ("decode_s", float("nan")),
+                         ("spec_rounds", -1), ("spec_rounds", True), ("spec_rounds", 0),
+                         ("generated_tokens", 63), ("generated_tokens", 1)):
+            with self.subTest(key=key, val=val), self.assertRaises(ValueError):
+                bad = dict(stats, last_request=dict(stats["last_request"], **{key: val}))
+                gate._decode_measurements(bad, turn)
+        with self.assertRaises(ValueError):
+            gate._decode_measurements(stats, turn, "seal3")
+        with self.assertRaises(ValueError):
+            gate._decode_measurements(stats, dict(turn, kv_format="seal3"))
+        with self.assertRaises(KeyError):
+            gate._decode_measurements({"kv": stats["kv"]}, turn)
+        for key in ("spec_rounds", "decode_s", "verify_rounds_s"):
+            bad = dict(metrics, **{key: metrics[key] * 2})
+            self.assertIn("verify_rounds_s", str(gate.evaluate_case_floors("paired", bad)))
+        for key in ("generated_tokens", "decode_tok_s"):
+            bad = dict(metrics, **{key: metrics[key] * 2})
+            self.assertIn("decode_tok_s", str(gate.evaluate_case_floors("paired", bad)))
+        ar = dict(stats, last_request=dict(stats["last_request"], spec_rounds=0))
+        self.assertNotIn("verify_rounds_s", gate._decode_measurements(ar, dict(turn, accept_rate=0)))
+        rec = gate.parse_perf_lines("[seppia:perf] generated=1 decode=0.100s")["records"][0]
+        self.assertEqual(rec["decode_tok_s"], 0)
+        self.assertEqual(gate.parse_engine_telemetry("backing=file_mmap")["expert_backing"], "file_mmap")
+
+    def test_merged_subcase_regressions_cannot_hide_behind_minimum(self) -> None:
+        cid = "A4_kv_seal4_seal42"
+        first = dict(SAMPLE_BASELINE["cases"]["A1_kv_8bit_reuse"], kv_format="seal4",
+                     decode_tok_s=100.0)
+        second = dict(first, kv_format="seal42", decode_tok_s=200.0)
+        pair = gate._merge_two_turn_pair("qwen4_iq4xs", "seal4+seal42", "seal4", first, "seal42", second)
+        baseline = dict(SAMPLE_BASELINE, cases={cid: pair})
+        self.assertEqual(gate.compare_against_baseline({cid: pair}, baseline), [])
+        for changed in (170.0, float("nan")):
+            bad = copy.deepcopy(pair)
+            bad["sub_cases"]["seal42"]["decode_tok_s"] = changed
+            self.assertIn("seal42", str(gate.compare_against_baseline({cid: bad}, baseline)))
+        self.assertTrue(gate.compare_against_baseline({cid: dict(pair, sub_cases={})}, baseline))
+
+    def test_cuda_metadata_from_actual_binary_build(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(gate, "collect_hardware_metadata", return_value={}):
+            binary = Path(td) / "seppia"
+            info = Path(td) / "CMakeFiles/4.2/CMakeCUDACompiler.cmake"
+            info.parent.mkdir(parents=True)
+            info.write_text('set(CMAKE_CUDA_COMPILER_VERSION "13.4.92")')
+            with mock.patch.object(gate.platform, "release", return_value="6.6.1-microsoft-standard-WSL2"):
+                self.assertEqual(gate._build_hardware(binary), {"os": "WSL", "cuda_toolkit": "13.4"})
+
     def test_every_single_violation_fails_closed(self) -> None:
         def clone() -> dict[str, dict]:
             return json.loads(json.dumps(SAMPLE_BASELINE["cases"]))
@@ -153,14 +454,14 @@ class ReleaseGateGpuTests(unittest.TestCase):
         c["A1_kv_8bit_reuse"]["reused_pct"] = 94.1
         self.assertTrue(gate.evaluate_case_floors("A1_kv_8bit_reuse", c["A1_kv_8bit_reuse"]))
 
-        # 2. prefill_tok_s < 0.95x baseline
+        # 2. prefill_tok_s < 0.97x baseline
         c = clone()
-        c["A1_kv_8bit_reuse"]["prefill_tok_s"] = 14200.0 * 0.94
+        c["A1_kv_8bit_reuse"]["prefill_tok_s"] = 14200.0 * 0.96
         self.assertTrue(any("prefill_tok_s" in f for f in gate.compare_against_baseline(c, SAMPLE_BASELINE)))
 
-        # 3. decode_tok_s < 0.95x baseline
+        # 3. decode_tok_s < 0.97x baseline
         c = clone()
-        c["A1_kv_8bit_reuse"]["decode_tok_s"] = 168.5 * 0.94
+        c["A1_kv_8bit_reuse"]["decode_tok_s"] = 168.5 * 0.96
         self.assertTrue(any("decode_tok_s" in f for f in gate.compare_against_baseline(c, SAMPLE_BASELINE)))
 
         # 4. accept_rate regression > 0.15
@@ -343,36 +644,136 @@ class ReleaseGateGpuTests(unittest.TestCase):
             )
             self.assertEqual(args_exp[:4], ["--drafter", "dflash2", "--drafter-path", str(explicit_df)])
 
+    def test_quality_gate_runs_the_server_and_checks_verified_measurements(self) -> None:
+        tracks = {
+            key: {"status": "completed", "tier": "core", "total": 3, "pass_pct": 66.67,
+                  ("solved" if key == "agentic_swe" else "passed"): 2}
+            for key in gate.QUALITY_TRACKS
+        }
+        tracks["multithread"] = {"status": "completed", "c1_agg_tps": 11.0, "c4_agg_tps": 12.0}
+        raw = {
+            "tracks": tracks,
+            "model": {"name": "q4", "quant": "IQ4_XS", "kv_dtype": "int8"},
+            "engine": {"name": "seppia", "version": "abcd1234", "drafter": "dflash2"},
+            "eval_manifest_sha256": "a" * 64, "receipt_sha256": "b" * 64,
+        }
+        expected = gate._quality_metrics(raw, "q4", "abcd1234")
+        self.assertEqual(expected["truetok_pass_rates"], dict.fromkeys(gate.QUALITY_TRACKS, 2 / 3))
+        for model, revision in (("bad", "abcd1234"), ("q4", "bad")):
+            with self.assertRaises(ValueError):
+                gate._quality_metrics(raw, model, revision)
+        for key in gate.QUALITY_TRACKS:
+            for field, value in (("status", "skipped"), ("total", 0), ("total", True),
+                                 ("pass_pct", 66.66), ("pass_pct", math.nan), ("tier", "full")):
+                with self.subTest(key=key, field=field, value=value):
+                    broken = copy.deepcopy(raw)
+                    broken["tracks"][key][field] = value
+                    with self.assertRaises(ValueError):
+                        gate._quality_metrics(broken, "q4", "abcd1234")
+            for bad in (0.5, None, math.inf, 1.1, True):
+                changed = copy.deepcopy(expected)
+                changed["truetok_pass_rates"][key] = bad
+                self.assertTrue(gate._compare_row("E1", expected, changed,
+                                                 gate.DEFAULT_RATCHET_POLICY, require_rates=False))
+        for key in ("truetok_counts", "truetok_manifest", "truetok_pass_rates"):
+            changed = copy.deepcopy(expected)
+            del changed[key]
+            self.assertTrue(gate._compare_row("E1", expected, changed,
+                                             gate.DEFAULT_RATCHET_POLICY, require_rates=False))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "quality.json"
+            paths = {"qwen4_iq4xs": Path("my model.gguf"), "qwen4_dflash2": Path("draft")}
+            stats = {"model": "q4", "kv": {"format": "int8"},
+                     "drafter": {"kind": "hybrid", "label": "Tree-DFlash2 (int8) + Suffix"}}
+            out.write_text(json.dumps(raw), encoding="utf-8")
+            with mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(
+                    ("http://127.0.0.1:8000", Path(tmp)))), mock.patch.object(
+                    gate, "_http_json", return_value=stats), mock.patch.object(gate.subprocess, "run") as run:
+                self.assertEqual(gate._run_quality(Path("seppia"), paths, 8000, "abcd1234", out), expected)
+                self.assertEqual(run.call_count, 2)
+                cmd = run.call_args_list[0].args[0]
+                self.assertEqual(cmd[:4], ["truetok", "eval", "--url", "http://127.0.0.1:8000/v1"])
+                self.assertEqual(cmd[cmd.index("--model") + 1], "q4")
+                self.assertEqual(run.call_args.args[0], ["truetok", "verify", str(out)])
+                self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
+                stats["drafter"]["label"] = "MTP"
+                with self.assertRaises(ValueError):
+                    gate._run_quality(Path("seppia"), paths, 8000, "abcd1234", out)
+
+    def test_binary_digest_changes_on_same_size_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "seppia"
+            path.write_bytes(b"abc")
+            original = gate.binary_digest(path)
+            self.assertEqual(original, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            path.write_bytes(b"abd")
+            self.assertNotEqual(gate.binary_digest(path), original)
+
+    def test_tight_pool_must_survive_loading(self) -> None:
+        case = "B1_tight_20g_qwen4"
+        row = dict(SAMPLE_BASELINE["cases"][case])
+        line = "engine: batch pool slots=2 ckpt=1 verify_rows=48 neural=2 suffix=2 kv_pages=512/4096"
+        self.assertEqual(gate.parse_engine_telemetry(line), {k: row[k] for k in gate.POOL_FIELDS})
+        for corrupted in ("", line + "\n" + line, line.replace("verify_rows=48", "verify_rows=48x"),
+                          line.replace("neural=2", "neural=-1"), line.replace("suffix=2", "suffix=2x")):
+            self.assertFalse(set(gate.parse_engine_telemetry(corrupted)).intersection(gate.POOL_FIELDS))
+        self.assertEqual(gate.evaluate_case_floors(case, row), [])
+        collapsed = "engine: batch pool slots=1 ckpt=1 verify_rows=0 neural=0 suffix=0 kv_pages=128/4096"
+        current = dict(row, **gate.parse_engine_telemetry(collapsed), server_batch_max=1)
+        self.assertTrue(any("multi-slot" in err for err in gate.evaluate_case_floors(case, current)))
+        for key in (*gate.POOL_FIELDS, "server_batch_max"):
+            for value in (None, True, 0.5, "", -1, 1 << 64):
+                with self.subTest(key=key, bad=value):
+                    self.assertTrue(gate.evaluate_case_floors(case, {**row, key: value}))
+            self.assertTrue(gate.evaluate_case_floors(case, {k: v for k, v in row.items() if k != key}))
+        for key in ("pool_slots", "server_batch_max", "neural_slots", "suffix_slots"):
+            self.assertTrue(gate.evaluate_case_floors(case, {**row, key: 3}))
+        for key in gate.POOL_FIELDS:
+            degraded = {**row, key: row[key] - 1}
+            for cid in (case, "B2_tight_12g_qwen4"):
+                self.assertTrue(any(key in e for e in gate._compare_row(
+                    cid, row, degraded, gate.DEFAULT_RATCHET_POLICY, require_rates=True)))
+
     def test_b1_b2_tight_vram_allowed_warns_fail_closed(self) -> None:
         base_b1 = json.loads(json.dumps(SAMPLE_BASELINE["cases"]["B1_tight_20g_qwen4"]))
         allowed_warns = [
-            "auto_embed_host(x1: embeddings placed on pinned host RAM by memory planner); "
-            "spill_mode_gpu_fallback(x1: hybrid->gpu)",
+            "auto_embed_host(x1: embeddings placed on pinned host RAM by memory planner)",
             "auto_embed_host(x1)",
-            "spill_mode_gpu_fallback(x1)",
         ]
         for cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4", "B3_tight_12g_mistral5"):
             m = dict(base_b1, perf_warns=allowed_warns)
             self.assertEqual(gate.evaluate_case_floors(cid, m), [])
 
-            mixed = dict(
-                base_b1,
-                perf_warns=[
-                    "auto_embed_host(x1: pinned host); pageable_h2d(x3: pin cap)"
-                ],
-            )
-            fails = gate.evaluate_case_floors(cid, mixed)
-            self.assertTrue(any("pageable_h2d" in f for f in fails))
+            # spill_mode_gpu_fallback, pruned_unembed_oom, tier_host_disabled MUST fail closed even on B1/B2
+            for forbidden_tag in (
+                "spill_mode_gpu_fallback",
+                "pruned_unembed_oom",
+                "tier_host_disabled",
+                "pageable_h2d",
+                "uncached_lt",
+                "dequant_fallback",
+            ):
+                bad_m = dict(
+                    base_b1,
+                    perf_warns=[f"auto_embed_host(x1: pinned host); {forbidden_tag}(x1: fallback)"],
+                )
+                fails = gate.evaluate_case_floors(cid, bad_m)
+                self.assertTrue(
+                    any(forbidden_tag in f for f in fails),
+                    f"{cid}: expected fail-closed on {forbidden_tag}, got {fails}",
+                )
 
             gate_off = dict(base_b1, perf_warns=["decode_graph=OFF(eager_fallback)"])
             self.assertTrue(
                 any("decode_graph=OFF" in f for f in gate.evaluate_case_floors(cid, gate_off))
             )
 
-        # Non-tight cases MUST still fail closed on auto_embed_host
+        # Non-tight cases (A1, Z1) MUST fail closed on auto_embed_host
         a1 = json.loads(json.dumps(SAMPLE_BASELINE["cases"]["A1_kv_8bit_reuse"]))
         a1["perf_warns"] = ["auto_embed_host(x1)"]
         self.assertTrue(any("auto_embed_host" in f for f in gate.evaluate_case_floors("A1_kv_8bit_reuse", a1)))
+        z1 = {"decode_graph": "ON(replays=32)", "perf_warns": ["auto_embed_host(x1)"]}
+        self.assertTrue(any("auto_embed_host" in f for f in gate.evaluate_case_floors("Z1_zero_flag_defaults", z1)))
 
     def test_b3_mistral5_vision_off_and_budgets(self) -> None:
         b3 = gate.build_b3_subcase_args()
@@ -987,7 +1388,8 @@ class ReleaseGateGpuTests(unittest.TestCase):
             },
         }
         stats_ok = {
-            "kv": {"format": "fp8", "mapped_pages": 64, "reserved_pages": 4096},
+            "kv": {"format": "fp8", "mapped_pages": 64, "reserved_pages": 4096, "max_tokens": 65536},
+            "last_request": {"generated_tokens": 64, "spec_rounds": 15, "decode_s": 0.3752},
             "batch": {"current": 0, "max": 4},
             "drafter": {
                 "kind": "dflash2",
@@ -1109,7 +1511,7 @@ class ReleaseGateGpuTests(unittest.TestCase):
         def fake_z1_server(_bin: Path, _model: Path, extra: list[str], _port: int, **_kw):
             seen_serve_args.extend(extra)
             with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
-                tf.write(SAMPLE_STDERR)
+                tf.write(SAMPLE_STDERR.replace("kv_format=int8", "kv_format=fp8"))
                 p = Path(tf.name)
             try:
                 yield "http://127.0.0.1:19998", p
@@ -1136,6 +1538,8 @@ class ReleaseGateGpuTests(unittest.TestCase):
             )
         self.assertEqual(seen_serve_args, [])
         self.assertTrue(z1_res["zero_tuning_flags_ok"])
+        self.assertEqual(z1_res["verify_rounds_s"], 15 / 0.3752)
+        self.assertEqual(z1_res["fitted_ctx_tokens"], 65536)
         self.assertEqual(z1_res["plan_stats_parity_errors"], [])
         self.assertEqual(gate.evaluate_case_floors("Z1_zero_flag_defaults", z1_res), [])
 
@@ -1375,7 +1779,1853 @@ class ReleaseGateGpuTests(unittest.TestCase):
             self.assertTrue(res["nsys_checked"])
             nsys_cmd = next(c for c in seen_cmds if any("profile_nsys.sh" in a for a in c))
             self.assertIn("--suite", nsys_cmd)
-            self.assertEqual(nsys_cmd[nsys_cmd.index("--suite") + 1], "chat")
+            self.assertEqual(nsys_cmd[nsys_cmd.index("--suite") + 1], "smoke")
+
+    def test_c1_c2_forward_allow_fallback_notes_to_serve_identity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="seppia_test_fwd_notes_") as tmp_s:
+            log_path = Path(tmp_s) / "srv.log"
+            log_path.write_text("", encoding="utf-8")
+            seen_cmds: list[list[str]] = []
+
+            @contextlib.contextmanager
+            def fake_server(_bin: Path, _model: Path, _extra: list[str], _port: int):
+                yield "http://127.0.0.1:19997", log_path
+
+            def fake_chat(_url: str, _prompt: str, max_tokens: int = 96) -> str:
+                with log_path.open("a", encoding="utf-8") as f:
+                    f.write(
+                        "[seppia:perf] decode_graph=ON(replays=10) spec_graph=ON(replays=10) "
+                        "kv_format=fp8 reuse=none reused=0 prefilled=40 generated=96 "
+                        "accept=0.72/rnd prefill=0.050s decode=1.200s ttft=0.060s total=1.250s\n"
+                    )
+                return "ok"
+
+            def fake_run(cmd: list[str], **_kwargs):
+                seen_cmds.append(list(cmd))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def fake_http_json(_url: str, _payload=None, timeout_s: float = 10.0):
+                return {
+                    "batch": {"current": 0, "max": 4},
+                    "perf_gates": {
+                        "decode_graph": "N/A",
+                        "spec_graph": "ON(replays=20)",
+                        "fallback_notes": [{"tag": "auto_embed_host", "count": 1}],
+                    },
+                }
+
+            c2_spec = next(s for s in gate.CASE_SPECS if s["id"] == "C2_batch_matrix_nemochonk")
+            with (
+                mock.patch.object(gate, "managed_server", fake_server),
+                mock.patch.object(gate, "_chat_completion", fake_chat),
+                mock.patch.object(gate.subprocess, "run", fake_run),
+                mock.patch.object(gate, "_http_json", fake_http_json),
+            ):
+                gate._run_case(
+                    c2_spec,
+                    seppia_bin=Path("seppia"),
+                    manifest={"mistral5_mxfp4": Path("nemochonk")},
+                    port=19997,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+
+            id_cmd = next(c for c in seen_cmds if any("check_serve_identity.py" in str(a) for a in c))
+            self.assertIn("--allow-fallback-note", id_cmd)
+            self.assertIn("auto_embed_host", id_cmd)
+
+    def test_auto_baseline_discovery_fail_closed_and_comparison_table(self) -> None:
+        self.assertTrue(hasattr(gate, "detect_gpu_tag"))
+        self.assertTrue(hasattr(gate, "discover_latest_baseline"))
+        self.assertTrue(hasattr(gate, "format_baseline_comparison_table"))
+
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GeForce RTX 3090", "cc": "sm_86"}), "3090")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89"}), "4090")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GeForce RTX 5090", "cc": "sm_120"}), "5090")
+        self.assertEqual(
+            gate.detect_gpu_tag({"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "cc": "sm_120"}),
+            "pro6000",
+        )
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "Unknown", "cc": "sm_120a"}), "pro6000")
+
+        with tempfile.TemporaryDirectory(prefix="seppia_test_auto_base_") as tmp_s:
+            tmp = Path(tmp_s)
+            base_dir = tmp / "ledger"
+            base_dir.mkdir()
+            older = base_dir / "v080_release_gate_4090_aaaa111.json"
+            newer = base_dir / "v081_release_gate_4090_10fd1ce.json"
+            other_gpu = base_dir / "v082_release_gate_3090_bbbb222.json"
+            dry_newer = base_dir / "v083_release_gate_4090_cccc333.json"
+
+            b_old = copy.deepcopy(SAMPLE_BASELINE)
+            b_old["tag"] = "v0.8.0"
+            older.write_text(json.dumps(b_old), encoding="utf-8")
+
+            b_new = copy.deepcopy(SAMPLE_BASELINE)
+            b_new["tag"] = "v0.8.1"
+            newer.write_text(json.dumps(b_new), encoding="utf-8")
+
+            b_3090 = copy.deepcopy(SAMPLE_BASELINE)
+            b_3090["tag"] = "v0.8.2"
+            b_3090["hardware"] = {"gpu_name": "NVIDIA GeForce RTX 3090", "cc": "sm_86"}
+            other_gpu.write_text(json.dumps(b_3090), encoding="utf-8")
+
+            b_dry = copy.deepcopy(SAMPLE_BASELINE)
+            b_dry["tag"] = "v0.8.3"
+            b_dry["dry_run"] = True
+            dry_newer.write_text(json.dumps(b_dry), encoding="utf-8")
+
+            picked = gate.discover_latest_baseline(
+                base_dir, {"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89"}
+            )
+            self.assertEqual(picked, newer)
+            picked_3090 = gate.discover_latest_baseline(
+                base_dir, {"gpu_name": "NVIDIA GeForce RTX 3090", "cc": "sm_86"}
+            )
+            self.assertEqual(picked_3090, other_gpu)
+            self.assertIsNone(
+                gate.discover_latest_baseline(
+                    base_dir, {"gpu_name": "NVIDIA GeForce RTX 5090", "cc": "sm_120"}
+                )
+            )
+
+            table = gate.format_baseline_comparison_table(b_new["cases"], b_new)
+            self.assertIn("BEFORE", table)
+            self.assertIn("AFTER", table)
+            self.assertIn("A1_kv_8bit_reuse", table)
+
+            fake_bin = tmp / "seppia"
+            fake_bin.write_bytes(b"#!/bin/sh\n")
+            fake_model = tmp / "qwen4.gguf"
+            fake_model.write_bytes(b"GGUF")
+            fake_df = tmp / "dflash2"
+            fake_df.mkdir()
+            manifest_path = tmp / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({"qwen4_iq4xs": str(fake_model), "qwen4_dflash2": str(fake_df)}),
+                encoding="utf-8",
+            )
+            empty_dir = tmp / "empty_ledger"
+            empty_dir.mkdir()
+
+            def fake_run_case(spec, **_kw):
+                return copy.deepcopy(SAMPLE_BASELINE["cases"]["A1_kv_8bit_reuse"])
+
+            with (
+                mock.patch.object(
+                    gate,
+                    "collect_hardware_metadata",
+                    return_value={"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89", "vram_gib": 24.0},
+                ),
+                mock.patch.object(gate, "_run_case", side_effect=fake_run_case),
+            ):
+                rc_missing = gate.main(
+                    [
+                        "--bin", str(fake_bin),
+                        "--manifest", str(manifest_path),
+                        "--tier", "quick",
+                        "--cases", "A1_kv_8bit_reuse",
+                        "--baseline-dir", str(empty_dir),
+                    ]
+                )
+                self.assertEqual(rc_missing, 2)
+
+                rc_wrong_gpu = gate.main([
+                    "--bin", str(fake_bin), "--manifest", str(manifest_path),
+                    "--tier", "quick", "--cases", "A1_kv_8bit_reuse",
+                    "--compare-baseline", str(other_gpu),
+                ])
+                self.assertEqual(rc_wrong_gpu, 2)
+
+                rc_boot = gate.main(
+                    [
+                        "--bin", str(fake_bin),
+                        "--manifest", str(manifest_path),
+                        "--tier", "quick",
+                        "--cases", "A1_kv_8bit_reuse",
+                        "--baseline-dir", str(empty_dir),
+                        "--allow-no-baseline",
+                    ]
+                )
+                self.assertEqual(rc_boot, 0)
+
+                rc_ok = gate.main(
+                    [
+                        "--bin", str(fake_bin),
+                        "--manifest", str(manifest_path),
+                        "--tier", "quick",
+                        "--cases", "A1_kv_8bit_reuse",
+                        "--baseline-dir", str(base_dir),
+                    ]
+                )
+                self.assertEqual(rc_ok, 0)
+
+            def fake_run_case_slow(spec, **_kw):
+                slow = copy.deepcopy(SAMPLE_BASELINE["cases"]["A1_kv_8bit_reuse"])
+                slow["decode_tok_s"] = slow["decode_tok_s"] * 0.80
+                return slow
+
+            with (
+                mock.patch.object(
+                    gate,
+                    "collect_hardware_metadata",
+                    return_value={"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89", "vram_gib": 24.0},
+                ),
+                mock.patch.object(gate, "_run_case", side_effect=fake_run_case_slow),
+            ):
+                rc_reg = gate.main(
+                    [
+                        "--bin", str(fake_bin),
+                        "--manifest", str(manifest_path),
+                        "--tier", "quick",
+                        "--cases", "A1_kv_8bit_reuse",
+                        "--baseline-dir", str(base_dir),
+                    ]
+                )
+                self.assertEqual(rc_reg, 1)
+
+    def test_multiarch_l0_plan_and_runner(self) -> None:
+        plan, errs = gate.build_multiarch_l0_plan({"sm_89": "build/sm89"}, require_base=True)
+        self.assertEqual(plan, [])
+        self.assertTrue(any("sm86" in e for e in errs))
+
+        plan, errs = gate.build_multiarch_l0_plan(
+            {
+                "sm_89": "build/sm89",
+                "sm_86": "gpu-sm86:/opt/seppia/build/sm86",
+                "sm_120": "build/sm120",
+            },
+            require_base=True,
+        )
+        self.assertEqual(errs, [])
+        self.assertEqual([p["arch"] for p in plan], ["sm_89", "sm_86", "sm_120"])
+        self.assertIsNone(plan[0]["host"])
+        self.assertEqual(plan[1]["host"], "gpu-sm86")
+        self.assertEqual(plan[1]["cmd"][0], "ssh")
+        self.assertIn("-L l0", plan[1]["cmd"][2])
+
+        dry = gate.run_multiarch_l0_suite(plan, dry_run=True)
+        self.assertTrue(dry["l0_multiarch_pass"])
+        self.assertEqual(sorted(dry["arches"].keys()), ["sm_120", "sm_86", "sm_89"])
+
+        def fake_run(cmd: list[str], **_kwargs):
+            if cmd[0] == "ssh":
+                return mock.Mock(returncode=1, stdout="", stderr="sm_86 l0 failed")
+            return mock.Mock(returncode=0, stdout="100% tests passed", stderr="")
+
+        with mock.patch.object(gate.subprocess, "run", fake_run):
+            res = gate.run_multiarch_l0_suite(plan, dry_run=False)
+        self.assertFalse(res["l0_multiarch_pass"])
+        self.assertTrue(res["arches"]["sm_89"]["passed"])
+        self.assertFalse(res["arches"]["sm_86"]["passed"])
+        fails = gate.evaluate_case_floors("L0_multiarch_ctest", res)
+        self.assertTrue(any("sm_86" in f for f in fails))
+
+    def test_v1_vision_serve_matrix_floors(self) -> None:
+        v1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "V1_vision_serve_matrix")
+        self.assertIn("release", v1_spec["tiers"])
+        ok_metrics = {
+            "decode_graph": "ON",
+            "vision_repeat_exact": True,
+            "vision_reuse_ok": True,
+            "perf_warns": [],
+        }
+        self.assertEqual(gate.evaluate_case_floors("V1_vision_serve_matrix", ok_metrics), [])
+        bad_metrics = {**ok_metrics, "vision_repeat_exact": False, "vision_reuse_ok": False}
+        errs = "\n".join(gate.evaluate_case_floors("V1_vision_serve_matrix", bad_metrics))
+        self.assertIn("determinism", errs)
+        self.assertIn("KV reuse", errs)
+
+    def test_v084_validate_json_fail_closed_pruned_head_and_host_kv_parity(self) -> None:
+        self.assertEqual(
+            set(gate.CANONICAL_ARCH_FAMILIES),
+            {"inkling2", "qwen35", "qwen4", "deepseek", "nemochonk", "muse_glimmer"},
+        )
+        self.assertEqual(set(gate.FAMILY_MANIFEST_SLOTS), set(gate.CANONICAL_ARCH_FAMILIES))
+        case_ids = {s["id"] for s in gate.CASE_SPECS}
+        self.assertTrue({"A6_deepseek_golden", "A7_muse_glimmer_golden", "F1_tiny_fixtures_golden"} <= case_ids)
+        self.assertFalse(hasattr(gate, "LOGIT_KL_RE"))
+
+        good_val = {
+            "pass": True,
+            "max_kl": 0.0002,
+            "mean_kl": 0.0001,
+            "top1_rate": 1.0,
+            "non_finite_stages": 0,
+            "prompt_ids_match": True,
+            "reference_oracle": "pytorch_fp32",
+            "stages": 9,
+        }
+        parsed = gate.parse_validate_json_doc(good_val)
+        self.assertEqual(parsed["max_kl"], 0.0002)
+        self.assertEqual(parsed["reference_oracle"], "pytorch_fp32")
+
+        for bad_mut in (
+            lambda d: d.pop("max_kl"),
+            lambda d: d.__setitem__("max_kl", None),
+            lambda d: d.__setitem__("max_kl", float("nan")),
+            lambda d: d.__setitem__("max_kl", float("inf")),
+            lambda d: d.__setitem__("non_finite_stages", 1),
+            lambda d: d.__setitem__("prompt_ids_match", False),
+            lambda d: d.__setitem__("pass", False),
+            lambda d: d.__setitem__("stages", 0),
+        ):
+            mut = dict(good_val)
+            bad_mut(mut)
+            with self.assertRaises(RuntimeError):
+                gate.parse_validate_json_doc(mut)
+
+        self.assertTrue(
+            any("null or non-finite" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", {"logit_kl_max": None, "perf_warns": []}))
+        )
+        self.assertTrue(
+            any("null or non-finite" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", {"logit_kl_max": float("nan"), "perf_warns": []}))
+        )
+        self.assertTrue(
+            any("logit_non_finite_stages" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", {"logit_non_finite_stages": 2, "perf_warns": []}))
+        )
+        self.assertTrue(
+            any("logit_prompt_ids_match" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", {"logit_prompt_ids_match": False, "perf_warns": []}))
+        )
+        self.assertTrue(
+            any("pruned_unembed_active" in f for f in gate.evaluate_case_floors("B1_tight_20g_qwen4", {
+                **SAMPLE_BASELINE["cases"]["B1_tight_20g_qwen4"],
+                "require_pruned_unembed": True, "pruned_unembed_active": False, "perf_warns": [],
+            }))
+        )
+        self.assertEqual(
+            gate.evaluate_case_floors("B1_tight_20g_qwen4", {
+                **SAMPLE_BASELINE["cases"]["B1_tight_20g_qwen4"],
+                "require_pruned_unembed": True, "pruned_unembed_active": True, "perf_warns": [],
+            }),
+            [],
+        )
+
+        gib = 1024 ** 3
+        plan = {
+            "is_feasible": True,
+            "host_kv_budget_bytes": 16 * gib,
+            "host_kv_disable_reason": "",
+        }
+        stats_within_5pct = {
+            "perf_gates": {"pruned_unembed_active": True, "fallback_notes": []},
+            "parking": {"host": {"budget_bytes": int(15.6 * gib)}},
+        }
+        pstats = gate.parse_server_stats(stats_within_5pct)
+        self.assertTrue(pstats["pruned_unembed_active"])
+        self.assertEqual(pstats["host_kv_budget_bytes"], int(15.6 * gib))
+        self.assertEqual(gate.validate_plan_vs_stats_parity(plan, stats_within_5pct), [])
+
+        stats_collapsed = {
+            "perf_gates": {"pruned_unembed_active": True, "fallback_notes": []},
+            "parking": {"host": {"budget_bytes": 0}},
+        }
+        self.assertTrue(
+            any("collapsed to 0" in e for e in gate.validate_plan_vs_stats_parity(plan, stats_collapsed))
+        )
+
+        stats_drift = {
+            "perf_gates": {"pruned_unembed_active": True, "fallback_notes": []},
+            "parking": {"host": {"budget_bytes": 10 * gib}},
+        }
+        self.assertTrue(
+            any("drift >5%" in e for e in gate.validate_plan_vs_stats_parity(plan, stats_drift))
+        )
+
+        plan_no_reason = {"is_feasible": True, "host_kv_budget_bytes": 0, "host_kv_disable_reason": ""}
+        self.assertTrue(
+            any("host_kv_disable_reason" in e for e in gate.validate_plan_vs_stats_parity(plan_no_reason, stats_collapsed))
+        )
+        plan_with_reason = {"is_feasible": True, "host_kv_budget_bytes": 0, "host_kv_disable_reason": "cgroup memory.max tight"}
+        self.assertEqual(gate.validate_plan_vs_stats_parity(plan_with_reason, stats_collapsed), [])
+
+        mib = 1024 ** 2
+        layer_ram = 416 * mib
+        plan_partial_el = {
+            "is_feasible": True,
+            "total_layers": 40,
+            "elastic_layers": 25,
+            "expert_ram_bytes": 25 * layer_ram,
+            "host_kv_budget_bytes": 2067 * mib,
+            "host_kv_disable_reason": "",
+        }
+        stats_jitter_ok = {
+            "spill": {"elastic_layers": 24},
+            "parking": {"host": {"budget_bytes": 2458 * mib}},
+        }
+        self.assertEqual(gate.validate_plan_vs_stats_parity(plan_partial_el, stats_jitter_ok), [])
+
+        plan_z1_30 = {
+            "is_feasible": True,
+            "total_layers": 40,
+            "elastic_layers": 30,
+            "expert_ram_bytes": 30 * layer_ram,
+            "host_kv_budget_bytes": 2232365056,
+            "host_kv_disable_reason": "",
+        }
+        stats_z1_29 = {
+            "spill": {"elastic_layers": 29},
+            "parking": {"host": {"budget_bytes": 2539941888}},
+        }
+        self.assertEqual(gate.validate_plan_vs_stats_parity(plan_z1_30, stats_z1_29), [])
+
+        stats_z1_wrong_sign = {
+            "spill": {"elastic_layers": 29},
+            "parking": {"host": {"budget_bytes": 2232365056 + layer_ram + 100 * mib}},
+        }
+        errs_sign = gate.validate_plan_vs_stats_parity(plan_z1_30, stats_z1_wrong_sign)
+        self.assertTrue(any("elastic_layers" in e for e in errs_sign))
+        self.assertTrue(any("drift >5%" in e for e in errs_sign))
+
+        stats_jitter_wrong_dir = {
+            "spill": {"elastic_layers": 24},
+            "parking": {"host": {"budget_bytes": 1650 * mib}},
+        }
+        errs_wrong = gate.validate_plan_vs_stats_parity(plan_partial_el, stats_jitter_wrong_dir)
+        self.assertTrue(any("elastic_layers" in e for e in errs_wrong))
+        self.assertTrue(any("drift >5%" in e for e in errs_wrong))
+
+        stats_jitter_two_layers = {
+            "spill": {"elastic_layers": 23},
+            "parking": {"host": {"budget_bytes": 2067 * mib + 2 * layer_ram}},
+        }
+        self.assertTrue(
+            any("elastic_layers" in e for e in gate.validate_plan_vs_stats_parity(plan_partial_el, stats_jitter_two_layers))
+        )
+
+        b1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "B1_tight_20g_qwen4")
+        with mock.patch.object(
+            gate.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=1, stdout="", stderr="plan error"),
+        ):
+            with self.assertRaises(RuntimeError):
+                gate._run_case(
+                    b1_spec,
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19997,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+
+    def test_resolve_family_golden_path_never_returns_tiny_for_real_weights(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        for fam in gate.CANONICAL_ARCH_FAMILIES:
+            tiny_json = root / "tests" / "golden" / "logits" / fam / f"tiny_{fam}_2l.json"
+            self.assertTrue(tiny_json.is_file(), f"expected committed tiny golden {tiny_json}")
+            self.assertIsNone(
+                gate.resolve_family_golden_path(fam, {}),
+                f"{fam}: resolve_family_golden_path returned tiny golden without manifest ref",
+            )
+            self.assertIsNone(
+                gate.resolve_family_golden_path(fam, {}, model_path=Path(f"/models/{fam}-30b-q4.gguf")),
+                f"{fam}: resolve_family_golden_path returned tiny golden for real-weight model",
+            )
+
+        with tempfile.TemporaryDirectory(prefix="seppia_golden_resolve_") as td:
+            tmp = Path(td)
+            ckpt_dir = tmp / "muse-glimmer-30b"
+            ckpt_dir.mkdir()
+            (ckpt_dir / "config.json").write_text(
+                json.dumps({"vocab_size": 128000, "num_hidden_layers": 40}),
+                encoding="utf-8",
+            )
+            tiny_mg = root / "tests" / "golden" / "logits" / "muse_glimmer" / "tiny_muse_glimmer_2l.json"
+            with self.assertRaisesRegex(RuntimeError, "refusing tiny fixture golden"):
+                gate.resolve_family_golden_path(
+                    "muse_glimmer",
+                    {"muse_glimmer_logits_ref": tiny_mg},
+                    model_path=ckpt_dir,
+                )
+
+            renamed_tiny = tmp / "custom_ref.json"
+            renamed_tiny.write_text(tiny_mg.read_text(encoding="utf-8"), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "refusing tiny fixture golden"):
+                gate.resolve_family_golden_path(
+                    "muse_glimmer",
+                    {"muse_glimmer_logits_ref": renamed_tiny},
+                    model_path=ckpt_dir,
+                )
+
+            wrong_fam = tmp / "wrong_fam.json"
+            wrong_fam.write_text(
+                json.dumps({"schema_version": 1, "family": "qwen4", "checkpoint_id": "qwen4_30b", "cases": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "does not match expected family"):
+                gate.resolve_family_golden_path(
+                    "muse_glimmer",
+                    {"muse_glimmer_logits_ref": wrong_fam},
+                    model_path=ckpt_dir,
+                )
+
+            bad_vocab = tmp / "bad_vocab.json"
+            bad_vocab.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "family": "muse_glimmer",
+                        "checkpoint_id": "muse_glimmer_30b",
+                        "cases": [{"name": "p", "prompt_ids": [1, 200000], "prefill": {"top_ids": [5]}, "decode": []}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "vocab_size"):
+                gate.resolve_family_golden_path(
+                    "muse_glimmer",
+                    {"muse_glimmer_logits_ref": bad_vocab},
+                    model_path=ckpt_dir,
+                )
+
+            bad_layers = tmp / "bad_layers.json"
+            bad_layers.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "family": "muse_glimmer",
+                        "checkpoint_id": "muse_glimmer_30b",
+                        "num_hidden_layers": 2,
+                        "cases": [{"name": "p", "prompt_ids": [1, 2], "prefill": {"top_ids": [5]}, "decode": []}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "checkpoint layers"):
+                gate.resolve_family_golden_path(
+                    "muse_glimmer",
+                    {"muse_glimmer_logits_ref": bad_layers},
+                    model_path=ckpt_dir,
+                )
+
+            with self.assertRaisesRegex(RuntimeError, "not found"):
+                gate.resolve_family_golden_path(
+                    "deepseek",
+                    {"deepseek_logits_ref": tmp / "missing.json"},
+                    model_path=ckpt_dir,
+                )
+
+            good_ref = tmp / "muse_glimmer_30b_ref.json"
+            good_ref.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "family": "muse_glimmer",
+                        "checkpoint_id": "muse_glimmer_30b_bf16",
+                        "num_hidden_layers": 40,
+                        "vocab_size": 128000,
+                        "cases": [{"name": "p", "prompt_ids": [1, 42], "prefill": {"top_ids": [7]}, "decode": []}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                gate.resolve_family_golden_path(
+                    "muse_glimmer",
+                    {"muse_glimmer_logits_ref": good_ref},
+                    model_path=ckpt_dir,
+                ),
+                good_ref,
+            )
+
+    def test_a6_a7_external_ref_vs_self_validate_no_external_ref(self) -> None:
+        a6_spec = next(s for s in gate.CASE_SPECS if s["id"] == "A6_deepseek_golden")
+        a7_spec = next(s for s in gate.CASE_SPECS if s["id"] == "A7_muse_glimmer_golden")
+
+        with tempfile.TemporaryDirectory(prefix="seppia_a6_a7_") as td:
+            tmp = Path(td)
+            ds_model = tmp / "deepseek-v4.gguf"
+            mg_model = tmp / "muse-glimmer-30b.gguf"
+            ds_model.write_bytes(b"stub")
+            mg_model.write_bytes(b"stub")
+            mg_ref = tmp / "muse_glimmer_30b_ref.json"
+            mg_ref.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "family": "muse_glimmer",
+                        "checkpoint_id": "muse_glimmer_30b_bf16",
+                        "cases": [{"name": "p", "prompt_ids": [1, 2], "prefill": {"top_ids": [3]}, "decode": []}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            seen_cmds: list[list[str]] = []
+
+            def fake_ext_run(cmd: list[str], **_kw):
+                seen_cmds.append(cmd)
+                out_p = Path(cmd[cmd.index("--json") + 1])
+                out_p.write_text(
+                    json.dumps(
+                        {
+                            "pass": True,
+                            "max_kl": 0.0001,
+                            "mean_kl": 0.00005,
+                            "top1_rate": 1.0,
+                            "non_finite_stages": 0,
+                            "prompt_ids_match": True,
+                            "reference_oracle": "seppia_bf16_eager",
+                            "stages": 9,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(gate.subprocess, "run", side_effect=fake_ext_run):
+                ext_res = gate._run_case(
+                    a7_spec,
+                    seppia_bin=Path("seppia"),
+                    manifest={"muse_glimmer_checkpoint": mg_model, "muse_glimmer_logits_ref": mg_ref},
+                    port=19996,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertEqual(ext_res["logit_oracle_mode"], "external_golden_ref")
+            self.assertEqual(ext_res["golden_ref_path"], str(mg_ref))
+            self.assertIn("--compare-logits", seen_cmds[0])
+            self.assertEqual(gate.evaluate_case_floors("A7_muse_glimmer_golden", ext_res), [])
+
+            def make_self_val_runner(
+                *,
+                decode_graph: str = "ON(replays=15)",
+                stderr_warn: str = "",
+                non_argmax: int = 0,
+                non_finite: int = 0,
+            ):
+                def _runner(cmd: list[str], **_kw):
+                    self.assertNotIn("--compare-logits", cmd)
+                    out_p = Path(cmd[cmd.index("--json") + 1])
+                    if "--gen-tokens" in cmd:
+                        out_p.write_text(
+                            json.dumps([{"id": "arith_short", "prompt_ids": [1, 2], "gen_ids": [3, 4]}]),
+                            encoding="utf-8",
+                        )
+                        stderr = (
+                            f"[seppia:perf] decode_graph={decode_graph} spec_graph=N/A "
+                            "prefilled=8 generated=16 prefill=0.010s decode=0.050s ttft=0.011s total=0.060s\n"
+                        )
+                        if stderr_warn:
+                            stderr += f"[seppia:perf:warn] {stderr_warn}\n"
+                        return mock.Mock(returncode=0, stdout="", stderr=stderr)
+                    self.assertIn("--verify-path", cmd)
+                    out_p.write_text(
+                        json.dumps(
+                            {
+                                "pass": non_argmax == 0 and non_finite == 0,
+                                "tokens": 16,
+                                "non_argmax": non_argmax,
+                                "over_margin": non_argmax,
+                                "max_gap": 0.0 if non_argmax == 0 else 0.42,
+                                "non_finite_stages": non_finite,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+
+                return _runner
+
+            for spec, slot_key, model_p in (
+                (a6_spec, "deepseek_checkpoint", ds_model),
+                (a7_spec, "muse_glimmer_checkpoint", mg_model),
+            ):
+                with mock.patch.object(gate.subprocess, "run", side_effect=make_self_val_runner()):
+                    res_ok = gate._run_case(
+                        spec,
+                        seppia_bin=Path("seppia"),
+                        manifest={slot_key: model_p},
+                        port=19995,
+                        with_nsys=False,
+                        with_truetok=False,
+                    )
+                self.assertEqual(res_ok["logit_oracle_mode"], "self_validate_no_external_ref")
+                self.assertEqual(res_ok["reference_oracle"], "self_validate_no_external_ref")
+                self.assertTrue(res_ok["self_validate_determinism_ok"])
+                self.assertEqual(res_ok["logit_non_finite_stages"], 0)
+                self.assertEqual(gate.evaluate_case_floors(spec["id"], res_ok), [])
+
+            for label, kwargs, expected_substr in (
+                ("graph_off", {"decode_graph": "OFF(eager)"}, "decode_graph"),
+                ("forbidden_warn", {"stderr_warn": "dequant_fallback(x1)"}, "non-zero perf warnings"),
+                ("nondeterministic", {"non_argmax": 1}, "self_validate_determinism_ok"),
+                ("non_finite", {"non_finite": 1}, "logit_non_finite_stages"),
+            ):
+                with mock.patch.object(gate.subprocess, "run", side_effect=make_self_val_runner(**kwargs)):
+                    res_bad = gate._run_case(
+                        a6_spec,
+                        seppia_bin=Path("seppia"),
+                        manifest={"deepseek_checkpoint": ds_model},
+                        port=19994,
+                        with_nsys=False,
+                        with_truetok=False,
+                    )
+                fails = "\n".join(gate.evaluate_case_floors("A6_deepseek_golden", res_bad))
+                self.assertIn(expected_substr, fails, f"expected failure for {label}, got: {fails}")
+
+    def test_f1_tiny_fixtures_golden_covers_hf_local_and_fixed_dim_all6(self) -> None:
+        f1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "F1_tiny_fixtures_golden")
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import fetch_hf_fixtures as fh  # noqa: E402
+
+        validated: dict[str, tuple[bytes, Path]] = {}
+
+        def fake_validate(_bin: Path, model_path: Path, golden_path: Path, *, extra_args=None):
+            self.assertTrue(model_path.is_file(), f"missing model {model_path}")
+            self.assertTrue(golden_path.is_file(), f"missing golden {golden_path}")
+            self.assertIn("--drafter", extra_args or [])
+            validated[golden_path.stem] = (model_path.read_bytes()[:4], golden_path)
+            return {
+                "pass": True,
+                "max_kl": 0.0001,
+                "mean_kl": 0.00005,
+                "top1_rate": 1.0,
+                "non_finite_stages": 0,
+                "prompt_ids_match": True,
+                "reference_oracle": "pytorch_fp32",
+                "stages": 9,
+                "perf_warns": [],
+            }
+
+        with tempfile.TemporaryDirectory(prefix="seppia_f1_test_") as td:
+            tmp = Path(td)
+            fake_hf = {}
+            for fid in ("tiny_muse_glimmer_2l", "tiny_qwen35_2l"):
+                p = tmp / f"{fid}.gguf"
+                p.write_bytes(b"GGUF_HF_STUB")
+                fake_hf[fid] = p
+
+            with (
+                mock.patch.object(fh, "fetch_fixtures", return_value=fake_hf),
+                mock.patch.object(gate, "run_validate_logits_json", side_effect=fake_validate),
+            ):
+                res = gate._run_case(
+                    f1_spec,
+                    seppia_bin=Path("seppia"),
+                    manifest={},
+                    port=19993,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+
+        self.assertEqual(
+            set(res["sub_cases"].keys()),
+            {
+                "tiny_muse_glimmer_2l",
+                "tiny_qwen35_2l",
+                "tiny_qwen4_2l",
+                "tiny_nemochonk_2l",
+                "tiny_deepseek_2l",
+            },
+        )
+        for fid, (magic, gpath) in validated.items():
+            self.assertEqual(magic, b"GGUF", f"{fid}: generated/fetched model missing GGUF magic")
+            self.assertTrue(gpath.name.startswith("tiny_"))
+        self.assertEqual(
+            res["fixed_dim_schema_only_families"],
+            {"inkling2": "verified_schema_only_fixed_dim_runtime"},
+        )
+        self.assertEqual(gate.evaluate_case_floors("F1_tiny_fixtures_golden", res), [])
+
+    def test_v1_vision_turn2_reused_pct_does_not_trip_text_95_floor(self) -> None:
+        ok = {
+            "model_id": "qwen4_iq4xs",
+            "decode_graph": "ON(replays=16)",
+            "vision_repeat_exact": True,
+            "vision_reuse_ok": True,
+            "reuse_mode": "extend",
+            "turn2_reused_pct": 62.5,
+            "perf_warns": [],
+        }
+        self.assertEqual(gate.evaluate_case_floors("V1_vision_serve_matrix", ok), [])
+
+    def test_self_verify_accepts_items_dict_schema(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="seppia_sv_test_") as td:
+            model = Path(td) / "model.gguf"
+            model.write_bytes(b"GGUF")
+
+            def fake_run(cmd, **_kwargs):
+                if "--gen-tokens" in cmd:
+                    out_p = Path(cmd[cmd.index("--json") + 1])
+                    out_p.write_text(
+                        json.dumps({"model_id": "m", "items": [{"prompt": "hi", "tokens": [1, 2]}]}),
+                        encoding="utf-8",
+                    )
+                    return mock.Mock(
+                        returncode=0,
+                        stdout="",
+                        stderr="[seppia:perf] decode_graph=ON(replays=4) spec_graph=N/A kv_format=bf16 reuse=none reused=0 prefilled=4 generated=2 accept=N/A prefill=0.010s decode=0.020s ttft=0.010s total=0.030s\n",
+                    )
+                ver_p = Path(cmd[cmd.index("--json") + 1])
+                ver_p.write_text(
+                    json.dumps({
+                        "pass": True,
+                        "tokens": 2,
+                        "non_argmax": 0,
+                        "over_margin": 0,
+                        "max_gap": 0.0,
+                        "non_finite_stages": 0,
+                    }),
+                    encoding="utf-8",
+                )
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(gate.subprocess, "run", side_effect=fake_run):
+                out = gate.run_self_validate_checkpoint(Path("seppia"), model, gen_tokens=2)
+            self.assertTrue(out["self_validate_determinism_ok"])
+
+    def test_a6_deepseek_nvme_offload_allows_decode_graph_off(self) -> None:
+        ok = {
+            "model_id": "deepseek_checkpoint",
+            "logit_validate_pass": True,
+            "logit_non_finite_stages": 0,
+            "self_validate_determinism_ok": True,
+            "decode_graph": "OFF(tier3_nvme_experts)",
+            "spec_graph": "N/A",
+            "backing_tier": "nvme_mmap",
+            "perf_warns": [
+                "decode_graph_off_offload_tier(x1: decode graph disabled: Tier-3 NVMe or non-P2P/pageable expert offload active)"
+            ],
+        }
+        self.assertEqual(gate.evaluate_case_floors("A6_deepseek_golden", ok), [])
+        bad_non_nvme = dict(ok, backing_tier="resident")
+        self.assertTrue(any("decode_graph" in f for f in gate.evaluate_case_floors("A6_deepseek_golden", bad_non_nvme)))
+        bad_other_off = dict(ok, decode_graph="OFF(eager_fallback)")
+        self.assertTrue(any("decode_graph" in f for f in gate.evaluate_case_floors("A6_deepseek_golden", bad_other_off)))
+
+    def test_v086_hwm_ratchet_cumulative_drift_and_single_step_tightening(self) -> None:
+        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_prefill_ratio"], 0.97)
+        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_decode_ratio"], 0.97)
+        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_verify_ratio"], 0.97)
+        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_ctx_ratio"], 1.0)
+        self.assertEqual(gate.DEFAULT_RATCHET_POLICY["min_hwm_ratio"], 0.95)
+
+        cid = "A1_kv_8bit_reuse"
+        base_row = dict(
+            SAMPLE_BASELINE["cases"][cid],
+            prefill_tok_s=10000.0,
+            decode_tok_s=200.0,
+            verify_rounds_s=100.0,
+            fitted_ctx_tokens=65536,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="seppia_hwm_") as td:
+            bdir = Path(td)
+            for tag, stem, dec, ver in (
+                ("v0.8.0", "v0.8.0_release_gate_rtx4090_aaa.json", 200.0, 100.0),
+                ("v0.8.3", "v0.8.3_release_gate_rtx4090_bbb.json", 194.2, 97.2),
+                ("v0.8.5", "v0.8.5_release_gate_rtx4090_ccc.json", 188.6, 94.5),
+            ):
+                doc = copy.deepcopy(SAMPLE_BASELINE)
+                doc["tag"] = tag
+                doc["hardware"] = {"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89", "vram_gib": 24.0}
+                doc["cases"] = {cid: dict(base_row, decode_tok_s=dec, verify_rounds_s=ver)}
+                (bdir / stem).write_text(json.dumps(doc), encoding="utf-8")
+
+            hwm = gate.discover_hwm_baseline(bdir, "rtx4090", "v0.8")
+            self.assertIsNotNone(hwm)
+            assert hwm is not None
+            self.assertEqual(hwm["cases"][cid]["decode_tok_s"], 200.0)
+            self.assertEqual(hwm["hwm_tags"][cid]["decode_tok_s"], "v0.8.0")
+
+            prev_v085 = json.loads((bdir / "v0.8.5_release_gate_rtx4090_ccc.json").read_text(encoding="utf-8"))
+
+            drifted = dict(base_row, decode_tok_s=183.2, verify_rounds_s=92.0)
+            self.assertEqual(gate.compare_against_baseline({cid: drifted}, prev_v085), [])
+            hwm_fails = gate.compare_against_baselines({cid: drifted}, prev_v085, hwm)
+            self.assertTrue(any("HWM(v0.8.0)" in f and "decode_tok_s" in f for f in hwm_fails), hwm_fails)
+            self.assertTrue(any("HWM(v0.8.0)" in f and "verify_rounds_s" in f for f in hwm_fails), hwm_fails)
+
+            prev_v080 = json.loads((bdir / "v0.8.0_release_gate_rtx4090_aaa.json").read_text(encoding="utf-8"))
+            drop_35 = dict(base_row, decode_tok_s=200.0 * 0.965, verify_rounds_s=100.0)
+            fails_35 = gate.compare_against_baselines({cid: drop_35}, prev_v080, hwm)
+            self.assertTrue(any("decode_tok_s" in f and "baseline floor" in f for f in fails_35), fails_35)
+
+            prev_lower_ctx = copy.deepcopy(prev_v085)
+            prev_lower_ctx["cases"][cid]["fitted_ctx_tokens"] = int(65536 * 0.98)
+            ctx_drop_cur = dict(base_row, decode_tok_s=199.0, verify_rounds_s=99.0, fitted_ctx_tokens=int(65536 * 0.98))
+            fails_ctx_prev = gate.compare_against_baseline({cid: ctx_drop_cur}, prev_v085)
+            self.assertTrue(any("fitted_ctx_tokens" in f for f in fails_ctx_prev), fails_ctx_prev)
+            fails_ctx_hwm = gate.compare_against_baselines({cid: ctx_drop_cur}, prev_lower_ctx, hwm)
+            self.assertTrue(any("fitted_ctx_tokens" in f and "HWM" in f for f in fails_ctx_hwm), fails_ctx_hwm)
+
+            table = gate.format_baseline_comparison_table({cid: drifted}, prev_v085, hwm_doc=hwm)
+            for col in ("HWM (tag)", "PREV (tag)", "AFTER", "vs PREV", "vs HWM"):
+                self.assertIn(col, table)
+            self.assertIn("200.0 (v0.8.0)", table)
+            self.assertIn("188.6 (v0.8.5)", table)
+            self.assertIn("FAIL", table)
+
+    def test_v086_directional_non_relaxing_policy_merge(self) -> None:
+        looser_old_policy = {
+            "min_decode_ratio": 0.95,
+            "min_prefill_ratio": 0.90,
+            "min_hwm_ratio": 0.85,
+            "max_vram_leak_mb": 32.0,
+            "max_logit_kl": 0.01,
+            "max_fd_leak": 16,
+        }
+        merged = gate.merge_ratchet_policy(looser_old_policy)
+        self.assertEqual(merged["min_decode_ratio"], 0.97)
+        self.assertEqual(merged["min_prefill_ratio"], 0.97)
+        self.assertEqual(merged["min_hwm_ratio"], 0.95)
+        self.assertEqual(merged["max_vram_leak_mb"], 0.0)
+        self.assertEqual(merged["max_logit_kl"], 0.001)
+        self.assertEqual(merged["max_fd_leak"], 2)
+
+        tighter = {"min_decode_ratio": 0.985, "max_logit_kl": 0.0005}
+        merged_tight = gate.merge_ratchet_policy(tighter)
+        self.assertEqual(merged_tight["min_decode_ratio"], 0.985)
+        self.assertEqual(merged_tight["max_logit_kl"], 0.0005)
+
+        overridden = gate.merge_ratchet_policy(looser_old_policy, {"min_decode_ratio": 0.92, "max_vram_leak_mb": 4.0})
+        self.assertEqual(overridden["min_decode_ratio"], 0.92)
+        self.assertEqual(overridden["max_vram_leak_mb"], 4.0)
+
+        with self.assertRaisesRegex(ValueError, "unknown ratchet_policy key prefix"):
+            gate.merge_ratchet_policy({"decode_ratio": 0.95})
+
+        cid = "A1_kv_8bit_reuse"
+        old_base = copy.deepcopy(SAMPLE_BASELINE)
+        old_base["ratchet_policy"] = dict(looser_old_policy)
+        old_base["cases"] = {cid: dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=200.0)}
+        cur_96 = {cid: dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=200.0 * 0.96)}
+        fails = gate.compare_against_baseline(cur_96, old_base)
+        self.assertTrue(any("decode_tok_s" in f for f in fails), fails)
+
+    def test_v086_hwm_isolation_corrupt_json_and_allow_hwm_reset(self) -> None:
+        cid = "A1_kv_8bit_reuse"
+        with tempfile.TemporaryDirectory(prefix="seppia_hwm_iso_") as td:
+            tmp = Path(td)
+            bdir = tmp / "ledger"
+            bdir.mkdir()
+
+            def write_rec(name: str, tag: str, gpu_name: str, cc: str, dec: float) -> Path:
+                doc = copy.deepcopy(SAMPLE_BASELINE)
+                doc["tag"] = tag
+                doc["hardware"] = {"gpu_name": gpu_name, "cc": cc, "vram_gib": 24.0}
+                doc["cases"] = {cid: dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=dec)}
+                p = bdir / name
+                p.write_text(json.dumps(doc), encoding="utf-8")
+                return p
+
+            write_rec("v0.7.9_release_gate_rtx4090_old.json", "v0.7.9", "NVIDIA GeForce RTX 4090", "sm_89", 999.0)
+            write_rec("v0.8.0_release_gate_rtx3090_other.json", "v0.8.0", "NVIDIA GeForce RTX 3090", "sm_86", 888.0)
+            write_rec("v0.8.0_release_gate_rtx4090_a.json", "v0.8.0", "NVIDIA GeForce RTX 4090", "sm_89", 200.0)
+            write_rec("v0.8.5_release_gate_rtx4090_b.json", "v0.8.5", "NVIDIA GeForce RTX 4090", "sm_89", 191.0)
+
+            hwm_4090 = gate.discover_hwm_baseline(bdir, "rtx4090", "v0.8")
+            assert hwm_4090 is not None
+            self.assertEqual(hwm_4090["cases"][cid]["decode_tok_s"], 200.0)
+            self.assertEqual(hwm_4090["source_tags"], ["v0.8.0", "v0.8.5"])
+
+            hwm_3090 = gate.discover_hwm_baseline(bdir, "rtx3090", "v0.8")
+            assert hwm_3090 is not None
+            self.assertEqual(hwm_3090["cases"][cid]["decode_tok_s"], 888.0)
+
+            (bdir / "v0.8.4_release_gate_rtx3090_corrupt.json").write_text("{bad json", encoding="utf-8")
+            self.assertIsNotNone(gate.discover_hwm_baseline(bdir, "rtx4090", "v0.8"))
+            with self.assertRaisesRegex(ValueError, "corrupt baseline JSON"):
+                gate.discover_hwm_baseline(bdir, "rtx3090", "v0.8")
+
+            corrupt_4090 = bdir / "v0.8.4_release_gate_rtx4090_corrupt.json"
+            corrupt_4090.write_text("{truncated", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "corrupt baseline JSON"):
+                gate.discover_hwm_baseline(bdir, "rtx4090", "v0.8")
+            corrupt_4090.unlink()
+
+            fake_bin = tmp / "seppia"
+            fake_bin.write_bytes(b"#!/bin/sh\n")
+            fake_model = tmp / "qwen4.gguf"
+            fake_model.write_bytes(b"GGUF")
+            fake_df = tmp / "dflash2"
+            fake_df.mkdir()
+            manifest_path = tmp / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({"qwen4_iq4xs": str(fake_model), "qwen4_dflash2": str(fake_df)}),
+                encoding="utf-8",
+            )
+            for empty_reason in ("", "   \t\n "):
+                rc_empty = gate.main([
+                    "--bin", str(fake_bin), "--manifest", str(manifest_path),
+                    "--tier", "quick", "--cases", cid, "--dry-run",
+                    "--allow-hwm-reset", empty_reason,
+                ])
+                self.assertEqual(rc_empty, 2)
+
+            out_receipt = tmp / "receipt_reset.json"
+
+            def fake_run_case(_spec, **_kw):
+                return dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=186.0)
+
+            with (
+                mock.patch.object(
+                    gate,
+                    "collect_hardware_metadata",
+                    return_value={"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89", "vram_gib": 24.0},
+                ),
+                mock.patch.object(gate, "_run_case", side_effect=fake_run_case),
+            ):
+                rc_no_reset = gate.main([
+                    "--bin", str(fake_bin), "--manifest", str(manifest_path),
+                    "--tier", "quick", "--cases", cid, "--tag", "v0.8.6",
+                    "--baseline-dir", str(bdir),
+                ])
+                self.assertEqual(rc_no_reset, 1)
+
+                rc_reset = gate.main([
+                    "--bin", str(fake_bin), "--manifest", str(manifest_path),
+                    "--tier", "quick", "--cases", cid, "--tag", "v0.8.6",
+                    "--baseline-dir", str(bdir),
+                    "--allow-hwm-reset", "v0.8.6 precision safety fix",
+                    "--out", str(out_receipt),
+                ])
+                self.assertEqual(rc_reset, 0)
+            rec = json.loads(out_receipt.read_text(encoding="utf-8"))
+            self.assertEqual(rec["hwm_reset_reason"], "v0.8.6 precision safety fix")
+
+    def test_v086_warn_taxonomy_and_m1_m2_m3_m4_cases(self) -> None:
+        self.assertIn("kv_grow_oom_clamped", gate.FORBIDDEN_ALWAYS_WARN_TAGS)
+        self.assertNotIn("ple_mmap_fallback", gate.FORBIDDEN_ALWAYS_WARN_TAGS)
+        self.assertEqual(
+            gate.CASE_ALLOWED_WARN_TAGS["M1_auto_ctx_near_max_admit"],
+            frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+        )
+        self.assertEqual(
+            gate.CASE_ALLOWED_WARN_TAGS["M4_soak_smoke"],
+            frozenset({"auto_embed_host", "ctx_reconciled_post_capture"}),
+        )
+        self.assertIn("ple_mmap_fallback", gate.CASE_ALLOWED_WARN_TAGS["M2_wsl2_sim_ple_verify"])
+
+        for cid in ("A1_kv_8bit_reuse", "B1_tight_20g_qwen4", "M1_auto_ctx_near_max_admit", "M2_wsl2_sim_ple_verify", "M4_soak_smoke"):
+            row = {"decode_graph": "ON(replays=10)", "perf_warns": ["kv_grow_oom_clamped(x1: oom)"]}
+            if cid == "B1_tight_20g_qwen4":
+                row = {**SAMPLE_BASELINE["cases"][cid], "perf_warns": ["kv_grow_oom_clamped(x1: oom)"]}
+            fails = gate.evaluate_case_floors(cid, row)
+            self.assertTrue(any("kv_grow_oom_clamped" in f for f in fails), f"{cid}: {fails}")
+
+        for non_wl in ("A1_kv_8bit_reuse", "M1_auto_ctx_near_max_admit", "M4_soak_smoke", "Z1_zero_flag_defaults"):
+            fails = gate.evaluate_case_floors(non_wl, {"decode_graph": "ON(replays=10)", "perf_warns": ["ple_mmap_fallback(x1)"]})
+            self.assertTrue(any("ple_mmap_fallback" in f for f in fails), f"{non_wl}: {fails}")
+        self.assertEqual(
+            gate.evaluate_case_floors("M2_wsl2_sim_ple_verify", {"decode_graph": "ON(replays=10)", "perf_warns": ["ple_mmap_fallback(x1)"]}),
+            [],
+        )
+        self.assertEqual(
+            gate.evaluate_case_floors(
+                "M1_auto_ctx_near_max_admit",
+                {
+                    "fitted_ctx_tokens": 32768,
+                    "rejected_exact_max_tokens": True,
+                    "decode_graph": "ON(replays=10)",
+                    "decode_graph_off_count": 0,
+                    "perf_warns": ["auto_embed_host(x1)", "ctx_reconciled_post_capture(x1)"],
+                },
+            ),
+            [],
+        )
+
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        self.assertEqual(by_id["M1_auto_ctx_near_max_admit"]["tiers"], ("quick", "release"))
+        self.assertEqual(by_id["M2_wsl2_sim_ple_verify"]["tiers"], ("release",))
+        self.assertEqual(by_id["M3_deepseek_paged_mla"]["tiers"], ("release",))
+        self.assertEqual(by_id["M3_deepseek_paged_mla"]["required_slots"], ("deepseek_checkpoint",))
+        self.assertEqual(by_id["M4_soak_smoke"]["tiers"], ("release",))
+
+    def test_v086_m1_m2_m3_run_case_wiring(self) -> None:
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        import memory_growth
+
+        with tempfile.TemporaryDirectory(prefix="seppia_m1_wire_") as td:
+            log = Path(td) / "srv.log"
+            log.write_text("", encoding="utf-8")
+            seen_m1_args: list[str] = []
+
+            @contextlib.contextmanager
+            def fake_m1_server(_bin: Path, _model: Path, extra: list[str], _port: int):
+                seen_m1_args.extend(extra)
+                yield "http://127.0.0.1:19990", log
+
+            with (
+                mock.patch.object(gate, "managed_server", fake_m1_server),
+                mock.patch.object(
+                    gate,
+                    "_http_json",
+                    return_value={
+                        "kv": {"format": "seal3", "max_tokens": 32768},
+                        "perf_gates": {"decode_graph": "ON(replays=8)", "spec_graph": "ON(replays=8)", "fallback_notes": []},
+                    },
+                ),
+                mock.patch.object(
+                    memory_growth,
+                    "exercise_auto_max_ctx",
+                    return_value={
+                        "fitted_ctx_tokens": 32768,
+                        "auto_max_ctx_tokens": 32768,
+                        "near_max_prompt_tokens": 31129,
+                        "exact_max_minus_1_tokens": 32767,
+                        "rejected_exact_max_tokens": True,
+                        "decode_graph": "ON(replays=8)",
+                        "decode_graph_off_count": 0,
+                        "perf_warns": [],
+                        "log_offset": 0,
+                    },
+                ) as probe_mock,
+            ):
+                m1_res = gate._run_case(
+                    by_id["M1_auto_ctx_near_max_admit"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19990,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertIn("--ctx", seen_m1_args)
+            self.assertEqual(seen_m1_args[seen_m1_args.index("--ctx") + 1], "auto")
+            self.assertIn("--embed-host", seen_m1_args)
+            self.assertEqual(probe_mock.call_count, 1)
+            self.assertEqual(m1_res["fitted_ctx_tokens"], 32768)
+            self.assertEqual(gate.evaluate_case_floors("M1_auto_ctx_near_max_admit", m1_res), [])
+
+        captured_env: dict[str, str] = {}
+
+        def fake_reuse(_bin, _model, extra, _port, _kv, _mid, *, env=None, **_kw):
+            self.assertIn("--embed-host", extra)
+            self.assertIsNotNone(env)
+            captured_env.update(env)
+            return {
+                "model_id": "qwen4_iq4xs",
+                "kv_format": "seal3",
+                "prefill_tok_s": 10000.0,
+                "decode_tok_s": 120.0,
+                "decode_graph": "ON(replays=16)",
+                "spec_graph": "ON(replays=16)",
+                "reuse_mode": "extend",
+                "reused_pct": 99.0,
+                "perf_warns": ["ple_mmap_fallback(x1)"],
+            }
+
+        with (
+            mock.patch.object(gate, "collect_hardware_metadata", return_value={"host_ram_gib": 64.0}),
+            mock.patch.object(gate, "_run_reuse", side_effect=fake_reuse),
+        ):
+            m2_res = gate._run_case(
+                by_id["M2_wsl2_sim_ple_verify"],
+                seppia_bin=Path("seppia"),
+                manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                port=19989,
+                with_nsys=False,
+                with_truetok=False,
+            )
+        self.assertEqual(captured_env.get("SEPPIA_SIMULATE_WSL2"), "1")
+        self.assertEqual(captured_env.get("SEPPIA_HOST_PIN_LIMIT_MB"), "32768")
+        self.assertEqual(gate.evaluate_case_floors("M2_wsl2_sim_ple_verify", m2_res), [])
+
+        with tempfile.TemporaryDirectory(prefix="seppia_m3_wire_") as td:
+            log = Path(td) / "m3.log"
+            log.write_text(SAMPLE_STDERR, encoding="utf-8")
+            seen_m3_args: list[str] = []
+
+            @contextlib.contextmanager
+            def fake_m3_server(_bin: Path, _model: Path, extra: list[str], _port: int):
+                seen_m3_args.extend(extra)
+                yield "http://127.0.0.1:19988", log
+
+            with (
+                mock.patch.object(gate, "managed_server", fake_m3_server),
+                mock.patch.object(gate.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="", stderr="")),
+                mock.patch.object(gate, "_chat_completion", return_value="ok"),
+                mock.patch.object(
+                    gate,
+                    "_http_json",
+                    return_value={
+                        "kv": {"format": "int8", "max_tokens": 32768},
+                        "batch": {"max": 4},
+                        "drafter": {"kind": "none"},
+                        "last_request": {"generated_tokens": 64, "spec_rounds": 16, "decode_s": 0.375},
+                        "perf_gates": {"decode_graph": "ON(replays=64)", "spec_graph": "N/A", "fallback_notes": []},
+                    },
+                ),
+            ):
+                m3_res = gate._run_case(
+                    by_id["M3_deepseek_paged_mla"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"deepseek_checkpoint": Path("ds.gguf")},
+                    port=19988,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertIn("--kv-resident", seen_m3_args)
+            self.assertEqual(seen_m3_args[seen_m3_args.index("--kv-resident") + 1], "auto")
+            self.assertEqual(m3_res["actual_slots"], 4)
+            self.assertTrue(m3_res["serve_identity_pass"])
+            self.assertEqual(gate.evaluate_case_floors("M3_deepseek_paged_mla", m3_res), [])
+
+    def test_v086_m5_m6_m7_m8_m9_specs_floors_and_red_failures(self) -> None:
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        all_m = (
+            "M1_auto_ctx_near_max_admit",
+            "M2_wsl2_sim_ple_verify",
+            "M3_deepseek_paged_mla",
+            "M4_soak_smoke",
+            "M5_vram_budget_ladder",
+            "M6_1m_grow_shrink_direct_recovery",
+            "M7_mixed_soak_vision_abort_diskfull",
+            "M8_wddm_wsl2_native_parity",
+            "M9_multigpu_isolation",
+        )
+        for cid in all_m:
+            self.assertIn(cid, by_id)
+        self.assertEqual(len(gate.CASE_SPECS), len(by_id))
+        self.assertEqual(by_id["M5_vram_budget_ladder"]["tiers"], ("quick", "release"))
+        self.assertEqual(gate.M5_QUICK_BUDGETS_GB, (18.0, 22.0, 23.0))
+        self.assertEqual(gate.M5_RELEASE_BUDGETS_GB, (16.0, 18.0, 20.0, 21.0, 22.0, 22.5, 23.0, 23.5, 24.0))
+        self.assertEqual(by_id["M6_1m_grow_shrink_direct_recovery"]["tiers"], ("release",))
+        self.assertEqual(by_id["M7_mixed_soak_vision_abort_diskfull"]["tiers"], ("release",))
+        self.assertEqual(by_id["M8_wddm_wsl2_native_parity"]["tiers"], ("release",))
+        self.assertEqual(by_id["M9_multigpu_isolation"]["tiers"], ("release",))
+        self.assertEqual(by_id["M9_multigpu_isolation"]["min_gpus"], 2)
+        # ple_mmap_fallback remains forbidden on M5..M9 (allowed ONLY on M2)
+        for cid in all_m:
+            if cid == "M2_wsl2_sim_ple_verify":
+                continue
+            fails = gate.evaluate_case_floors(cid, {"decode_graph": "ON(replays=1)", "perf_warns": ["ple_mmap_fallback(x1)"]})
+            self.assertTrue(any("ple_mmap_fallback" in f for f in fails), f"{cid}: {fails}")
+
+        # M5_vram_budget_ladder GREEN & RED checks
+        gib = 1024 ** 3
+        good_rungs = [
+            {"budget_gb": 18.0, "budget_bytes": 18 * gib, "nvml_process_vram_bytes": 17 * gib, "fitted_ctx_tokens": 32768, "live_moe_slots": 160, "decode_tok_s": 100.0, "max_batch_slots": 2, "floor_collapsed": False, "perf_warns": []},
+            {"budget_gb": 22.0, "budget_bytes": 22 * gib, "nvml_process_vram_bytes": 21 * gib, "fitted_ctx_tokens": 65536, "live_moe_slots": 220, "decode_tok_s": 110.0, "max_batch_slots": 3, "floor_collapsed": False, "perf_warns": []},
+            {"budget_gb": 23.0, "budget_bytes": 23 * gib, "nvml_process_vram_bytes": 22 * gib, "fitted_ctx_tokens": 65536, "live_moe_slots": 240, "decode_tok_s": 108.0, "max_batch_slots": 4, "floor_collapsed": False, "perf_warns": []},
+        ]
+        self.assertEqual(
+            gate.evaluate_case_floors(
+                "M5_vram_budget_ladder",
+                {"ladder_rungs": good_rungs, "decode_graph": "ON(ladder)", "perf_warns": []},
+            ),
+            [],
+        )
+
+        for label, mutate, needle in (
+            ("over_budget", lambda r: r[0].__setitem__("nvml_process_vram_bytes", 19 * gib), "exceeds budget_bytes"),
+            ("ctx_drop", lambda r: r[2].__setitem__("fitted_ctx_tokens", 32768), "non-monotonic fitted_ctx_tokens"),
+            ("slot_drop", lambda r: r[2].__setitem__("live_moe_slots", 200), "non-monotonic live_moe_slots"),
+            ("decode_cliff", lambda r: r[2].__setitem__("decode_tok_s", 100.0), "non-monotonic decode_tok_s"),
+            ("batch_drop", lambda r: r[2].__setitem__("max_batch_slots", 2), "non-monotonic max_batch_slots"),
+            ("floor_collapse", lambda r: r[1].__setitem__("floor_collapsed", True), "floor-collapse"),
+            ("tier_host_disabled", lambda r: r[1].__setitem__("perf_warns", ["tier_host_disabled(x1)"]), "tier_host_disabled"),
+        ):
+            rungs = copy.deepcopy(good_rungs)
+            mutate(rungs)
+            with self.subTest(m5=label):
+                fails = gate.evaluate_case_floors(
+                    "M5_vram_budget_ladder",
+                    {"ladder_rungs": rungs, "decode_graph": "ON(ladder)", "perf_warns": []},
+                )
+                self.assertTrue(any(needle in f for f in fails), f"{label}: {fails}")
+
+        # M6_1m_grow_shrink_direct_recovery GREEN & RED checks
+        good_m6 = {
+            "near_1m_http_200": True,
+            "fitted_ctx_tokens": 1_048_576,
+            "baseline_live_slots": 240,
+            "post_live_slots": 240,
+            "baseline_direct_experts": 128,
+            "post_direct_experts": 128,
+            "baseline_decode_tok_s": 100.0,
+            "post_decode_tok_s": 98.0,
+            "baseline_vram_mib": 18432.0,
+            "post_vram_mib": 18432.0,
+            "vram_leak_mb": 0.0,
+            "live_graph_inst_count": 0,
+            "decode_graph": "ON(replays=32)",
+            "perf_warns": [],
+        }
+        self.assertEqual(gate.evaluate_case_floors("M6_1m_grow_shrink_direct_recovery", good_m6), [])
+        for field, bad_val, needle in (
+            ("near_1m_http_200", False, "HTTP 200"),
+            ("post_live_slots", 220, "live_slots"),
+            ("post_direct_experts", 120, "direct_experts"),
+            ("post_decode_tok_s", 95.0, "post_decode_tok_s"),
+            ("vram_leak_mb", 8.0, "vram_leak_mb"),
+            ("live_graph_inst_count", 2, "live_graph_inst_count"),
+        ):
+            with self.subTest(m6=field):
+                bad = dict(good_m6)
+                bad[field] = bad_val
+                fails = gate.evaluate_case_floors("M6_1m_grow_shrink_direct_recovery", bad)
+                self.assertTrue(any(needle in f for f in fails), f"{field}: {fails}")
+
+        # M7_mixed_soak_vision_abort_diskfull GREEN & RED checks + _run_case wiring
+        good_m7 = {
+            "soak": {"passed": True, "failures": []},
+            "admin_control_cycles": 10,
+            "disk_tmp_files_remaining": 0,
+            "vram_leak_mb": 0.0,
+            "fd_leak": 0,
+            "orphans": 0,
+            "decode_graph": "ON(soak)",
+            "perf_warns": [],
+        }
+        self.assertEqual(gate.evaluate_case_floors("M7_mixed_soak_vision_abort_diskfull", good_m7), [])
+        self.assertTrue(any("disk_tmp_files_remaining" in f for f in gate.evaluate_case_floors("M7_mixed_soak_vision_abort_diskfull", {**good_m7, "disk_tmp_files_remaining": 1})))
+        self.assertTrue(any("admin_control_cycles" in f for f in gate.evaluate_case_floors("M7_mixed_soak_vision_abort_diskfull", {**good_m7, "admin_control_cycles": 0})))
+
+        import soak_test
+
+        seen_m7_args: list[str] = []
+
+        @contextlib.contextmanager
+        def fake_m7_server(_bin: Path, _model: Path, extra: list[str], _port: int, *, pid_out=None):
+            seen_m7_args.extend(extra)
+            if pid_out is not None:
+                pid_out.append(5555)
+            yield "http://127.0.0.1:19980", Path("/dev/null")
+
+        with (
+            mock.patch.object(gate, "managed_server", fake_m7_server),
+            mock.patch.object(gate.profile_mem, "discover_tree", return_value=(set(), {})),
+            mock.patch.object(
+                soak_test,
+                "run_soak",
+                return_value={
+                    "passed": True,
+                    "failures": [],
+                    "admin_control_cycles": 10,
+                    "disk_tmp_files_remaining": 0,
+                    "vram_delta_mib": 0.0,
+                    "fd_delta": 0,
+                    "decode_graph_off_count": 0,
+                    "forbidden_warns": [],
+                },
+            ) as m7_soak_mock,
+        ):
+            m7_res = gate._run_case(
+                by_id["M7_mixed_soak_vision_abort_diskfull"],
+                seppia_bin=Path("seppia"),
+                manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                port=19980,
+                with_nsys=False,
+                with_truetok=False,
+            )
+        self.assertIn("--admin-port", seen_m7_args)
+        self.assertIn("--kv-disk", seen_m7_args)
+        self.assertNotIn("--kv-disk-dir", seen_m7_args)
+        self.assertEqual(seen_m7_args[seen_m7_args.index("--admin-port") + 1], "19981")
+        self.assertEqual(m7_soak_mock.call_args.kwargs["admin_url"], "http://127.0.0.1:19981")
+        self.assertTrue(m7_soak_mock.call_args.kwargs["exercise_admin_controls"])
+        self.assertIsNotNone(m7_soak_mock.call_args.kwargs["vision_fixture"])
+        self.assertEqual(gate.evaluate_case_floors("M7_mixed_soak_vision_abort_diskfull", m7_res), [])
+
+        # M8_wddm_wsl2_native_parity GREEN & RED checks
+        good_m8 = {
+            "is_wddm": True,
+            "vmm_ram_parking": False,
+            "host_pin_limit_bytes": 14 * gib,
+            "host_ram_total_bytes": 32 * gib,
+            "os_reserve_bytes": 2 * gib,
+            "dedicated_vram_used_bytes": 20 * gib,
+            "physical_vram_bytes": 24 * gib,
+            "tdr_or_304_crashes": 0,
+            "decode_graph": "ON(replays=10)",
+            "perf_warns": [],
+        }
+        self.assertEqual(gate.evaluate_case_floors("M8_wddm_wsl2_native_parity", good_m8), [])
+        for field, bad_val, needle in (
+            ("is_wddm", False, "is_wddm"),
+            ("vmm_ram_parking", True, "vmm_ram_parking"),
+            ("host_pin_limit_bytes", 15 * gib, "host_pin_limit_bytes"),
+            ("dedicated_vram_used_bytes", 25 * gib, "dedicated_vram_used_bytes"),
+            ("tdr_or_304_crashes", 1, "tdr_or_304_crashes"),
+        ):
+            with self.subTest(m8=field):
+                bad = dict(good_m8)
+                bad[field] = bad_val
+                fails = gate.evaluate_case_floors("M8_wddm_wsl2_native_parity", bad)
+                self.assertTrue(any(needle in f for f in fails), f"{field}: {fails}")
+
+        # M9_multigpu_isolation GREEN & RED checks
+        good_m9 = {
+            "soak_gpu0": {"passed": True, "failures": []},
+            "soak_gpu1": {"passed": True, "failures": []},
+            "cross_gpu_exhausted_count": 0,
+            "bit_exact_parity": True,
+            "decode_graph": "ON(soak)",
+            "perf_warns": [],
+        }
+        self.assertEqual(gate.evaluate_case_floors("M9_multigpu_isolation", good_m9), [])
+        self.assertTrue(any("cross_gpu_exhausted_count" in f for f in gate.evaluate_case_floors("M9_multigpu_isolation", {**good_m9, "cross_gpu_exhausted_count": 1})))
+        self.assertTrue(any("bit_exact_parity" in f for f in gate.evaluate_case_floors("M9_multigpu_isolation", {**good_m9, "bit_exact_parity": False})))
+        self.assertTrue(any("soak_gpu1" in f for f in gate.evaluate_case_floors("M9_multigpu_isolation", {**good_m9, "soak_gpu1": {"passed": False, "failures": ["vram leak"]}})))
+
+    def test_v086_bug1_m8_fail_closed_missing_fields_small_host_and_tdr_scan(self) -> None:
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        gib = 1024 ** 3
+
+        # Pin cap math consistent on < 12 GiB hosts (8 GiB -> 2 GiB, 10 GiB -> 3 GiB, never clamped up to 4 GiB)
+        self.assertEqual(gate.compute_wddm_pin_cap_bytes(8 * gib, 2 * gib), 2 * gib)
+        self.assertEqual(gate.compute_wddm_pin_cap_bytes(10 * gib, 2 * gib), 3 * gib)
+        self.assertEqual(gate.compute_wddm_pin_cap_bytes(32 * gib, 2 * gib), 14 * gib)
+        self.assertEqual(gate.compute_wddm_pin_cap_bytes(4 * gib, 2 * gib), 0)
+
+        # TDR / 304 / 702 crash scanner: missing log fails closed; clean log with 304/702 tokens == 0; crash markers > 0
+        with tempfile.TemporaryDirectory(prefix="seppia_m8_tdr_") as td:
+            tmp = Path(td)
+            with self.assertRaisesRegex(RuntimeError, "missing or unreadable"):
+                gate.count_tdr_or_304_crashes(tmp / "nonexistent.log")
+            clean_log = tmp / "clean.log"
+            clean_log.write_text(
+                "[seppia:perf] decode_graph=ON(replays=304) reused=702 prefilled=304 current=702\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(gate.count_tdr_or_304_crashes(clean_log), 0)
+
+            for marker in (
+                "CUDA error 304: operating system call failed",
+                "cuMemMap failed with status 304",
+                "CUDA error 702: launch timeout",
+                "cudaErrorOperatingSystem during allocation",
+                "cudaErrorLaunchTimeout on decode kernel",
+                "Windows WDDM TDR reset detected",
+            ):
+                bad_log = tmp / "bad.log"
+                bad_log.write_text(marker + "\n", encoding="utf-8")
+                with self.subTest(marker=marker):
+                    self.assertEqual(gate.count_tdr_or_304_crashes(bad_log), 1)
+
+        # _run_case M8: missing plan_doc fields fail closed; < 12 GiB host passes exact cap; TDR in log recorded
+        with tempfile.TemporaryDirectory(prefix="seppia_m8_run_") as td:
+            log = Path(td) / "m8.log"
+            log.write_text("[seppia:perf] decode_graph=ON(replays=8)\n", encoding="utf-8")
+            seen_env: dict[str, str] = {}
+
+            @contextlib.contextmanager
+            def fake_m8_server(_bin: Path, _model: Path, _extra: list[str], _port: int, *, env=None):
+                seen_env.clear()
+                if env:
+                    seen_env.update(env)
+                yield "http://127.0.0.1:19975", log
+
+            stats_ok = {
+                "gpu": {"vram_total_bytes": 24 * gib, "vram_used_bytes": 18 * gib},
+                "perf_gates": {"decode_graph": "ON(replays=8)", "fallback_notes": []},
+            }
+            probe_ok = {"fitted_ctx_tokens": 65536, "decode_graph": "ON(replays=8)", "perf_warns": []}
+
+            # RED: empty plan_doc (missing is_wddm, vmm_ram_parking, host_pin_limit_bytes) must raise RuntimeError
+            for missing_field in ("is_wddm", "vmm_ram_parking", "host_pin_limit_bytes"):
+                partial_plan = {
+                    "is_wddm": True,
+                    "vmm_ram_parking": False,
+                    "host_pin_limit_bytes": 2 * gib,
+                }
+                del partial_plan[missing_field]
+                with (
+                    self.subTest(missing=missing_field),
+                    mock.patch.object(gate, "collect_hardware_metadata", return_value={"host_ram_gib": 8.0, "vram_gib": 24.0}),
+                    mock.patch.object(gate.platform, "system", return_value="Linux"),
+                    mock.patch.object(gate.platform, "release", return_value="6.8.0"),
+                    mock.patch.object(gate.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(partial_plan), stderr="")),
+                    mock.patch.object(gate, "managed_server", fake_m8_server),
+                    mock.patch.object(gate, "_http_json", return_value=stats_ok),
+                    mock.patch.object(gate.memory_growth, "exercise_auto_max_ctx", return_value=probe_ok),
+                    self.assertRaisesRegex(RuntimeError, missing_field),
+                ):
+                    gate._run_case(
+                        by_id["M8_wddm_wsl2_native_parity"],
+                        seppia_bin=Path("seppia"),
+                        manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                        port=19975,
+                        with_nsys=False,
+                        with_truetok=False,
+                    )
+
+            # GREEN on 8 GiB (< 12 GiB) host: SEPPIA_HOST_PIN_LIMIT_MB == 2048, passes evaluate_case_floors
+            full_plan_8g = {"is_wddm": True, "vmm_ram_parking": False, "host_pin_limit_bytes": 2 * gib}
+            with (
+                mock.patch.object(gate, "collect_hardware_metadata", return_value={"host_ram_gib": 8.0, "vram_gib": 24.0}),
+                mock.patch.object(gate.platform, "system", return_value="Linux"),
+                mock.patch.object(gate.platform, "release", return_value="6.8.0"),
+                mock.patch.object(gate.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(full_plan_8g), stderr="")),
+                mock.patch.object(gate, "managed_server", fake_m8_server),
+                mock.patch.object(gate, "_http_json", return_value=stats_ok),
+                mock.patch.object(gate.memory_growth, "exercise_auto_max_ctx", return_value=probe_ok),
+            ):
+                m8_res = gate._run_case(
+                    by_id["M8_wddm_wsl2_native_parity"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19975,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertEqual(seen_env.get("SEPPIA_HOST_PIN_LIMIT_MB"), "2048")
+            self.assertEqual(m8_res["tdr_or_304_crashes"], 0)
+            self.assertEqual(gate.evaluate_case_floors("M8_wddm_wsl2_native_parity", m8_res), [])
+
+            # RED: real TDR / 304 crash line in server log is counted and fails floor check
+            log.write_text("[seppia:perf] decode_graph=ON(replays=8)\ncudaErrorOperatingSystem (304)\n", encoding="utf-8")
+            with (
+                mock.patch.object(gate, "collect_hardware_metadata", return_value={"host_ram_gib": 8.0, "vram_gib": 24.0}),
+                mock.patch.object(gate.platform, "system", return_value="Linux"),
+                mock.patch.object(gate.platform, "release", return_value="6.8.0"),
+                mock.patch.object(gate.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=json.dumps(full_plan_8g), stderr="")),
+                mock.patch.object(gate, "managed_server", fake_m8_server),
+                mock.patch.object(gate, "_http_json", return_value=stats_ok),
+                mock.patch.object(gate.memory_growth, "exercise_auto_max_ctx", return_value=probe_ok),
+            ):
+                m8_tdr = gate._run_case(
+                    by_id["M8_wddm_wsl2_native_parity"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19975,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertEqual(m8_tdr["tdr_or_304_crashes"], 1)
+            self.assertTrue(any("tdr_or_304_crashes" in f for f in gate.evaluate_case_floors("M8_wddm_wsl2_native_parity", m8_tdr)))
+
+    def test_v086_bug2_m6_vram_zero_direct_experts_1m_floor_and_graph_inst(self) -> None:
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        good_m6 = {
+            "near_1m_http_200": True,
+            "fitted_ctx_tokens": 1_048_576,
+            "baseline_live_slots": 240,
+            "post_live_slots": 240,
+            "baseline_direct_experts": 128,
+            "post_direct_experts": 128,
+            "baseline_decode_tok_s": 100.0,
+            "post_decode_tok_s": 98.0,
+            "baseline_vram_mib": 18432.0,
+            "post_vram_mib": 18432.0,
+            "vram_leak_mb": 0.0,
+            "live_graph_inst_count": 0,
+            "decode_graph": "ON(replays=32)",
+            "perf_warns": [],
+        }
+        # Floor checks: 0 live_slots, 0 direct_experts, sub-1M fitted_ctx, 0 VRAM, unmeasured graph_inst all FAIL
+        for field, bad_val, needle in (
+            ("baseline_live_slots", 0, "invalid live_slots"),
+            ("baseline_direct_experts", 0, "invalid direct_experts"),
+            ("fitted_ctx_tokens", 65536, "near-1M floor"),
+            ("baseline_vram_mib", 0.0, "invalid VRAM"),
+            ("post_vram_mib", 0.0, "invalid VRAM"),
+            ("live_graph_inst_count", None, "missing required metrics"),
+        ):
+            with self.subTest(m6_floor=field):
+                bad = dict(good_m6)
+                bad[field] = bad_val
+                if field == "baseline_live_slots":
+                    bad["post_live_slots"] = 0
+                if field == "baseline_direct_experts":
+                    bad["post_direct_experts"] = 0
+                fails = gate.evaluate_case_floors("M6_1m_grow_shrink_direct_recovery", bad)
+                self.assertTrue(any(needle in f for f in fails), f"{field}: {fails}")
+
+        # _run_case M6 wiring: fail closed on 0 VRAM, missing direct_experts, unmeasured live_graph_inst; detect real log hit
+        with tempfile.TemporaryDirectory(prefix="seppia_m6_run_") as td:
+            log = Path(td) / "m6.log"
+            base_line = (
+                "[seppia:perf] decode_graph=ON(replays=16) spec_graph=N/A kv_format=seal2 "
+                "reuse=none reused=0 prefilled=32 generated=64 accept=N/A "
+                "prefill=0.010s decode=0.500s ttft=0.010s total=0.510s\n"
+            )
+
+            def run_m6(
+                *,
+                vram_samples: list[float],
+                base_stats: dict[str, Any],
+                post_stats: dict[str, Any],
+                extra_post_log: str = "",
+                fitted_ctx: int = 1_048_576,
+            ) -> dict[str, Any]:
+                log.write_text(base_line, encoding="utf-8")
+                v_iter = iter(vram_samples)
+                s_iter = iter([base_stats, post_stats])
+
+                class FakeGpuMon:
+                    def __init__(self, _idx: Any) -> None:
+                        pass
+
+                    def sample(self) -> tuple[float, dict[int, float]]:
+                        val = next(v_iter)
+                        return val, {7001: val}
+
+                    def close(self) -> None:
+                        return
+
+                @contextlib.contextmanager
+                def fake_srv(_bin: Path, _model: Path, _extra: list[str], _port: int, **kw: Any):
+                    if kw.get("pid_out") is not None:
+                        kw["pid_out"].append(7001)
+                    yield "http://127.0.0.1:19974", log
+
+                def fake_chat(_url: str, _prompt: str, **_kw: Any) -> str:
+                    with log.open("a", encoding="utf-8") as fh:
+                        fh.write(base_line + extra_post_log)
+                    return "ok"
+
+                with (
+                    mock.patch.object(gate.profile_mem, "GpuMonitor", FakeGpuMon),
+                    mock.patch.object(gate, "managed_server", fake_srv),
+                    mock.patch.object(gate, "_chat_completion", side_effect=fake_chat),
+                    mock.patch.object(gate, "_http_json", side_effect=lambda *_a, **_kw: next(s_iter)),
+                    mock.patch.object(
+                        gate.memory_growth,
+                        "exercise_auto_max_ctx",
+                        return_value={"fitted_ctx_tokens": fitted_ctx, "rejected_exact_max_tokens": True},
+                    ),
+                ):
+                    return gate._run_case(
+                        by_id["M6_1m_grow_shrink_direct_recovery"],
+                        seppia_bin=Path("seppia"),
+                        manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                        port=19974,
+                        with_nsys=False,
+                        with_truetok=False,
+                    )
+
+            stats_full = {
+                "moe_cache": {"live_slots": 240, "direct_experts": 128},
+                "spill": {"min_layer_live_slots": 240},
+                "perf_gates": {"decode_graph": "ON(replays=16)", "live_graph_inst_count": 0, "fallback_notes": []},
+            }
+
+            # RED: 0.0 -> 0.0 VRAM must fail closed (never 0.0 - 0.0 = 0.0)
+            with self.assertRaisesRegex(RuntimeError, "VRAM measurement failed closed"):
+                run_m6(vram_samples=[0.0, 0.0], base_stats=stats_full, post_stats=stats_full)
+
+            # RED: missing direct_experts must fail closed (never alias live_slots)
+            stats_no_direct = copy.deepcopy(stats_full)
+            del stats_no_direct["moe_cache"]["direct_experts"]
+            with self.assertRaisesRegex(RuntimeError, "direct_experts"):
+                run_m6(vram_samples=[18000.0, 18000.0], base_stats=stats_no_direct, post_stats=stats_no_direct)
+
+            # RED: unmeasured live_graph_inst_count must fail closed
+            stats_no_lgi = copy.deepcopy(stats_full)
+            del stats_no_lgi["perf_gates"]["live_graph_inst_count"]
+            with self.assertRaisesRegex(RuntimeError, "live_graph_inst_count unmeasured"):
+                run_m6(vram_samples=[18000.0, 18000.0], base_stats=stats_no_lgi, post_stats=stats_no_lgi)
+
+            # RED: cudaGraphInstantiate marker in post-baseline log is detected and fails floor
+            m6_rebuild = run_m6(
+                vram_samples=[18000.0, 18000.0],
+                base_stats=stats_full,
+                post_stats=stats_full,
+                extra_post_log="WARN: cudaGraphInstantiate triggered after VMM shrink\n",
+            )
+            self.assertGreater(m6_rebuild["live_graph_inst_count"], 0)
+            self.assertTrue(any("live_graph_inst_count" in f for f in gate.evaluate_case_floors("M6_1m_grow_shrink_direct_recovery", m6_rebuild)))
+
+            # GREEN: real VRAM, real direct_experts, >= 900K ctx, measured 0 graph inst
+            m6_ok = run_m6(vram_samples=[18000.0, 18000.0], base_stats=stats_full, post_stats=stats_full)
+            self.assertEqual(gate.evaluate_case_floors("M6_1m_grow_shrink_direct_recovery", m6_ok), [])
+
+    def test_v086_bug3_bug7_bug8_m9_gpu_index_required_keys_m5_dups_m7_orphans_hwm_and_zero_cases(self) -> None:
+        by_id = {s["id"]: s for s in gate.CASE_SPECS}
+        gib = 1024 ** 3
+
+        # CUT 1: single source of truth FORBIDDEN_ALWAYS_WARN_TAGS
+        self.assertIs(gate.FORBIDDEN_ALWAYS_WARN_TAGS, gate.memory_growth.FORBIDDEN_ALWAYS_WARN_TAGS)
+
+        # BUG 7a: Empty dict {} AND partial dict {"perf_warns": []} fail closed for ALL of M1, M4, M5, M6, M7, M8, M9
+        for cid in (
+            "M1_auto_ctx_near_max_admit",
+            "M4_soak_smoke",
+            "M5_vram_budget_ladder",
+            "M6_1m_grow_shrink_direct_recovery",
+            "M7_mixed_soak_vision_abort_diskfull",
+            "M8_wddm_wsl2_native_parity",
+            "M9_multigpu_isolation",
+        ):
+            with self.subTest(empty_case=cid):
+                empty_fails = gate.evaluate_case_floors(cid, {})
+                self.assertTrue(len(empty_fails) > 0, f"{cid}: empty dict must fail closed")
+                partial_fails = gate.evaluate_case_floors(cid, {"perf_warns": []})
+                self.assertTrue(
+                    any("missing required metrics" in f for f in partial_fails),
+                    f"{cid}: {partial_fails}",
+                )
+
+        # BUG 7b: M5 fails closed on duplicate or non-strictly-increasing budget_gb
+        rung_a = {
+            "budget_gb": 18.0, "budget_bytes": 18 * gib, "nvml_process_vram_bytes": 17 * gib,
+            "fitted_ctx_tokens": 32768, "live_moe_slots": 160, "decode_tok_s": 100.0,
+            "max_batch_slots": 2, "floor_collapsed": False, "perf_warns": [],
+        }
+        rung_b = {
+            "budget_gb": 22.0, "budget_bytes": 22 * gib, "nvml_process_vram_bytes": 21 * gib,
+            "fitted_ctx_tokens": 65536, "live_moe_slots": 220, "decode_tok_s": 110.0,
+            "max_batch_slots": 3, "floor_collapsed": False, "perf_warns": [],
+        }
+        dup_fails = gate.evaluate_vram_budget_ladder("M5_vram_budget_ladder", [rung_a, copy.deepcopy(rung_a), rung_b])
+        self.assertTrue(any("duplicate or non-strictly-increasing" in f for f in dup_fails), dup_fails)
+        rev_fails = gate.evaluate_vram_budget_ladder("M5_vram_budget_ladder", [rung_b, rung_a])
+        self.assertTrue(any("duplicate or non-strictly-increasing" in f for f in rev_fails), rev_fails)
+
+        # BUG 7c: M7 fails closed on missing vision fixture & records real orphan count
+        with (
+            tempfile.TemporaryDirectory(prefix="seppia_m7_nofix_") as td,
+            mock.patch.object(gate, "ROOT", Path(td)),
+            self.assertRaisesRegex(RuntimeError, "vision fixture not found"),
+        ):
+            gate._run_case(
+                by_id["M7_mixed_soak_vision_abort_diskfull"],
+                seppia_bin=Path("seppia"),
+                manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                port=19973,
+                with_nsys=False,
+                with_truetok=False,
+            )
+
+        @contextlib.contextmanager
+        def fake_m7_srv(_bin: Path, _model: Path, _extra: list[str], _port: int, *, pid_out=None):
+            if pid_out is not None:
+                pid_out.append(6666)
+            yield "http://127.0.0.1:19973", Path("/dev/null")
+
+        with (
+            mock.patch.object(gate, "managed_server", fake_m7_srv),
+            mock.patch.object(
+                gate.profile_mem,
+                "discover_tree",
+                side_effect=[({6666, 6667}, {}), ({6666, 6667}, {}), ({6667}, {})],
+            ),
+            mock.patch.object(
+                gate.soak_test,
+                "run_soak",
+                return_value={
+                    "passed": True, "failures": [], "admin_control_cycles": 10,
+                    "disk_tmp_files_remaining": 0, "vram_delta_mib": 0.0, "fd_delta": 0,
+                    "decode_graph_off_count": 0, "forbidden_warns": [],
+                },
+            ),
+        ):
+            m7_orph = gate._run_case(
+                by_id["M7_mixed_soak_vision_abort_diskfull"],
+                seppia_bin=Path("seppia"),
+                manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                port=19973,
+                with_nsys=False,
+                with_truetok=False,
+            )
+        self.assertEqual(m7_orph["orphans"], 1)
+        self.assertTrue(any("orphans=1" in f for f in gate.evaluate_case_floors("M7_mixed_soak_vision_abort_diskfull", m7_orph)))
+
+        # BUG 3: M9 passes gpu_index=0 and gpu_index=1 to soak_test.run_soak
+        with tempfile.TemporaryDirectory(prefix="seppia_m9_gpu_") as td:
+            log0 = Path(td) / "g0.log"
+            log1 = Path(td) / "g1.log"
+            log0.write_text("ok\n", encoding="utf-8")
+            log1.write_text("ok\n", encoding="utf-8")
+            seen_m9_gpu_indices: list[int | None] = []
+
+            @contextlib.contextmanager
+            def fake_m9_srv(_bin: Path, _model: Path, extra: list[str], port: int, *, pid_out=None):
+                dev = extra[extra.index("--device") + 1]
+                if pid_out is not None:
+                    pid_out.append(8000 + int(dev))
+                yield f"http://127.0.0.1:{port}", (log0 if dev == "0" else log1)
+
+            def fake_m9_soak(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+                seen_m9_gpu_indices.append(kwargs.get("gpu_index"))
+                return {"passed": True, "failures": [], "decode_graph_off_count": 0, "forbidden_warns": []}
+
+            with (
+                mock.patch.object(gate, "managed_server", fake_m9_srv),
+                mock.patch.object(gate.soak_test, "run_soak", side_effect=fake_m9_soak),
+                mock.patch.object(gate, "_chat_completion", return_value="1147"),
+            ):
+                m9_res = gate._run_case(
+                    by_id["M9_multigpu_isolation"],
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19970,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertEqual(sorted(seen_m9_gpu_indices), [0, 1])
+            self.assertEqual(gate.evaluate_case_floors("M9_multigpu_isolation", m9_res), [])
+
+        # BUG 8a: compare_against_baselines fails closed on 0 overlapping cases when hwm_active (even if prev_doc is None)
+        hwm_only = {
+            "tag": "v0.8.0",
+            "cases": {"A1_kv_8bit_reuse": {"decode_tok_s": 200.0}},
+            "hwm_tags": {"A1_kv_8bit_reuse": {"decode_tok_s": "v0.8.0"}},
+        }
+        zero_ov_fails = gate.compare_against_baselines(
+            {"A3_kv_seal2_1m": {"decode_tok_s": 180.0}}, None, hwm_only
+        )
+        self.assertTrue(any("0 overlapping" in f for f in zero_ov_fails), zero_ov_fails)
+
+        # BUG 8b & 8c: --compare-baseline still runs HWM discovery in --tier quick; explicit --cases with 0 executed fails closed
+        with tempfile.TemporaryDirectory(prefix="seppia_bug8_") as td:
+            tmp = Path(td)
+            bdir = tmp / "ledger"
+            bdir.mkdir()
+            cid = "A1_kv_8bit_reuse"
+            for name, tag, dec in (
+                ("v0.8.0_release_gate_rtx4090_a.json", "v0.8.0", 200.0),
+                ("v0.8.5_release_gate_rtx4090_b.json", "v0.8.5", 191.0),
+            ):
+                doc = copy.deepcopy(SAMPLE_BASELINE)
+                doc["tag"] = tag
+                doc["hardware"] = {"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89", "vram_gib": 24.0}
+                doc["cases"] = {cid: dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=dec)}
+                (bdir / name).write_text(json.dumps(doc), encoding="utf-8")
+
+            fake_bin = tmp / "seppia"
+            fake_bin.write_bytes(b"#!/bin/sh\n")
+            fake_model = tmp / "qwen4.gguf"
+            fake_model.write_bytes(b"GGUF")
+            fake_df = tmp / "dflash2"
+            fake_df.mkdir()
+            manifest_path = tmp / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({"qwen4_iq4xs": str(fake_model), "qwen4_dflash2": str(fake_df)}),
+                encoding="utf-8",
+            )
+
+            with (
+                mock.patch.object(
+                    gate,
+                    "collect_hardware_metadata",
+                    return_value={"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89", "vram_gib": 24.0, "gpu_count": 1},
+                ),
+                mock.patch.object(
+                    gate,
+                    "_run_case",
+                    return_value=dict(SAMPLE_BASELINE["cases"][cid], decode_tok_s=186.0),
+                ),
+            ):
+                # 186.0 passes PREV (191.0 * 0.97 = 185.27), but MUST FAIL HWM (200.0 * 0.95 = 190.0) even with --compare-baseline!
+                rc_cmp_hwm = gate.main([
+                    "--bin", str(fake_bin),
+                    "--manifest", str(manifest_path),
+                    "--tier", "quick",
+                    "--cases", cid,
+                    "--tag", "v0.8.6",
+                    "--compare-baseline", str(bdir / "v0.8.5_release_gate_rtx4090_b.json"),
+                ])
+                self.assertEqual(rc_cmp_hwm, 1)
+
+                # Explicit --cases M9_multigpu_isolation on a 1-GPU host executes 0 cases -> MUST fail closed (rc=1)
+                empty_bdir = tmp / "empty_ledger"
+                empty_bdir.mkdir()
+                rc_zero_exec = gate.main([
+                    "--bin", str(fake_bin),
+                    "--manifest", str(manifest_path),
+                    "--tier", "release",
+                    "--cases", "M9_multigpu_isolation",
+                    "--baseline-dir", str(empty_bdir),
+                    "--allow-no-baseline",
+                ])
+                self.assertEqual(rc_zero_exec, 1)
 
 
 if __name__ == "__main__":

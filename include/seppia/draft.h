@@ -108,7 +108,7 @@ struct ObserveSlot {
 static_assert(std::is_trivially_copyable_v<ObserveSlot>);
 static_assert(!std::is_polymorphic_v<ObserveSlot>);
 
-inline constexpr int k_max_handle_slots = 16;
+inline constexpr int k_max_handle_slots = 64;
 
 struct BatchProposeHandle {
     int32_t slot_count = 0;
@@ -120,9 +120,29 @@ struct BatchProposeHandle {
     const void* slot_trees_dev = nullptr;
     int32_t draft_stride_tokens = 0;
     std::array<int8_t, k_max_handle_slots> request_to_batch_idx{};
+    std::array<int8_t, k_max_handle_slots> draft_counts{};
+    bool has_slot_draft_counts = false;
 };
 static_assert(std::is_trivially_copyable_v<BatchProposeHandle>);
 static_assert(!std::is_polymorphic_v<BatchProposeHandle>);
+
+struct Placement {
+    weights::DenseFormat format = weights::DenseFormat::bf16;
+    weights::DenseFormat codebook_format = weights::DenseFormat::bf16;
+    bool host_codebooks = false;
+    int compact_tier = -1;
+    int full_ring_cap = 0;
+    std::size_t device_bytes = 0;
+    std::size_t load_peak_bytes = 0;
+    std::size_t pinned_host_bytes = 0;
+    std::size_t neural_slot_bytes = 0;
+    int max_neural_slots = 0;
+    uint64_t source_id = 0;
+
+    constexpr bool operator==(const Placement&) const noexcept = default;
+};
+static_assert(std::is_trivially_copyable_v<Placement>);
+static_assert(!std::is_polymorphic_v<Placement>);
 
 struct Settings {
     float min_confidence = 0.8f;
@@ -143,6 +163,8 @@ struct Settings {
     int max_active_experts = 0;
     std::optional<std::filesystem::path> expert_profile_path;
     std::size_t vram_reserve_bytes = 0;
+    std::optional<Placement> placement;
+    int vocab_override = 0;
 };
 
 struct TreeDraftMeta {
@@ -346,6 +368,7 @@ class Drafter {
     }
     virtual bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) = 0;
 
+    virtual bool can_sleep_to_ram() const noexcept { return false; }
     virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
     virtual bool wake_from_ram() { return false; }
     virtual void clear_caches() {}

@@ -1,14 +1,19 @@
 #include "models/inkling2/probe.h"
+#include "models/inkling2/vision_layout.h"
 
+#include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/inkling2/arch.h"
+#include "models/inkling2/load_host.h"
 #include "models/inkling2/names.h"
 #include "models/inkling2/prompt.h"
 
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -27,6 +32,11 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     cfg.loop_start = json_int(view.text, "loop_start", cfg.loop_start);
     cfg.loop_end = json_int(view.text, "loop_end", cfg.loop_end);
     cfg.loop_passes = json_int(view.text, "loop_passes", cfg.loop_passes);
+    if (cfg.vocab_size > k_vocab_unpadded) {
+        cfg.vocab_padded = cfg.vocab_size;
+        cfg.vocab_size = k_vocab_unpadded;
+    }
+    cfg.has_mtp = false;
 }
 
 void require_gguf_eq(std::string_view key, int got, int expected) {
@@ -167,18 +177,136 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     cfg.full_visits = k_full_visits;
     cfg.sliding_visits = k_sliding_visits;
     cfg.rope_kind = RopeKind::alibi_rel;
+    cfg.has_mtp = false;
+}
+
+constexpr std::array<std::string_view, 1> k_inkling2_embed_stems = {"model.llm.embed"};
+constexpr std::array<std::string_view, 1> k_inkling2_head_stems = {"model.llm.unembed"};
+constexpr std::array<std::string_view, 1> k_inkling2_drafter_prefixes = {"dspark."};
+constexpr std::array<std::string_view, 1> k_inkling2_layer_prefixes = {"model.llm.layers."};
+
+draft::Kind sidecar_drafter(const checkpoint::Bundle& bundle) {
+    const auto* gate = bundle.find("layers.0.mlp.gate_proj.weight");
+    if (!gate || gate->shape.size() != 2 || !bundle.contains("fuse_weight")) return draft::Kind::none;
+    const auto cols = gate->shape[gate->source_container == weights::Container::gguf ? 0 : 1];
+    return cols == k_hidden ? draft::Kind::dspark : draft::Kind::none;
+}
+
+constexpr TensorNamingSchema k_inkling2_schema{
+    .embed_stems = k_inkling2_embed_stems,
+    .head_stems = k_inkling2_head_stems,
+    .drafter_prefixes = k_inkling2_drafter_prefixes,
+    .layer_prefixes = k_inkling2_layer_prefixes,
+    .sidecar_drafter = sidecar_drafter,
+};
+
+draft::Kind drafter_for_path(const std::filesystem::path& path) {
+    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
+    if (path.empty()) return draft::Kind::none;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) return draft::Kind::none;
+    try {
+        return sidecar_drafter(checkpoint::Bundle(path));
+    } catch (...) {
+        return draft::Kind::none;
+    }
 }
 
 gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
-    const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
+    FootprintProbeInput eff = in;
+    if (eff.config.hidden == 0) eff.config = default_config();
+    const ModelConfig& cfg = eff.config;
+    auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
+                     const checkpoint::Bundle&) {
+        if (tensor.role == DenseRole::head && tensor.weight.rows >= k_vocab_unpadded &&
+            tensor.weight.cols == input.config.hidden) {
+            tensor.weight.rows = k_logits_stride;
+            if (!tensor.floating() && tensor.src.storage != weights::Storage::nvfp4_ggml) {
+                const auto bytes = weights::storage_bytes(tensor.src.storage, tensor.weight.cols,
+                                                          k_logits_stride);
+                SEPPIA_CHECK(bytes.has_value(), "inkling2 probe: invalid unembed stride");
+                return model::DensePlanes{*bytes};
+            }
+        }
+        if (!tensor.floating() || tensor.role == DenseRole::embed) return tensor.encoded();
+        auto fmt = input.profile.precision.dense;
+        if (tensor.role == DenseRole::head && fmt == weights::DenseFormat::mxfp8) {
+            fmt = weights::DenseFormat::fp8;
+        }
+        return tensor.row_quant(fmt);
+    };
+    const auto adapters = [&](const checkpoint::Bundle& bundle) {
+        const auto& embed = require_tensor(bundle, model::TensorRole::embed);
+        return open_adapters(bundle, embedding_shape(embed).rows, eff.loras);
+    };
     gpu::ModelFootprint fp =
-        probe_standard_footprint(in.model_path, cfg, in.profile, in.loras, in.vision_path,
-                                 in.ple_path, in.drafter_path, in.has_drafter,
-                                 in.use_pruned_unembed);
+        probe_standard_footprint(eff, k_inkling2_schema, nullptr, select, {}, adapters);
     fp.supports_nvme_experts = false;
-    fill_gqa_kv_footprints(cfg, fp, kv::Format::k8v4, true);
+    for (auto& layer : fp.moe_layers) layer.resident_only = true;
+    fp.default_kv_format = kv::Format::k8v4;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto format = static_cast<kv::Format>(i);
+        fp.kv_fallback[i] = fp.default_kv_format;
+        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+            k_page_tokens, k_full_visits, kv::k_bytes(format, k_page_tokens),
+            kv::v_bytes(format, k_page_tokens), kv::aux_bytes(format, k_page_tokens));
+    }
+
+    constexpr std::size_t k_align = 256;
+    const std::size_t ring_b =
+        static_cast<std::size_t>(k_sliding_visits) * k_window * k_kv_dim * sizeof(uint16_t);
+    const std::size_t pos_b = static_cast<std::size_t>(k_sliding_visits) * k_window * sizeof(int64_t);
+    const std::size_t conv_kv_b =
+        static_cast<std::size_t>(k_visits) * (k_conv_k - 1) * k_kv_dim * sizeof(float);
+    const std::size_t conv_h_b =
+        static_cast<std::size_t>(k_visits) * (k_conv_k - 1) * k_hidden * sizeof(float);
+    const kv::Format probe_kv_fmt = in.profile.precision.kv;
+    const std::size_t seal_b =
+        kv::is_sealed(probe_kv_fmt)
+            ? (math::align_up(static_cast<std::size_t>(k_full_visits) * kv::seal_sink_visit_bytes(cfg),
+                              k_align) *
+                   2u +
+               math::align_up(static_cast<std::size_t>(k_full_visits) * kv::seal_win_visit_bytes(cfg),
+                              k_align) *
+                   2u)
+            : std::size_t{0};
+    const std::size_t slot_state_bytes =
+        math::align_up(ring_b, k_align) * 2u + math::align_up(pos_b, k_align) +
+        math::align_up(conv_kv_b, k_align) * 2u + math::align_up(conv_h_b, k_align) * 2u + seal_b;
+    const std::size_t sampler_per_slot_bytes =
+        math::align_up(static_cast<std::size_t>(k_vocab_unpadded) * sizeof(uint32_t), k_align);
+
+    const std::size_t eff_chunk =
+        static_cast<std::size_t>(std::max(1, in.profile.prefill_chunk_tokens));
+    const std::size_t decode_out_bytes =
+        static_cast<std::size_t>(16u) * k_logits_stride * sizeof(float) +
+        static_cast<std::size_t>(16u) * k_num_taps * k_hidden * sizeof(uint16_t);
+    const std::size_t prefill_bytes =
+        eff_chunk * static_cast<std::size_t>(k_hidden) * 96u + decode_out_bytes;
+    const std::size_t min_prefill_bytes =
+        std::min<std::size_t>(eff_chunk, 256u) * static_cast<std::size_t>(k_hidden) * 96u +
+        decode_out_bytes;
+    const std::size_t q_dim =
+        static_cast<std::size_t>(std::max(1, cfg.q_heads)) * static_cast<std::size_t>(std::max(1, cfg.head_dim));
+    const std::size_t spec_stash_per_row =
+        static_cast<std::size_t>(k_full_visits + k_sliding_visits) * 2u * k_kv_dim * sizeof(uint16_t) +
+        static_cast<std::size_t>(k_visits) * 2u * k_kv_dim * sizeof(float) +
+        static_cast<std::size_t>(k_visits) * 2u * k_hidden * sizeof(uint16_t);
+    fp.prefill = gpu::WorkingSet{min_prefill_bytes, prefill_bytes};
+    fp.decode_scratch_bytes =
+        std::max<std::size_t>(fp.decode_scratch_bytes,
+                              static_cast<std::size_t>(k_visits) * (std::size_t{26} << 20));
+    fp.bytes_per_verify_row =
+        static_cast<std::size_t>(k_logits_stride) * sizeof(float) +
+        static_cast<std::size_t>(k_num_taps) * k_hidden * sizeof(uint16_t) +
+        spec_stash_per_row +
+        (static_cast<std::size_t>(k_hidden) * 20u + q_dim * 4u +
+         static_cast<std::size_t>(k_top_k) * static_cast<std::size_t>(k_inter) * 8u) *
+            sizeof(float);
+
     fp.has_slot_checkpoints = true;
-    fp.bytes_per_checkpoint = std::size_t{32} << 20;
+    fp.bytes_per_slot_state = slot_state_bytes + sampler_per_slot_bytes;
+    fp.bytes_per_checkpoint = slot_state_bytes;
     return fp;
 }
 
@@ -190,6 +318,20 @@ void validate_gguf_metadata(const gguf::File& file) {
     const std::string pfx = arch.empty() ? std::string() : arch + ".";
     parse_common_gguf(file, pfx, cfg);
     parse_gguf(file, pfx, cfg);
+}
+
+static vision_host::Layout probe_vision(const checkpoint::Bundle& bundle,
+                                        const FootprintProbeInput& in) {
+    if (in.config.hidden != k_hidden ||
+        !vision_host::find_first(bundle, {"model.visual.backbone.embeddings.patch_embedding.weight",
+                                          "v.patch_embd.weight"}) ||
+        !vision_host::has_projection(bundle, {"model.visual.proj_out.weight", "mm.proj_out.weight",
+                                              "mm.2.weight"}, k_hidden, kernels::vision::k_merged)) {
+        return {};
+    }
+    const auto fmt = in.profile.precision.vision;
+    return plan_vision_weights(fmt == gpu::VisionFormat::auto_pick ? gpu::VisionFormat::int8 : fmt)
+        .footprint();
 }
 
 const Family& family() noexcept {
@@ -204,13 +346,23 @@ const Family& family() noexcept {
         .probe_footprint = &probe_inkling2_footprint,
         .caps =
             FamilyCaps{
+                .has_runtime = true,
                 .default_drafter = draft::Kind::dspark,
-                .default_drafter_requires_mtp = false,
+                .default_drafter_requires_mtp = true,
+                .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = true,
                 .supports_vision_resident = true,
+                .supports_per_layer_policy = true,
+                .supports_embed_policy = true,
+                .supports_quant_override_dir = true,
                 .max_verify_nodes = 16,
+                .batch = {.max_slots = 64, .recommended_max_slots = 16,
+                          .checkpoint_slots = models::k_max_checkpoint_slots,
+                          .max_spec_verify_rows = models::k_max_spec_verify_rows},
             },
+        .drafter_for_path = &drafter_for_path,
+        .probe_vision = &probe_vision,
     };
     return k_family;
 }

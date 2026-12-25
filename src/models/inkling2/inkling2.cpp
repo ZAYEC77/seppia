@@ -5,6 +5,7 @@
 #include "core/check.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
+#include "models/common/vision_vram.h"
 #include "models/inkling2/dspark.h"
 #include "models/inkling2/internal.h"
 #include "models/inkling2/kernels/draft/draft.h"
@@ -57,18 +58,10 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     resolved_policy_ = weights_->resolved_policy;
     model_hash_ = weights_->model_hash;
 
-    if (cfg_.vision_mode != gpu::VisionMode::off) {
-        if (cfg_.vision_path.has_value()) {
-            vision_ = std::make_unique<VisionEncoder>(*cfg_.vision_path, cfg_.facts,
-                                                      cfg_.profile.precision.paths,
-                                                      cfg_.profile.precision.vision,
-                                                      stream_.get());
-        } else if (has_vision_weights(cfg_.model_path)) {
-            vision_ = std::make_unique<VisionEncoder>(cfg_.model_path, cfg_.facts,
-                                                      cfg_.profile.precision.paths,
-                                                      cfg_.profile.precision.vision,
-                                                      stream_.get());
-        }
+    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
+        vision_ = std::make_unique<VisionEncoder>(
+            *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
+            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
     }
 
     state_ = State::create(cfg_.cap_ctx_tokens, cfg_.profile.precision.kv, stream_.get());
@@ -96,24 +89,14 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         verify_widths_.assign(k_verify_widths.begin(), k_verify_widths.end());
     }
 
-    const gpu::Paths& paths = cfg_.profile.precision.paths;
-    auto& ps = perf::state();
-    ps.decode_graph.hit(cfg_.use_cuda_graphs, "disabled by config", false);
-    const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
-    ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
-        ps.prefill_gemm_pin.hit(true);
-    } else if (gpu::prefers_pinned_prefill_gemm(cfg_.facts)) {
-        ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
-    }
-    ps.sliding_l2_split.hit(false, "whole chunk", false);
     const bool has_s8tc_moe = std::any_of(
         weights_->layers.begin(), weights_->layers.end(), [](const Layer& lw) noexcept {
             return lw.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
                    lw.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
         });
-    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
-                   "bf16 dequant MMA", false);
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, cfg_.use_cuda_graphs, has_s8tc_moe,
+                    true);
+    perf::state().sliding_l2_split.hit(false, "whole chunk", false);
 
     cuda::sync_setup(stream_.get());
 }
@@ -135,6 +118,11 @@ Inkling2Runtime::~Inkling2Runtime() {
 bool Inkling2Runtime::has_width(int m) const noexcept {
     const int slot = width_slot(m);
     return slot >= 0 && width_enabled_[static_cast<std::size_t>(slot)];
+}
+
+std::size_t Inkling2Runtime::vision_encode_scratch_bytes(
+    std::span<const PromptImage> images) const {
+    return measure_vision_request(images, vision_.get());
 }
 
 draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {
@@ -164,18 +152,13 @@ kernels::head::pruned::Handle Inkling2Runtime::pruned_unembed() const noexcept {
 void Inkling2Runtime::bind_drafter(draft::Drafter* drafter) {
     drafter_ = drafter;
     if (state_ != nullptr && state_->max_ctx_tokens > 0) {
-        finalize_single_stream_graphs(cfg_.max_ctx_tokens, state_->max_ctx_tokens);
+        bind_single_stream(cfg_.max_ctx_tokens, state_->max_ctx_tokens);
     }
 }
 
 bool Inkling2Runtime::can_use_pruned_unembed() const noexcept {
     return cfg_.use_pruned_unembed && weights_ != nullptr &&
            model::PrunedHead::supports(weights_->unembed);
-}
-
-std::size_t Inkling2Runtime::finalize_reserve_bytes() const noexcept {
-    if (!can_use_pruned_unembed()) return 0;
-    return pruned_unembed_.reserve_bytes(weights_->unembed, k_vocab_unpadded);
 }
 
 void Inkling2Runtime::invalidate_kv_graphs() {
@@ -190,13 +173,12 @@ void Inkling2Runtime::invalidate_kv_graphs() {
     tree_spec_.reset_graphs();
 }
 
-void Inkling2Runtime::finalize_single_stream_graphs(int reserved_ctx_tokens,
-                                                    int initial_mapped_ctx_tokens) {
+void Inkling2Runtime::bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_tokens) {
     SEPPIA_CHECK(reserved_ctx_tokens >= 16 && reserved_ctx_tokens <= cfg_.cap_ctx_tokens,
-                 "Inkling2Runtime::finalize_single_stream_graphs: reserved_ctx_tokens out of range");
+                 "Inkling2Runtime::bind_single_stream: reserved_ctx_tokens out of range");
     SEPPIA_CHECK(
         initial_mapped_ctx_tokens >= 16 && initial_mapped_ctx_tokens <= reserved_ctx_tokens,
-        "Inkling2Runtime::finalize_single_stream_graphs: initial_mapped_ctx_tokens out of range");
+        "Inkling2Runtime::bind_single_stream: initial_mapped_ctx_tokens out of range");
     cfg_.max_ctx_tokens = reserved_ctx_tokens;
     if (pruned_unembed_.ready && initial_mapped_ctx_tokens > state_->max_ctx_tokens) {
         pruned_unembed_.reset();
@@ -209,20 +191,21 @@ void Inkling2Runtime::finalize_single_stream_graphs(int reserved_ctx_tokens,
         constexpr std::size_t k_pruned_headroom_bytes = std::size_t{128} << 20;
         pruned_unembed_.init(weights_->unembed, k_vocab_unpadded, cfg_.facts, stream_.get(),
                              k_pruned_headroom_bytes,
-                             "inkling2: insufficient free VRAM for pruned unembed index");
+                             "inkling2: insufficient free VRAM for pruned unembed index",
+                             cfg_.vram_floor_bytes);
     }
 
     invalidate_kv_graphs();
 
-    const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
-
     if (!cfg_.use_cuda_graphs) {
         perf::state().decode_graph.hit(false, "disabled by config", false);
         if (cfg_.enable_spec) perf::state().spec_graph.hit(false, "disabled by config", false);
-        cuda::sync_setup(stream_.get());
-        return;
     }
+    cuda::sync_setup(stream_.get());
+}
 
+void Inkling2Runtime::prepare_single_stream_graphs() {
+    const bool record_taps = drafter_ && drafter_->has_taps();
     const std::array<int32_t, 8> zero_toks{};
     for (int slot = 0; slot < static_cast<int>(k_decode_widths.size()); ++slot) {
         const auto su = static_cast<std::size_t>(slot);
@@ -260,7 +243,7 @@ void Inkling2Runtime::finalize_single_stream_graphs(int reserved_ctx_tokens,
             .history = hist,
             .record_taps = record_taps,
         };
-        (void)model::capture_only(step_graphs_, dense_key, stream_.get(), [&] {
+        (void)model::prepare_graph(step_graphs_, dense_key, stream_.get(), [&] {
             nn::Ctx c = nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
             forward_step(c, dense_key);
         });
@@ -277,7 +260,7 @@ void Inkling2Runtime::finalize_single_stream_graphs(int reserved_ctx_tokens,
                 .record_taps = record_taps,
                 .pruned_ws = pruned_unembed_.ws.scratch,
             };
-            (void)model::capture_only(step_graphs_, greedy_key, stream_.get(), [&] {
+            (void)model::prepare_graph(step_graphs_, greedy_key, stream_.get(), [&] {
                 nn::Ctx c =
                     nn::Ctx::over(scratch_->decode_base, scratch_->decode_bytes, stream_.get());
                 forward_step(c, greedy_key);
@@ -303,6 +286,12 @@ void Inkling2Runtime::finalize_single_stream_graphs(int reserved_ctx_tokens,
                 const ctrl::Widths widths = pack_verify_widths(verify_widths_);
                 const int max_d = std::min(fixed_prop.max_tokens, ctrl::k_max_draft_tokens);
                 auto* mapped_dev = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
+                ctrl::set_step_inputs(zero_toks.data(), 1, 0, scratch_->token_dev,
+                                      scratch_->pos_dev, stream_.get());
+                const auto proposal = drafter_->propose(0, 0, 0.0f, 0, stream_.get());
+                if (proposal.tokens_dev != fixed_prop.tokens_dev) {
+                    throw std::logic_error("drafter proposal changed its token binding");
+                }
                 verify_switch_graph_ = cuda::Graph::capture_switch(
                     capture_stream_.get(), stream_.get(), widths.n,
                     [&](Stream s, cuda::Graph::ConditionalHandle h) {
@@ -319,6 +308,7 @@ void Inkling2Runtime::finalize_single_stream_graphs(int reserved_ctx_tokens,
                         run_decode(m, scratch_->pos_dev, true, record_taps, s, nullptr, nullptr,
                                    false);
                     });
+                verify_switch_graph_.launch(stream_.get());
                 has_verify_switch_ = true;
                 perf::state().spec_graph.hit(true);
 
@@ -353,10 +343,12 @@ void Inkling2Runtime::finalize_single_stream_graphs(int reserved_ctx_tokens,
                                            tree ? tprop->mask : nullptr,
                                            tree ? tprop->pos_delta : nullptr, false);
                             });
+                        tree_spec_.verify_graph.launch(stream_.get());
                         tree_spec_.verify_ready = true;
                         tree_spec_.bound_prop = tprop;
                     }
                 }
+                drafter_->reset(stream_.get());
             } else {
                 perf::state().spec_graph.hit(false, "drafter has no fixed proposal buffer", false);
             }

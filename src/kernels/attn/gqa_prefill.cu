@@ -10,7 +10,7 @@ namespace {
 
 using namespace detail;
 
-template <class Tag, int HeadDim, bool RotateQOut = Tag::k_is_seal>
+template <class Tag, int HeadDim, bool RotateQOut = Tag::k_is_seal, bool HasPartial = false>
 __global__ void __launch_bounds__(k_pf_nt, Tag::k_is_seal ? 1 : 2)
 gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
                             int gate_head_stride, int gate_row_stride,
@@ -20,7 +20,11 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
                             const void* __restrict__ v_win, int q_heads, int kv_heads,
                             int dense_tokens, int pos0, const int64_t* pos_dev, int kv_len,
                             const int32_t* __restrict__ block_table, int max_pages, int window,
-                            float scale_log2e, uint16_t* __restrict__ out) {
+                            float scale_log2e, uint16_t* __restrict__ out,
+                            int kv_strip_start = 0, int kv_strip_len = 0,
+                            bool is_first_strip = true, bool is_last_strip = true,
+                            float* __restrict__ partial_o = nullptr,
+                            float2* __restrict__ partial_ml = nullptr) {
     constexpr int k_dch = HeadDim / 8;
     using S = GqaDenseSmem<Tag::k_is_seal, HeadDim>;
     extern __shared__ __align__(128) char smc[];
@@ -95,11 +99,52 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
     float m[2] = {-INFINITY, -INFINITY};
     float l[2] = {0.0f, 0.0f};
 
+    const int loop_start = HasPartial ? max(kv_cta_start, kv_strip_start) : kv_cta_start;
+    const int loop_end = HasPartial ? min(kv_cta_end, kv_strip_start + kv_strip_len) : kv_cta_end;
+
+    if constexpr (HasPartial) {
+        if (!is_first_strip && !is_last_strip && loop_start >= loop_end) return;
+        if (!is_first_strip) {
+            const int row0 = r0 + warp * 16 + gid;
+            const int row1 = row0 + 8;
+            const float2 ml0 = row0 < rows ? partial_ml[static_cast<std::size_t>(g) * rows + row0]
+                                           : make_float2(-INFINITY, 0.0f);
+            const float2 ml1 = row1 < rows ? partial_ml[static_cast<std::size_t>(g) * rows + row1]
+                                           : make_float2(-INFINITY, 0.0f);
+            m[0] = ml0.x;
+            m[1] = ml1.x;
+            l[0] = (t4 == 0) ? ml0.y : 0.0f;
+            l[1] = (t4 == 0) ? ml1.y : 0.0f;
+            if (row0 < rows) {
+                const float* const p0_ptr =
+                    partial_o + (static_cast<std::size_t>(g) * rows + row0) * HeadDim;
+#pragma unroll
+                for (int dt = 0; dt < HeadDim / 8; ++dt) {
+                    const float2 v = *reinterpret_cast<const float2*>(p0_ptr + dt * 8 + t4 * 2);
+                    o[dt][0] = v.x;
+                    o[dt][1] = v.y;
+                }
+            }
+            if (row1 < rows) {
+                const float* const p1_ptr =
+                    partial_o + (static_cast<std::size_t>(g) * rows + row1) * HeadDim;
+#pragma unroll
+                for (int dt = 0; dt < HeadDim / 8; ++dt) {
+                    const float2 v = *reinterpret_cast<const float2*>(p1_ptr + dt * 8 + t4 * 2);
+                    o[dt][2] = v.x;
+                    o[dt][3] = v.y;
+                }
+            }
+        }
+    }
+
 #pragma unroll 1
-    for (int j0 = kv_cta_start; j0 < kv_cta_end; j0 += k_pf_bc) {
+    for (int j0 = loop_start; j0 < loop_end; j0 += k_pf_bc) {
+        const int j0_cache = HasPartial ? (j0 - kv_strip_start) : j0;
+        const int kv_end_cache = HasPartial ? (loop_end - kv_strip_start) : kv_cta_end;
         stage_dense_kv_tile<Tag, false, HeadDim>(s_kv, k_cache, aux_cache, k_sink, k_win, kv_heads,
-                                                 g, j0, kv_cta_end, boundary, s_lut, tid, warp,
-                                                 lane, block_table, max_pages);
+                                                 g, j0_cache, kv_end_cache, boundary, s_lut, tid,
+                                                 warp, lane, block_table, max_pages);
         if constexpr (Tag::k_kind == GqaKvKind::bf16) cp_async_wait<0>();
         __syncthreads();
 
@@ -130,12 +175,12 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
 
         if constexpr (Tag::k_kind == GqaKvKind::bf16) {
             stage_dense_kv_tile<Tag, true, HeadDim>(s_kv, v_cache, aux_cache, v_sink, v_win,
-                                                    kv_heads, g, j0, kv_cta_end, boundary, s_lut,
-                                                    tid, warp, lane, block_table, max_pages);
+                                                    kv_heads, g, j0_cache, kv_end_cache, boundary,
+                                                    s_lut, tid, warp, lane, block_table, max_pages);
         }
 
         float rmax[2] = {m[0], m[1]};
-        const bool need_mask = (j0 + k_pf_bc - 1 > qpos_cta_min) || (j0 + k_pf_bc > kvl) ||
+        const bool need_mask = (j0 + k_pf_bc - 1 > qpos_cta_min) || (j0 + k_pf_bc > loop_end) ||
                                (window > 0 && j0 <= qpos_cta_max - window);
         if (!need_mask) {
 #pragma unroll
@@ -154,7 +199,7 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
                 for (int e = 0; e < 4; ++e) {
                     const int r = e >> 1;
                     const int k_tok = j0 + nt * 8 + t4 * 2 + (e & 1);
-                    const bool ok = (k_tok <= qpos[r]) && (k_tok < kvl) &&
+                    const bool ok = (k_tok <= qpos[r]) && (k_tok < loop_end) &&
                                     (window <= 0 || k_tok > qpos[r] - window);
                     const float x = ok ? (sc[nt][e] * scale_log2e) : -INFINITY;
                     sc[nt][e] = x;
@@ -207,8 +252,8 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
             cp_async_wait<0>();
         } else {
             stage_dense_kv_tile<Tag, true, HeadDim>(s_kv, v_cache, aux_cache, v_sink, v_win,
-                                                    kv_heads, g, j0, kv_cta_end, boundary, s_lut,
-                                                    tid, warp, lane, block_table, max_pages);
+                                                    kv_heads, g, j0_cache, kv_end_cache, boundary,
+                                                    s_lut, tid, warp, lane, block_table, max_pages);
         }
         __syncthreads();
 
@@ -226,6 +271,45 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
             }
         }
         __syncthreads();
+    }
+
+    if constexpr (HasPartial) {
+        if (!is_last_strip) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                l[r] += __shfl_xor_sync(0xFFFFFFFFu, l[r], 1);
+                l[r] += __shfl_xor_sync(0xFFFFFFFFu, l[r], 2);
+            }
+            const int row0 = r0 + warp * 16 + gid;
+            const int row1 = row0 + 8;
+            if (row0 < rows) {
+                if (t4 == 0) {
+                    partial_ml[static_cast<std::size_t>(g) * rows + row0] =
+                        make_float2(m[0], l[0]);
+                }
+                float* const p0_ptr =
+                    partial_o + (static_cast<std::size_t>(g) * rows + row0) * HeadDim;
+#pragma unroll
+                for (int dt = 0; dt < HeadDim / 8; ++dt) {
+                    *reinterpret_cast<float2*>(p0_ptr + dt * 8 + t4 * 2) =
+                        make_float2(o[dt][0], o[dt][1]);
+                }
+            }
+            if (row1 < rows) {
+                if (t4 == 0) {
+                    partial_ml[static_cast<std::size_t>(g) * rows + row1] =
+                        make_float2(m[1], l[1]);
+                }
+                float* const p1_ptr =
+                    partial_o + (static_cast<std::size_t>(g) * rows + row1) * HeadDim;
+#pragma unroll
+                for (int dt = 0; dt < HeadDim / 8; ++dt) {
+                    *reinterpret_cast<float2*>(p1_ptr + dt * 8 + t4 * 2) =
+                        make_float2(o[dt][2], o[dt][3]);
+                }
+            }
+            return;
+        }
     }
 
     float inv_l[2];
@@ -286,6 +370,8 @@ void run_gqa_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_r
     const int sparse_tokens = args.tokens - dense_tokens;
 
     if (dense_tokens > 0) {
+        SEPPIA_CHECK(args.res_table == nullptr,
+                     "gqa_prefill: dense path does not support res_table");
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaDenseSmem<Tag::k_is_seal, HeadDim>::k_bytes);
         set_dynamic_smem_once(gqa_prefill_dense_tc_kernel<Tag, HeadDim, RotateQOut>, k_smem, true);
@@ -320,17 +406,50 @@ void launch_gqa_prefill_bf16_rot(const GqaPrefill& args, int kv_len, int gate_hs
     });
 }
 
+void launch_gqa_prefill_bf16_rot_strip(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
+                                       float scale_log2e, int kv_strip_start, int kv_strip_len,
+                                       bool is_first_strip, bool is_last_strip, float* partial_o,
+                                       float2* partial_ml, cudaStream_t stream) {
+    const int gqa = args.shape.gqa();
+    const int rows = args.tokens * gqa;
+    const dim3 grid(static_cast<unsigned>((rows + k_pf_br - 1) / k_pf_br),
+                    static_cast<unsigned>(args.shape.kv_heads));
+    dispatch_gqa_head_dim(args.shape.head_dim, [&](auto hd) {
+        constexpr int k_hd = decltype(hd)::value;
+        constexpr std::size_t k_smem = static_cast<std::size_t>(GqaDenseSmem<false, k_hd>::k_bytes);
+        set_dynamic_smem_once(
+            gqa_prefill_dense_tc_kernel<GqaFmtTag<GqaKvKind::bf16>, k_hd, true, true>, k_smem,
+            true);
+        gqa_prefill_dense_tc_kernel<GqaFmtTag<GqaKvKind::bf16>, k_hd, true, true>
+            <<<grid, k_pf_nt, k_smem, stream>>>(
+                static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate),
+                gate_hs, gate_rs, args.k_cache, args.v_cache, nullptr, nullptr, nullptr, nullptr,
+                nullptr, args.shape.q_heads, args.shape.kv_heads, args.tokens, args.pos0, nullptr,
+                kv_len, nullptr, 0, args.window, scale_log2e, static_cast<uint16_t*>(args.out),
+                kv_strip_start, kv_strip_len, is_first_strip, is_last_strip, partial_o, partial_ml);
+        CUDA_CHECK(cudaGetLastError());
+    });
+}
+
 }  // namespace detail
 
 std::size_t gqa_prefill_scratch_bytes(kv::Format format, int kv_len,
                                       const GqaShape& shape) noexcept {
-    if (!kv::is_sealed(format) || kv_len <= 0 || kv_len > k_gqa_prefill_unpack_max_kv ||
+    if (!kv::is_sealed(format) || kv_len <= 0 ||
         shape.kv_heads <= 0 || !gqa_valid_head_dim(shape.head_dim)) {
         return 0;
     }
-    return std::size_t{2} * static_cast<std::size_t>(kv_len) *
-           static_cast<std::size_t>(shape.kv_heads) * static_cast<std::size_t>(shape.head_dim) *
-           sizeof(uint16_t);
+    const int cap_kv = std::min(kv_len, k_gqa_prefill_unpack_max_kv);
+    const std::size_t dense_bytes =
+        std::size_t{2} * static_cast<std::size_t>(cap_kv) *
+        static_cast<std::size_t>(shape.kv_heads) * static_cast<std::size_t>(shape.head_dim) *
+        sizeof(uint16_t);
+    if (kv_len <= k_gqa_prefill_unpack_max_kv) return dense_bytes;
+    const std::size_t b2s_bytes =
+        ((static_cast<std::size_t>(kv_len) * sizeof(int32_t)) + 255u) & ~std::size_t{255};
+    const std::size_t min_sparse_bytes =
+        (shape.head_dim == k_gqa_head_dim) ? (b2s_bytes + (std::size_t{20} << 20)) : std::size_t{0};
+    return std::max(dense_bytes, min_sparse_bytes);
 }
 
 void gqa_prefill(const GqaPrefill& args, Stream stream) {

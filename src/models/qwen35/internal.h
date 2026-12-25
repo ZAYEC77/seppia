@@ -50,14 +50,14 @@
 
 namespace seppia::models::qwen35 {
 
-inline constexpr int k_max_checkpoint_slots = 32;
+inline constexpr int k_max_checkpoint_slots = models::k_max_checkpoint_slots;
 inline constexpr int k_qwen35_max_tree_nodes = 8;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
-inline constexpr int k_max_step_rows = 64;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
-inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
-inline constexpr int k_step_graph_cache_cap = 160;
-inline constexpr std::array<uint8_t, 9> k_step_row_buckets = {1, 4, 8, 16, 20, 24, 32, 48, 64};
+inline constexpr int k_step_graph_cache_cap = 256;
+inline constexpr std::array<uint8_t, 13> k_step_row_buckets = {
+    1, 4, 8, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
+static_assert(k_step_row_buckets.back() == k_max_step_rows);
 
 constexpr uint8_t step_row_bucket_for(int rows) noexcept {
     if (rows <= 1) return 1;
@@ -67,7 +67,11 @@ constexpr uint8_t step_row_bucket_for(int rows) noexcept {
     if (rows <= 24) return 24;
     if (rows <= 32) return 32;
     if (rows <= 48) return 48;
-    return 64;
+    if (rows <= 64) return 64;
+    if (rows <= 80) return 80;
+    if (rows <= 96) return 96;
+    if (rows <= 112) return 112;
+    return 128;
 }
 
 enum class StepHeadKind : uint8_t {
@@ -90,6 +94,7 @@ inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
 inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
 inline constexpr uint8_t k_step_flag_batch_tree = 1u << 4;
 inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
+inline constexpr uint8_t k_step_flag_solo_tree = 1u << 6;
 
 struct StepGraphKey {
     uint8_t bucket_rows = 1;
@@ -112,6 +117,7 @@ struct StepGraphKey {
     constexpr bool draft_ctx_proj() const noexcept {
         return (flags & k_step_flag_draft_ctx_proj) != 0u;
     }
+    constexpr bool solo_tree() const noexcept { return (flags & k_step_flag_solo_tree) != 0u; }
     constexpr bool operator==(const StepGraphKey&) const noexcept = default;
 };
 
@@ -253,6 +259,7 @@ struct FullAttnWeights {
 struct MoeWeights {
     const __nv_bfloat16* router_w = nullptr;
     weights::Expert experts{};
+    kernels::moe::ExpertLora expert_lora{};
     weights::Dense shared_gate{};
     weights::Dense shared_up{};
     weights::Dense shared_down{};
@@ -275,11 +282,10 @@ struct Weights {
     cuda::Heap heap;
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
-    std::vector<std::byte> embed_host_fallback;
     bool embed_on_host = false;
     std::vector<cuda::PinnedHost> moe_pinned;
-    model::MoeCacheBank moe_cache;
     std::unique_ptr<SpillMoe> spill_moe;
+    model::MoeCacheBank moe_cache;
     int moe_host_layers = 0;
     weights::Dense embed{};
     const float* final_norm = nullptr;
@@ -309,10 +315,6 @@ inline kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t 
     shape.persist_state_l2 = l2_persist_enabled && l2_bytes > 0 &&
                              slots_u * per_slot_bytes * 10u <= l2_bytes * 9u;
     return shape;
-}
-
-inline int effective_full_interval(const ModelConfig& m) noexcept {
-    return m.full_attn_interval > 0 ? m.full_attn_interval : k_full_interval;
 }
 
 struct State {
@@ -495,9 +497,14 @@ class Qwen35Runtime final : public ModelRuntime {
         return total_kv_bytes(state_->kv_fmt, ctx_tokens, model_);
     }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
+    bool pruned_unembed_active() const noexcept override {
+        return state_ != nullptr && state_->pruned_unembed.ready;
+    }
     image::GridSpec vision_grid() const noexcept override {
         return image::GridSpec{.tile_px = vision_kernels::k_tile_px};
     }
+    std::size_t vision_encode_scratch_bytes(
+        std::span<const PromptImage> images) const override;
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override;
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
@@ -509,7 +516,9 @@ class Qwen35Runtime final : public ModelRuntime {
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
     BatchSpec batch_spec() const noexcept override;
-    std::size_t finalize_reserve_bytes() const noexcept override;
+    std::vector<gpu::Backing> working_arenas() const override {
+        return arena_backings(state_->decode_scratch, state_->prefill_scratch, state_->fixed_arena);
+    }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
@@ -518,6 +527,7 @@ class Qwen35Runtime final : public ModelRuntime {
     int shrink_kv_pages(int target_pages) override;
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
+    void recover() override;
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
@@ -527,13 +537,20 @@ class Qwen35Runtime final : public ModelRuntime {
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
+    SlotSampleResult sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                       int64_t logits_stride_elems, int row_idx,
+                                       const SlotSampling& sampling,
+                                       const uint32_t* bitmask_host = nullptr,
+                                       int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
-    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                           void* dst_dev, std::size_t dst_cap_bytes, std::size_t byte_offset = 0,
-                           Stream aux_stream = nullptr) override;
-    void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                      const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
-                      Stream aux_stream = nullptr) override;
+    void prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
+    bool describe_page_segments(std::span<const int32_t> page_ids,
+                                std::optional<SlotRef> state_slot,
+                                cuda::PackPlan& plan) const override;
+    void finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) override;
+    std::vector<int32_t> pack_slot_metadata(SlotRef state_slot) const override;
+    void unpack_slot_metadata(SlotRef state_slot,
+                              std::span<const int32_t> metadata) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -558,6 +575,12 @@ class Qwen35Runtime final : public ModelRuntime {
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     SpillStats spill_stats() const noexcept override;
+    void bind_expert_dispatch(bool direct) override {
+        step_graphs_.bind_experts(direct, stream_.get());
+    }
+    model::MoeCacheBank* expert_cache() noexcept override {
+        return weights_ ? &weights_->moe_cache : nullptr;
+    }
     ElasticCacheState elastic_cache_state() const noexcept override {
         return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,
                                                                weights_->spill_moe.get())
@@ -585,7 +608,6 @@ class Qwen35Runtime final : public ModelRuntime {
     std::size_t measure_spec_verify_row_bytes() const noexcept;
     std::size_t pruned_unembed_reserve_bytes() const noexcept;
     std::size_t measure_fixed_overhead_bytes() const noexcept;
-    FinalizeReserveInput build_finalize_reserve_input() const noexcept;
     int prefill_chunk_cap() const noexcept;
     bool can_overlap_draft_ctx_proj(int rows) const noexcept;
     uint8_t current_step_flags(bool paged, bool has_mods = false, bool has_mask = false,
@@ -601,6 +623,7 @@ class Qwen35Runtime final : public ModelRuntime {
     void ensure_prefill_scratch(int chunk_tokens, int max_kv_len);
     void ensure_taps_capacity(int rows, int slots);
     void ensure_pool_initialized();
+    void ensure_unpaged_kv_pages(int needed_tokens);
     void wait_step_in_consumed();
     void stage_embed_if_host(std::span<const int32_t> tokens, Stream stream);
     void flush_pending_gdn_if_needed(Stream stream);
@@ -647,7 +670,7 @@ class Qwen35Runtime final : public ModelRuntime {
     int last_input_pos_ = 0;
     std::array<int32_t, k_max_step_rows> last_input_tokens_{};
     draft::DraftPolicy solo_draft_policy_{};
-    model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
+    model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
 };
 
 }  // namespace seppia::models::qwen35

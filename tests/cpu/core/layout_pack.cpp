@@ -2,9 +2,13 @@
 #include "core/layout.h"
 #include "test_support.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -40,6 +44,102 @@ void test_bump() {
     SEPPIA_TEST_THROWS(live.alloc<std::byte>(1), std::runtime_error);
     SEPPIA_TEST_THROWS(Bump::over(nullptr, 64), std::invalid_argument);
     SEPPIA_TEST_THROWS(m.alloc<float>(4, 3), std::invalid_argument);
+}
+
+void test_allocation_boundaries() {
+    constexpr auto max = std::numeric_limits<std::size_t>::max();
+    const auto expected = [](std::size_t start, std::size_t align, std::size_t bytes)
+        -> std::optional<std::size_t> {
+        const auto capacity = max - start;
+        const auto pad = (align - start % align) % align;
+        if (pad > capacity || bytes > capacity - pad) return std::nullopt;
+        return start + pad + bytes;
+    };
+    const auto observed = [](auto&& call) -> std::optional<std::size_t> {
+        try {
+            return call();
+        } catch (const std::overflow_error&) {
+            return std::nullopt;
+        }
+    };
+    std::size_t checks = 0;
+    std::size_t wrong_alignment = 0;
+    std::size_t wrong_extent = 0;
+    std::size_t wrong_pack = 0;
+    std::size_t wrong_reuse = 0;
+    for (unsigned bit = 0; bit < std::numeric_limits<std::size_t>::digits; ++bit) {
+        const auto align = std::size_t{1} << bit;
+        const auto last = max / align * align;
+        for (const auto start : std::array<std::size_t, 9>{
+                 0, 1, align - 1, align, last - 1, last, last + (align > 1), max - 1, max}) {
+            Bump m = Bump::measure();
+            m.offset = start;
+            if (observed([&] { return m.used_bytes(align); }) != expected(start, align, 0)) {
+                ++wrong_alignment;
+            }
+            for (const auto bytes : std::array<std::size_t, 8>{
+                     0, 1, 2, align - 1, align, max - start, max - 1, max}) {
+                const auto end = expected(start, align, bytes);
+                auto branch = m.fork();
+                const auto got = observed([&] {
+                    branch.alloc(bytes, align);
+                    return branch.offset;
+                });
+                if (got != end || branch.offset != end.value_or(start)) ++wrong_extent;
+                const auto first = std::max(start, bytes);
+                const auto second = std::min(start, bytes);
+                std::array<layout::Slot, 2> slots{
+                    {{.bytes = first, .birth = 0, .death = 1},
+                     {.bytes = second, .birth = 1, .death = 2, .align_bytes = align}}};
+                const auto packed = observed([&] { return layout::pack_slots(slots).total_bytes; });
+                const auto want = second == 0 ? std::optional(first) : expected(first, align, second);
+                if (packed != want) ++wrong_pack;
+                slots[1].birth = 2;
+                const auto reused = observed([&] { return layout::pack_slots(slots).total_bytes; });
+                if (reused != first) ++wrong_reuse;
+                checks += 3;
+            }
+            ++checks;
+        }
+    }
+    std::printf("allocation boundary checks=%zu mismatches alignment=%zu extent=%zu "
+                "live_overlap=%zu disjoint_reuse=%zu\n",
+                checks, wrong_alignment, wrong_extent, wrong_pack, wrong_reuse);
+    SEPPIA_TEST_EQ(wrong_alignment + wrong_extent + wrong_pack + wrong_reuse, 0u);
+}
+
+void test_extent_limits() {
+    constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+    Bump m = Bump::measure();
+    SEPPIA_TEST_THROWS(m.used_bytes(0), std::invalid_argument);
+    SEPPIA_TEST_THROWS(m.used_bytes(3), std::invalid_argument);
+    SEPPIA_TEST_THROWS(m.alloc<uint64_t>(k_max / sizeof(uint64_t) + 1), std::overflow_error);
+    SEPPIA_TEST_EQ(m.offset, std::size_t{0});
+
+    for (std::size_t align = 1; align != 0; align <<= 1) {
+        const std::size_t last = k_max - (align - 1);
+        m = Bump::measure();
+        m.alloc(last - 1, 1);
+        SEPPIA_TEST_EQ(m.used_bytes(align), align == 1 ? last - 1 : last);
+        m.alloc(1, 1);
+        SEPPIA_TEST_EQ(m.used_bytes(align), last);
+        SEPPIA_TEST_THROWS(m.alloc(align, align), std::overflow_error);
+        SEPPIA_TEST_EQ(m.offset, last);
+        if (align == 1) continue;
+        m.alloc(1, 1);
+        SEPPIA_TEST_THROWS(m.used_bytes(align), std::overflow_error);
+        SEPPIA_TEST_THROWS(m.alloc(0, align), std::overflow_error);
+        SEPPIA_TEST_EQ(m.offset, last + 1);
+    }
+
+    std::array<layout::Slot, 2> slots{{{.bytes = k_max - 255}, {.bytes = 255}}};
+    SEPPIA_TEST_EQ(layout::pack_slots(slots).total_bytes, k_max);
+    slots[1].bytes = 256;
+    SEPPIA_TEST_THROWS(layout::pack_slots(slots), std::overflow_error);
+    ++slots[0].bytes;
+    SEPPIA_TEST_THROWS(layout::pack_slots(slots), std::overflow_error);
+    slots[1].birth = slots[1].death = 1;
+    SEPPIA_TEST_EQ(layout::pack_slots(slots).total_bytes, k_max - 254);
 }
 
 void verify_no_overlap(std::span<const layout::Slot> slots, const layout::Placement& p,
@@ -105,6 +205,8 @@ void test_pack_slots_validation() {
 int main() {
     return seppia::test::run("core_layout_pack", [] {
         test_bump();
+        test_allocation_boundaries();
+        test_extent_limits();
         test_pack_slots_reuse_and_persistent_counters();
         test_pack_slots_validation();
     });

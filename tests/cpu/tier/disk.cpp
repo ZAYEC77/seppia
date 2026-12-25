@@ -51,6 +51,13 @@ std::size_t count_kv_files(const std::filesystem::path& dir) {
     return n;
 }
 
+std::filesystem::path first_kv_file(const std::filesystem::path& dir) {
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".kv") return entry.path();
+    }
+    throw std::runtime_error("no .kv file in " + os::path_utf8(dir));
+}
+
 void test_round_trip_and_prefix() {
     test::TempDir tmp("disk_rt");
     auto store = disk::open(tmp.path(), 4096, make_fp());
@@ -130,10 +137,12 @@ void test_lru_eviction_and_supersede() {
     SEPPIA_TEST_CHECK(!disk::put(*store, make_entry({99, 100}), oversized).has_value());
     SEPPIA_TEST_EQ(store->stats().disk->slots_used, 2);
 
+    SEPPIA_TEST_CHECK(disk::get(*store, *id1, read_buf));
     const auto b1_ext = make_blob(250, 11);
     const auto id1_ext = disk::put(*store, make_entry({1, 2, 3, 4, 5}), b1_ext);
     SEPPIA_TEST_CHECK(id1_ext.has_value());
-    SEPPIA_TEST_CHECK(store->meta(*id1) == nullptr);
+    SEPPIA_TEST_CHECK(store->meta(*id1) != nullptr);
+    SEPPIA_TEST_CHECK(store->meta(*id3) == nullptr);
     SEPPIA_TEST_CHECK(store->meta(*id1_ext) != nullptr);
     SEPPIA_TEST_EQ(store->stats().disk->used_bytes, std::size_t{450});
     SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{2});
@@ -254,7 +263,7 @@ void test_warming_replaces_exact_conversation() {
     const auto ordinary_blob = make_blob(192, 1);
     const auto ordinary = disk::put(*store, entry, ordinary_blob);
     SEPPIA_TEST_CHECK(ordinary.has_value());
-    const auto ordinary_path = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto ordinary_path = first_kv_file(tmp.path());
     const auto backup = tmp.child("backup");
     std::filesystem::copy_file(ordinary_path, backup);
 
@@ -288,7 +297,7 @@ void test_failed_eviction_does_not_publish() {
     const auto blob = make_blob(128, 1);
     const auto first = disk::put(*store, make_entry({10, 20}), blob);
     SEPPIA_TEST_CHECK(first.has_value());
-    const auto first_path = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto first_path = first_kv_file(tmp.path());
     const auto backup = tmp.child("backup");
     std::filesystem::rename(first_path, backup);
     std::filesystem::create_directory(first_path);
@@ -316,7 +325,7 @@ void test_failed_write_after_eviction() {
     const auto next = make_entry({30, 40});
     const auto probe = disk::put(*store, next, blob);
     SEPPIA_TEST_CHECK(probe.has_value());
-    const auto target = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto target = first_kv_file(tmp.path());
     disk::evict(*store, *probe);
     std::filesystem::create_directory(target);
 
@@ -345,22 +354,21 @@ void test_failed_warm_replacement_keeps_snapshot() {
     const auto replacement = make_blob(original.size(), 2);
     auto entry = make_entry({10, 20, 30});
     entry.warmed_prefix = true;
-    auto store = disk::open(tmp.path(), original.size(), fp);
-    const auto first = disk::put(*store, entry, original);
-    SEPPIA_TEST_CHECK(first.has_value());
-    const auto target = std::filesystem::directory_iterator(tmp.path())->path();
-    const auto probe = os::unique_temp_path(target).string();
-    const auto separator = probe.rfind('.');
-    const auto sequence = std::stoull(probe.substr(separator + 1));
-    const auto blocker = probe.substr(0, separator + 1) + std::to_string(sequence + 1);
-    SEPPIA_TEST_CHECK(std::filesystem::create_directory(blocker));
+    {
+        auto store = disk::open(tmp.path(), original.size(), fp);
+        const auto first = disk::put(*store, entry, original);
+        SEPPIA_TEST_CHECK(first.has_value());
+    }
 
-    SEPPIA_TEST_CHECK(!disk::put(*store, entry, replacement));
-    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, original.size());
-    expect_blob(*store, *first, original);
+    auto failing =
+        disk::open(tmp.path(), original.size(), fp, disk::OpenOptions{.fail_open_temp = true});
+    const auto loaded = failing->find_prefix(entry.tokens, 1);
+    SEPPIA_TEST_CHECK(loaded.has_value());
+    SEPPIA_TEST_CHECK(!disk::put(*failing, entry, replacement));
+    SEPPIA_TEST_EQ(failing->stats().disk->used_bytes, original.size());
+    expect_blob(*failing, loaded->id, original);
 
-    std::filesystem::remove(blocker);
-    store.reset();
+    failing.reset();
     auto reopened = disk::open(tmp.path(), original.size(), fp);
     const auto hit = reopened->find_prefix(entry.tokens, 1);
     SEPPIA_TEST_CHECK(hit.has_value());
@@ -381,7 +389,7 @@ void test_unremovable_snapshot_does_not_hide_shorter_prefix() {
     const auto longer = make_entry({10, 20, 30});
     const auto bad = disk::put(*store, longer, blob);
     SEPPIA_TEST_CHECK(bad.has_value());
-    const auto bad_path = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto bad_path = first_kv_file(tmp.path());
     auto warm = make_entry({10, 20});
     warm.warmed_prefix = true;
     const auto good = disk::put(*store, warm, blob);
@@ -411,7 +419,7 @@ void test_unremovable_snapshot_does_not_hide_shorter_prefix() {
 void test_layout_v3_metadata_and_corruption() {
     seppia::test::TempDir tmp("tier_disk_v3");
     Fingerprint fp{};
-    SEPPIA_TEST_EQ(fp.layout_version, uint32_t{4});
+    SEPPIA_TEST_EQ(fp.layout_version, uint32_t{5});
     fp.model_hash = 0x1122334455667788ULL;
     fp.policy_hash = 0x2233445566778899ULL;
     fp.kv_format = kv::Format::seal2;
@@ -568,9 +576,7 @@ void test_direct_io_large_blob_image_isolation_and_dir_lock() {
         auto lk1 = os::DirLock::try_lock_exclusive(tmp.path());
         SEPPIA_TEST_CHECK(lk1.has_value() && lk1->is_locked());
         auto lk2 = os::DirLock::try_lock_exclusive(tmp.path());
-        if (!os::k_is_windows) {
-            SEPPIA_TEST_CHECK(!lk2.has_value());
-        }
+        SEPPIA_TEST_CHECK(!lk2.has_value());
         lk1->unlock();
         SEPPIA_TEST_CHECK(!lk1->is_locked());
     }
@@ -974,6 +980,409 @@ void test_seam4_enospc_atomic_direct_and_buffered_and_tsan() {
     }
 }
 
+void test_layout_v5_rejects_stale_v4_and_preserves_shallow_prefix() {
+    test::TempDir tmp("tier_disk_v5_and_prefix");
+    const Fingerprint fp_default{};
+    SEPPIA_TEST_EQ(fp_default.layout_version, uint32_t{5});
+
+    Fingerprint fp_v4 = fp_default;
+    fp_v4.model_hash = 0x55AA112233445566ULL;
+    fp_v4.policy_hash = 0x665544332211AA55ULL;
+    fp_v4.layout_version = 4;
+
+    const auto blob_a = make_blob(256, 31);
+    {
+        auto old_store = disk::open(tmp.path(), 4096, fp_v4);
+        SEPPIA_TEST_CHECK(disk::put(*old_store, make_entry({1, 2, 3, 4}), blob_a).has_value());
+    }
+
+    Fingerprint fp_v5 = fp_v4;
+    fp_v5.layout_version = fp_default.layout_version;
+    {
+        auto new_store = disk::open(tmp.path(), 4096, fp_v5);
+        SEPPIA_TEST_EQ(new_store->stats().disk->slots_used, 0);
+
+        const auto id_short = disk::put(*new_store, make_entry({10, 20, 30}), make_blob(200, 1));
+        SEPPIA_TEST_CHECK(id_short.has_value());
+        const auto id_long =
+            disk::put(*new_store, make_entry({10, 20, 30, 40, 50}), make_blob(200, 2));
+        SEPPIA_TEST_CHECK(id_long.has_value());
+        SEPPIA_TEST_CHECK(new_store->meta(*id_short) != nullptr);
+        SEPPIA_TEST_CHECK(new_store->meta(*id_long) != nullptr);
+        SEPPIA_TEST_EQ(new_store->stats().disk->slots_used, 2);
+
+        const auto id_exact = disk::put(*new_store, make_entry({10, 20, 30}), make_blob(200, 3));
+        SEPPIA_TEST_CHECK(id_exact.has_value());
+        SEPPIA_TEST_CHECK(new_store->meta(*id_short) == nullptr);
+        SEPPIA_TEST_CHECK(new_store->meta(*id_exact) != nullptr);
+        SEPPIA_TEST_CHECK(new_store->meta(*id_long) != nullptr);
+        SEPPIA_TEST_EQ(new_store->stats().disk->slots_used, 2);
+    }
+}
+
+void test_wave_r2_multi_fingerprint_dir_budget_and_multiprocess_reinspect() {
+    {
+        test::TempDir tmp("disk_multi_fp");
+        Fingerprint fp_a = make_fp(0xABCD0001ULL);
+        fp_a.kv_format = kv::Format::fp8;
+        fp_a.kv_page_tokens = 16;
+        fp_a.recurrent_state_dtype = RecurrentStateDtype::fp32;
+
+        Fingerprint fp_b = fp_a;
+        fp_b.kv_format = kv::Format::seal2;
+
+        Fingerprint fp_c = fp_a;
+        fp_c.kv_page_tokens = 32;
+
+        Fingerprint fp_d = fp_a;
+        fp_d.recurrent_state_dtype = RecurrentStateDtype::bf16;
+
+        auto sa = disk::open(tmp.path(), std::size_t{4} << 20, fp_a);
+        auto sb = disk::open(tmp.path(), std::size_t{4} << 20, fp_b);
+        auto sc = disk::open(tmp.path(), std::size_t{4} << 20, fp_c);
+        auto sd = disk::open(tmp.path(), std::size_t{4} << 20, fp_d);
+
+        const auto e = make_entry({10, 20, 30, 40});
+        const auto ba = make_blob(256, 1);
+        const auto bb = make_blob(256, 2);
+        const auto bc = make_blob(256, 3);
+        const auto bd = make_blob(256, 4);
+
+        const auto ida = disk::put(*sa, e, ba);
+        const auto idb = disk::put(*sb, e, bb);
+        const auto idc = disk::put(*sc, e, bc);
+        const auto idd = disk::put(*sd, e, bd);
+        SEPPIA_TEST_CHECK(ida.has_value() && idb.has_value() && idc.has_value() && idd.has_value());
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{4});
+        expect_blob(*sa, *ida, ba);
+        expect_blob(*sb, *idb, bb);
+        expect_blob(*sc, *idc, bc);
+        expect_blob(*sd, *idd, bd);
+    }
+
+    {
+        test::TempDir tmp("disk_dir_wide_budget");
+        Fingerprint fp_a = make_fp(0x11110001ULL);
+        Fingerprint fp_b = make_fp(0x22220002ULL);
+        const auto blob = make_blob(512, 7);
+
+        auto sa = disk::open(tmp.path(), 1024, fp_a);
+        SEPPIA_TEST_CHECK(disk::put(*sa, make_entry({1, 2, 3}), blob).has_value());
+        SEPPIA_TEST_CHECK(disk::put(*sa, make_entry({4, 5, 6}), blob).has_value());
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{2});
+
+        auto sb = disk::open(tmp.path(), 1024, fp_b);
+        SEPPIA_TEST_CHECK(disk::put(*sb, make_entry({7, 8, 9}), blob).has_value());
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{2});
+        SEPPIA_TEST_CHECK(disk::put(*sb, make_entry({10, 11, 12}), blob).has_value());
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{2});
+    }
+
+    {
+        test::TempDir tmp("disk_mp_reinspect");
+        const auto fp = make_fp(0x33330003ULL);
+        const auto entry = make_entry({50, 60, 70});
+        const auto blob_v1 = make_blob(256, 10);
+        const auto blob_v2 = make_blob(256, 99);
+
+        auto proc1 = disk::open(tmp.path(), std::size_t{4} << 20, fp);
+        const auto id1 = disk::put(*proc1, entry, blob_v1);
+        SEPPIA_TEST_CHECK(id1.has_value());
+
+        auto proc2 = disk::open(tmp.path(), std::size_t{4} << 20, fp);
+        const auto id2 = disk::put(*proc2, entry, blob_v2);
+        SEPPIA_TEST_CHECK(id2.has_value());
+
+        std::vector<std::byte> out(blob_v1.size());
+        SEPPIA_TEST_CHECK(disk::get(*proc1, *id1, out));
+        SEPPIA_TEST_CHECK(out == blob_v2);
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+
+        const auto blob_v3 = make_blob(512, 77);
+        SEPPIA_TEST_CHECK(disk::put(*proc2, entry, blob_v3).has_value());
+        SEPPIA_TEST_CHECK(!disk::get(*proc1, *id1, out));
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+        const auto hit_v3 = proc2->find_prefix(entry.tokens, 1);
+        SEPPIA_TEST_CHECK(hit_v3.has_value());
+        expect_blob(*proc2, hit_v3->id, blob_v3);
+    }
+}
+
+void test_chunked_restore_replaced_source() {
+    test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", "512");
+    constexpr std::size_t k_bytes = (std::size_t{16} << 20) + 1;
+    const auto old_bytes = make_blob(k_bytes, 17);
+    const auto new_bytes = make_blob(k_bytes, 23);
+    for (const bool is_external : {false, true}) {
+        for (const auto& [after_chunk, metadata_only] :
+             {std::pair{1, false}, {2, false}, {1, true}, {2, true}}) {
+            test::TempDir tmp("disk_source_epoch");
+            auto reader = disk::open(tmp.path(), 2 * k_bytes, make_fp());
+            auto entry = make_entry({11, 12, 13}, {21});
+            entry.runtime_metadata = {4};
+            const auto& expected = metadata_only ? old_bytes : new_bytes;
+            const auto prior = disk::put(*reader, entry, old_bytes).value();
+            auto writer = is_external ? disk::open(tmp.path(), 2 * k_bytes, make_fp()) : nullptr;
+            auto& target = writer ? *writer : *reader;
+            uint64_t replacement = 0;
+            int chunks = 0;
+            const bool restored = reader->restore_chunked(
+                prior, k_bytes,
+                [&](std::size_t, std::size_t, const std::byte*, bool, Stream) {
+                    if (++chunks == after_chunk) {
+                        if (metadata_only) entry.runtime_metadata = {5};
+                        replacement = disk::put(target, entry, expected).value();
+                    }
+                    return true;
+                },
+                Stream{});
+            SEPPIA_TEST_CHECK(chunks >= after_chunk);
+            SEPPIA_TEST_CHECK(!restored);
+            SEPPIA_TEST_CHECK(target.meta(replacement)->entry.runtime_metadata ==
+                               entry.runtime_metadata);
+            std::vector<std::byte> bytes(k_bytes);
+            SEPPIA_TEST_CHECK(disk::get(target, replacement, bytes));
+            SEPPIA_TEST_CHECK(bytes == expected);
+            const auto hit = reader->find_prefix(entry.tokens, 1);
+            SEPPIA_TEST_CHECK(hit.has_value());
+            SEPPIA_TEST_CHECK(reader->meta(hit->id)->entry.runtime_metadata == entry.runtime_metadata);
+            std::fill(bytes.begin(), bytes.end(), std::byte{0});
+            SEPPIA_TEST_CHECK(reader->restore_chunked(
+                hit->id, k_bytes,
+                [&](std::size_t off, std::size_t len, const std::byte* ptr, bool, Stream) {
+                    std::memcpy(bytes.data() + off, ptr, len);
+                    return true;
+                },
+                Stream{}));
+            SEPPIA_TEST_CHECK(bytes == expected);
+        }
+    }
+}
+
+void test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback() {
+    test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", "512");
+    test::TempDir tmp("disk_chunked_restore_r4");
+    const auto fp = make_fp(0x44440004ULL);
+    auto store = disk::open(tmp.path(), std::size_t{64} << 20, fp);
+
+    constexpr std::size_t k_blob_bytes = (std::size_t{18} << 20) + 1234u;
+    const auto entry = make_entry({101, 102, 103, 104});
+    std::vector<std::byte> payload(k_blob_bytes);
+    for (std::size_t i = 0; i < k_blob_bytes; ++i) {
+        payload[i] = static_cast<std::byte>((i * 31u + 7u) & 0xFFu);
+    }
+    const auto id = disk::put(*store, entry, payload);
+    SEPPIA_TEST_CHECK(id.has_value());
+
+    std::vector<std::byte> restored(k_blob_bytes);
+    int chunk_count = 0;
+    std::size_t max_chunk = 0;
+    const bool ok_full = store->restore_chunked(
+        *id, k_blob_bytes,
+        [&](std::size_t offset, std::size_t len, const std::byte* data, bool, Stream) -> bool {
+            ++chunk_count;
+            max_chunk = std::max(max_chunk, len);
+            std::memcpy(restored.data() + offset, data, len);
+            return true;
+        },
+        Stream{}, CancelToken{});
+    SEPPIA_TEST_CHECK(ok_full);
+    SEPPIA_TEST_CHECK(chunk_count >= 2);
+    SEPPIA_TEST_CHECK(max_chunk <= (std::size_t{16} << 20));
+    SEPPIA_TEST_CHECK(restored == payload);
+
+    std::atomic<uint8_t> cancel_flag{0};
+    int cancel_chunks = 0;
+    const bool ok_cancelled = store->restore_chunked(
+        *id, k_blob_bytes,
+        [&](std::size_t, std::size_t, const std::byte*, bool, Stream) -> bool {
+            ++cancel_chunks;
+            cancel_flag.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                              std::memory_order_release);
+            return true;
+        },
+        Stream{}, CancelToken{&cancel_flag});
+    SEPPIA_TEST_CHECK(!ok_cancelled);
+    SEPPIA_TEST_EQ(cancel_chunks, 1);
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+
+    std::vector<std::byte> restored_after_cancel(k_blob_bytes);
+    SEPPIA_TEST_CHECK(store->restore_chunked(
+        *id, k_blob_bytes,
+        [&](std::size_t offset, std::size_t len, const std::byte* data, bool, Stream) -> bool {
+            std::memcpy(restored_after_cancel.data() + offset, data, len);
+            return true;
+        },
+        Stream{}, CancelToken{}));
+    SEPPIA_TEST_CHECK(restored_after_cancel == payload);
+
+    bool propagated_device_error = false;
+    try {
+        (void)store->restore_chunked(
+            *id, k_blob_bytes,
+            [](std::size_t, std::size_t, const std::byte*, bool, Stream) -> bool {
+                throw DeviceError(700, true, "injected fatal device error");
+            },
+            Stream{}, CancelToken{});
+    } catch (const DeviceError& e) {
+        propagated_device_error = e.is_fatal() && e.code() == 700;
+    }
+    SEPPIA_TEST_CHECK(propagated_device_error);
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+
+    std::filesystem::path kv_path;
+    for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {
+        if (de.path().extension() == ".kv") {
+            kv_path = de.path();
+            break;
+        }
+    }
+    SEPPIA_TEST_CHECK(!kv_path.empty());
+    const auto hidden = tmp.child("away");
+    const auto saved = store->meta(*id);
+    std::filesystem::rename(kv_path, hidden);
+    const auto accept = [](std::size_t, std::size_t, const std::byte*, bool, Stream) { return true; };
+    SEPPIA_TEST_CHECK(!store->restore_chunked(*id, k_blob_bytes, accept, Stream{}));
+    SEPPIA_TEST_CHECK(store->meta(*id) == saved);
+    std::filesystem::rename(hidden, kv_path);
+    SEPPIA_TEST_CHECK(store->restore_chunked(*id, k_blob_bytes, accept, Stream{}));
+    {
+        std::fstream f(kv_path, std::ios::in | std::ios::out | std::ios::binary);
+        SEPPIA_TEST_CHECK(f.good());
+        f.seekg(-128, std::ios::end);
+        char b = 0;
+        f.read(&b, 1);
+        b = static_cast<char>(b ^ 0x5A);
+        f.seekp(-128, std::ios::end);
+        f.write(&b, 1);
+        f.flush();
+    }
+
+    const bool ok_corrupt = store->restore_chunked(
+        *id, k_blob_bytes,
+        [](std::size_t, std::size_t, const std::byte*, bool, Stream) -> bool { return true; },
+        Stream{}, CancelToken{});
+    SEPPIA_TEST_CHECK(!ok_corrupt);
+    SEPPIA_TEST_CHECK(!store->meta(*id));
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{0});
+}
+
+void test_issue544_stale_namespace_startup_sweep_and_user_file_safety() {
+    {
+        test::TempDir tmp("disk_issue544_legacy_sweep");
+        const Fingerprint fp_old = make_fp(0x81dc000011223344ULL);
+        const Fingerprint fp_active = make_fp(0x3b85000055667788ULL);
+        const auto old_blob = make_blob(512, 11);
+        const auto active_blob = make_blob(512, 22);
+
+        {
+            auto active_seed = disk::open(tmp.path(), std::size_t{4} << 20, fp_active);
+            SEPPIA_TEST_CHECK(
+                disk::put(*active_seed, make_entry({10, 20, 30}), active_blob).has_value());
+        }
+        std::filesystem::path active_kv;
+        for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {
+            if (de.is_regular_file() && de.path().extension() == ".kv") active_kv = de.path();
+        }
+        SEPPIA_TEST_CHECK(!active_kv.empty());
+
+        std::filesystem::path old_kv;
+        std::filesystem::path old_warm_kv;
+        std::filesystem::path trunc_foreign;
+        {
+            auto old_store = disk::open(tmp.path(), std::size_t{4} << 20, fp_old);
+            SEPPIA_TEST_CHECK(disk::put(*old_store, make_entry({1, 2, 3}), old_blob).has_value());
+            SEPPIA_TEST_CHECK(disk::put(*old_store, make_entry({7, 8, 9}), old_blob).has_value());
+            Entry warm = make_entry({4, 5, 6});
+            warm.warmed_prefix = true;
+            SEPPIA_TEST_CHECK(disk::put(*old_store, warm, old_blob).has_value());
+        }
+        for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {
+            if (!de.is_regular_file() || de.path().extension() != ".kv" || de.path() == active_kv) {
+                continue;
+            }
+            const std::string name = os::path_utf8(de.path().filename());
+            if (name.ends_with(".warm.kv")) old_warm_kv = de.path();
+            else if (old_kv.empty()) old_kv = de.path();
+            else trunc_foreign = de.path();
+        }
+        SEPPIA_TEST_CHECK(!old_kv.empty() && !old_warm_kv.empty() && !trunc_foreign.empty());
+
+        const std::filesystem::path legacy_kv =
+            tmp.child(os::hex_u64(fp_old.model_hash) + "_1122334455667788.kv");
+        const std::filesystem::path legacy_warm_kv =
+            tmp.child(os::hex_u64(fp_old.model_hash) + "_8877665544332211.warm.kv");
+        std::filesystem::rename(old_kv, legacy_kv);
+        std::filesystem::rename(old_warm_kv, legacy_warm_kv);
+        std::filesystem::resize_file(trunc_foreign, 200);
+
+        const std::filesystem::path user_notes = tmp.child("notes.txt");
+        const std::filesystem::path user_kv = tmp.child("user_data.kv");
+        const std::filesystem::path user_tmp = tmp.child("keep.tmp.txt");
+        test::write_text_file(user_notes, "keep me");
+        test::write_text_file(user_kv, "custom key=value data");
+        test::write_text_file(user_tmp, "not a seppia kv temp");
+
+        SEPPIA_TEST_CHECK(std::filesystem::exists(legacy_kv));
+        SEPPIA_TEST_CHECK(std::filesystem::exists(legacy_warm_kv));
+        SEPPIA_TEST_CHECK(std::filesystem::exists(trunc_foreign));
+
+        auto reopened = disk::open(tmp.path(), std::size_t{4} << 20, fp_active);
+        SEPPIA_TEST_CHECK(!std::filesystem::exists(legacy_kv));
+        SEPPIA_TEST_CHECK(!std::filesystem::exists(legacy_warm_kv));
+        SEPPIA_TEST_CHECK(!std::filesystem::exists(trunc_foreign));
+
+        SEPPIA_TEST_CHECK(std::filesystem::exists(user_notes));
+        SEPPIA_TEST_CHECK(std::filesystem::exists(user_kv));
+        SEPPIA_TEST_CHECK(std::filesystem::exists(user_tmp));
+
+        SEPPIA_TEST_EQ(reopened->stats().disk->slots_used, 1);
+        SEPPIA_TEST_EQ(reopened->stats().disk->used_bytes, active_blob.size());
+        const auto hit = reopened->find_prefix(std::vector<int32_t>{10, 20, 30, 40}, 2);
+        SEPPIA_TEST_CHECK(hit.has_value());
+        expect_blob(*reopened, hit->id, active_blob);
+    }
+
+    {
+        test::TempDir tmp("disk_issue544_foreign_warm_evict");
+        const Fingerprint fp_old = make_fp(0x1111aaaaULL);
+        const Fingerprint fp_new = make_fp(0x2222bbbbULL);
+        const auto blob = make_blob(768, 5);
+
+        {
+            auto old_store = disk::open(tmp.path(), 1024, fp_old);
+            Entry warm = make_entry({1, 2, 3});
+            warm.warmed_prefix = true;
+            SEPPIA_TEST_CHECK(disk::put(*old_store, warm, blob).has_value());
+        }
+
+        auto new_store = disk::open(tmp.path(), 1024, fp_new);
+        const auto id = disk::put(*new_store, make_entry({4, 5, 6}), blob);
+        SEPPIA_TEST_CHECK(id.has_value());
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+        expect_blob(*new_store, *id, blob);
+    }
+
+    {
+        test::TempDir tmp("disk_issue544_over_budget_startup_sweep");
+        const Fingerprint fp_old = make_fp(0x3333ccccULL);
+        const Fingerprint fp_new = make_fp(0x4444ddddULL);
+        const auto blob = make_blob(512, 9);
+
+        {
+            auto old_store = disk::open(tmp.path(), 2048, fp_old);
+            SEPPIA_TEST_CHECK(disk::put(*old_store, make_entry({1, 2}), blob).has_value());
+            SEPPIA_TEST_CHECK(disk::put(*old_store, make_entry({3, 4}), blob).has_value());
+            SEPPIA_TEST_CHECK(disk::put(*old_store, make_entry({5, 6}), blob).has_value());
+            SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{3});
+        }
+
+        auto new_store = disk::open(tmp.path(), 1024, fp_new);
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{2});
+        SEPPIA_TEST_EQ(new_store->stats().disk->slots_used, 0);
+    }
+}
+
 }
 
 int main() {
@@ -996,5 +1405,10 @@ int main() {
         test_single_byte_payload_corruption_rejected();
         test_meta_checksum_and_stale_v4_self_heal();
         test_seam4_enospc_atomic_direct_and_buffered_and_tsan();
+        test_layout_v5_rejects_stale_v4_and_preserves_shallow_prefix();
+        test_wave_r2_multi_fingerprint_dir_budget_and_multiprocess_reinspect();
+        test_chunked_restore_replaced_source();
+        test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback();
+        test_issue544_stale_namespace_startup_sweep_and_user_file_safety();
     });
 }

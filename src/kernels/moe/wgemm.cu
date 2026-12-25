@@ -135,9 +135,40 @@ __host__ __device__ constexpr bool is_iq_lane4_format(ExpertFormat fmt) noexcept
            fmt == ExpertFormat::iq3_s;
 }
 
+__device__ __forceinline__ void decode_mxfp4_col_g32_chunk32_lane4(const uint8_t* codes, int e,
+                                                                   int row, int rows, int cols,
+                                                                   int chunk32, int c,
+                                                                   uint32_t (&out_b)[4]) {
+    const int n_groups = cols >> 5;
+    const int half_d = rows >> 1;
+    const int j = row >> 1;
+    const bool is_odd = (row & 1) != 0;
+    const std::size_t group_bytes = static_cast<std::size_t>(rows) * sizeof(BlockMXFP4);
+    const uint8_t* const g_ptr =
+        codes + (static_cast<std::size_t>(e) * static_cast<std::size_t>(n_groups) +
+                 static_cast<std::size_t>(chunk32)) *
+                    group_bytes;
+    const float sc = seppia::ue8m0_to_f32(__ldg(g_ptr + row));
+    const uint8_t* const col_base = g_ptr + rows + j;
+    auto nib = [&](int k) -> uint32_t {
+        const uint8_t p = __ldg(col_base + static_cast<std::size_t>(k) * half_d);
+        return is_odd ? static_cast<uint32_t>(p >> 4) : static_cast<uint32_t>(p & 0x0Fu);
+    };
+    const uint32_t w = (nib(2 * c) | (nib(2 * c + 1) << 4)) |
+                       ((nib(8 + 2 * c) | (nib(8 + 2 * c + 1) << 4)) << 8) |
+                       ((nib(16 + 2 * c) | (nib(16 + 2 * c + 1) << 4)) << 16) |
+                       ((nib(24 + 2 * c) | (nib(24 + 2 * c + 1) << 4)) << 24);
+    uint32_t raw[4];
+    nvfp4::bf16x2_from_e2m1x4(w, raw);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        out_b[i] = pack_bf16x2(bf16_lo_to_f32(raw[i]) * sc, bf16_hi_to_f32(raw[i]) * sc);
+    }
+}
+
 template <int kH, int kI, ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_k,
           int k_tm, bool k_softcap, bool k_has_delta = false, bool k_s8tc = false,
-          bool k_nongated = false>
+          bool k_nongated = false, bool k_col_g32 = false>
 __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                                                    const float2* __restrict__ delta_gu = nullptr) {
     static_assert(!(k_split && k_nongated));
@@ -248,7 +279,10 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const uint8_t* row_ptr = g.codes + global_row[nt] * rb;
-                    if constexpr (k_fmt == ExpertFormat::mxfp4) {
+                    if constexpr (k_fmt == ExpertFormat::mxfp4 && k_col_g32) {
+                        decode_mxfp4_col_g32_chunk32_lane4(g.codes, e, local_row[nt], ne, k_cols,
+                                                           chunk32, c, b_lane[nt]);
+                    } else if constexpr (k_fmt == ExpertFormat::mxfp4) {
                         decode_mxfp4_chunk32_lane4(row_ptr, chunk32, c, b_lane[nt]);
                     } else if constexpr (is_iq_lane4_format(k_fmt)) {
                         decode_iq_chunk32_lane4<k_fmt>(row_ptr, chunk32, c, b_lane[nt]);
@@ -294,6 +328,9 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
         __syncthreads();
     }
 
+    const float wf =
+        (k_fmt != ExpertFormat::nvfp4 && !k_col_g32) ? expert_factor(g.factors, e) : 1.0f;
+
 #pragma unroll
     for (int mt = 0; mt < k_tm / 16; ++mt) {
         if (mt >= mact) continue;
@@ -305,10 +342,10 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                 const int inter_ep = kI > 0 ? kI : g.inter;
                 const int pair_base = n_tile * 64 + warp * 8 + c * 2;
                 if (kH == 0 && pair_base >= inter_ep) continue;
-                float g0 = acc[mt][0][2 * half];
-                float u0 = acc[mt][1][2 * half];
-                float g1 = acc[mt][0][2 * half + 1];
-                float u1 = acc[mt][1][2 * half + 1];
+                float g0 = acc[mt][0][2 * half] * wf;
+                float u0 = acc[mt][1][2 * half] * wf;
+                float g1 = acc[mt][0][2 * half + 1] * wf;
+                float u1 = acc[mt][1][2 * half + 1] * wf;
                 const std::size_t base_idx = static_cast<std::size_t>(pb + row) * inter_ep + pair_base;
                 if constexpr (k_has_delta) {
                     const float2 d0 = delta_gu[base_idx];
@@ -331,8 +368,8 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                 for (int nt = 0; nt < 2; ++nt) {
                     const int cl = warp * 16 + nt * 8 + c * 2;
                     if (kH == 0 && n0 + cl >= ne) continue;
-                    float c0 = acc[mt][nt][2 * half];
-                    float c1 = acc[mt][nt][2 * half + 1];
+                    float c0 = acc[mt][nt][2 * half] * wf;
+                    float c1 = acc[mt][nt][2 * half + 1] * wf;
                     if constexpr (k_mode == WgemmMode::up && k_nongated) {
                         const int inter_ep = kI > 0 ? kI : g.inter;
                         const std::size_t oi =
@@ -626,8 +663,11 @@ wgemm_q6k_bf16_kernel(const WgemmArgs g) {
     cp_async_wait<0>();
     __syncthreads();
 
-    store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, false>(
-        smem, acc, mact, n, pb, n0, tid, warp, lane, c, hidden, inter, nullptr, g.w, g.out);
+    const int ep_ne = k_is_up ? (2 * g.inter) : g.hidden;
+    const int ep_e = g.w.tiles[static_cast<int>(blockIdx.x) / (ep_ne / k_tn)].expert;
+    store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, false, false, true>(
+        smem, acc, mact, n, pb, n0, tid, warp, lane, c, g.hidden, g.inter, nullptr, g.w, g.out,
+        expert_factor(g.factors, ep_e));
 }
 
 template <WgemmMode k_mode, bool k_softcap>
@@ -666,6 +706,13 @@ void launch_wgemm_bf16_s8tc_typed(int grid, cudaStream_t stream, const WgemmArgs
     wgemm_generic_s8tc_kernel<k_fmt, k_mode, k_split, k_tm, k_softcap, false>
         <<<static_cast<unsigned>(grid), k_nt, 0, stream>>>(g, nullptr);
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <int k_tm>
+__global__ void __launch_bounds__(k_nt, k_tm <= 32 ? 2 : 1)
+wgemm_mxfp4_col_g32_down_kernel(const WgemmArgs g) {
+    wgemm_generic_body<0, 0, ExpertFormat::mxfp4, WgemmMode::down, false, 0, k_tm, false, false,
+                       false, false, true>(g);
 }
 
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_softcap>
@@ -761,6 +808,21 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
                 split, tr, grid, stream, g, delta_gu);
         });
         return;
+    }
+
+    if constexpr (!k_is_up) {
+        if (exp_layout == ExpertLayout::mxfp4_col_g32) {
+            SEPPIA_CHECK(fmt == ExpertFormat::mxfp4 && factors == nullptr &&
+                             (work.shape.hidden % 128) == 0,
+                         tag);
+            dispatch_bool(tr == 32, [&](auto tr32_c) {
+                constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
+                wgemm_mxfp4_col_g32_down_kernel<k_tm>
+                    <<<static_cast<unsigned>(grid), k_nt, 0, stream>>>(g);
+                CUDA_CHECK(cudaGetLastError());
+            });
+            return;
+        }
     }
 
     const int ne = k_is_up ? w13_rows(layout, work.shape.inter) : work.shape.hidden;

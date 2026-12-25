@@ -6,7 +6,6 @@
 
 #include <atomic>
 #include <cstdio>
-#include <random>
 
 #include <string>
 #include <utility>
@@ -64,8 +63,8 @@ class OpenAiSseWriter final : public SseWriter {
         sink_.write(sse_frame("[DONE]"));
     }
 
-    void fail(std::string_view message, int) override {
-        sink_.write(sse_frame(dump(error_body(500, message))));
+    void fail(std::string_view message, int, int status) override {
+        sink_.write(sse_frame(dump(error_body(status, message))));
         sink_.write(sse_frame("[DONE]"));
     }
 
@@ -133,8 +132,8 @@ class LegacyCompletionsSseWriter final : public SseWriter {
         sink_.write(sse_frame("[DONE]"));
     }
 
-    void fail(std::string_view message, int) override {
-        sink_.write(sse_frame(dump(error_body(500, message))));
+    void fail(std::string_view message, int, int status) override {
+        sink_.write(sse_frame(dump(error_body(status, message))));
         sink_.write(sse_frame("[DONE]"));
     }
 
@@ -156,6 +155,34 @@ class LegacyCompletionsSseWriter final : public SseWriter {
 const std::string* str_at(const Json& obj, const char* key) {
     const auto it = obj.find(key);
     return it != obj.end() && it->is_string() ? &it->get_ref<const std::string&>() : nullptr;
+}
+
+bool parse_json_object(std::string_view raw, bool allow_empty, bool zdr, Json& out,
+                       std::string& err, int max_depth) {
+    if (parse::trim_ascii(raw).empty()) {
+        if (!allow_empty) {
+            err = "request body must be a JSON object";
+            return false;
+        }
+        out = Json::object();
+        return true;
+    }
+    if (!parse::check_json_depth(raw, max_depth)) {
+        err = "JSON nesting depth exceeds maximum limit";
+        return false;
+    }
+    try {
+        out = Json::parse(raw);
+    } catch (const Json::parse_error& e) {
+        err = zdr ? std::string("invalid JSON body")
+                  : (std::string("invalid JSON body: ") + e.what());
+        return false;
+    }
+    if (!out.is_object()) {
+        err = "request body must be a JSON object";
+        return false;
+    }
+    return true;
 }
 
 std::string flatten_text_blocks(const Json& content, const char* param) {
@@ -318,14 +345,6 @@ uint64_t load_le64(const uint8_t* p) noexcept {
     return v;
 }
 
-std::string random_req_id() {
-    thread_local std::mt19937_64 rng{
-        std::random_device{}() ^ (static_cast<uint64_t>(std::random_device{}()) << 32)};
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "req_%016llx", static_cast<unsigned long long>(rng()));
-    return std::string(buf, 20);
-}
-
 }  // namespace
 
 uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noexcept {
@@ -354,9 +373,10 @@ uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noex
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
-uint64_t derive_tenant_ns(std::string_view cache_ns_header, std::string_view presented_api_key,
-                          tier::CacheIsolation isolation) noexcept {
-    if (isolation == tier::CacheIsolation::off) return 0;
+tier::TenantKey derive_tenant_key(std::string_view cache_ns_header,
+                                  std::string_view presented_api_key,
+                                  tier::CacheIsolation isolation) noexcept {
+    if (isolation == tier::CacheIsolation::off) return tier::TenantKey{0, false};
     const std::string_view key = parse::trim_ascii(presented_api_key);
     std::string_view raw = parse::trim_ascii(cache_ns_header);
     if (raw.size() > k_max_cache_ns_bytes) raw = raw.substr(0, k_max_cache_ns_bytes);
@@ -373,23 +393,18 @@ uint64_t derive_tenant_ns(std::string_view cache_ns_header, std::string_view pre
         const uint64_t h = siphash24(
             k0, k1,
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()));
-        return h != 0 ? h : 1ULL;
+        return tier::TenantKey{h != 0 ? h : 1ULL, true};
     }
     if (isolation == tier::CacheIsolation::tenant) {
         if (!key.empty()) {
             const uint64_t h = siphash24(
                 k_sip_k1, k_sip_k0,
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
-            return h != 0 ? h : 1ULL;
+            return tier::TenantKey{h != 0 ? h : 1ULL, true};
         }
-        static std::atomic<uint64_t> anon_seq{1};
-        const uint64_t seq = anon_seq.fetch_add(1, std::memory_order_relaxed);
-        uint8_t buf[8];
-        for (int i = 0; i < 8; ++i) buf[i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFFu);
-        const uint64_t h = siphash24(k_sip_k0 ^ 0x517CC1B727220A95ULL, k_sip_k1, buf);
-        return h != 0 ? h : (seq | 1ULL);
+        return tier::TenantKey{0, false};
     }
-    return 0;
+    return tier::TenantKey{0, true};
 }
 
 std::string compute_prefix_hash_hex(std::string_view model_id, uint64_t tenant_ns,
@@ -410,16 +425,16 @@ std::string compute_prefix_hash_hex(std::string_view model_id, uint64_t tenant_n
 
 std::string resolve_request_id(std::string_view incoming, bool& invalid_crlf) {
     invalid_crlf = false;
-    if (incoming.empty()) return random_req_id();
+    if (incoming.empty()) return random_request_id();
     for (unsigned char c : incoming) {
         if (c == '\r' || c == '\n') {
             invalid_crlf = true;
             return {};
         }
     }
-    if (incoming.size() > 128) return random_req_id();
+    if (incoming.size() > 128) return random_request_id();
     for (unsigned char c : incoming) {
-        if (c < 0x21 || c > 0x7E) return random_req_id();
+        if (c < 0x21 || c > 0x7E) return random_request_id();
     }
     return std::string(incoming);
 }
@@ -437,24 +452,41 @@ std::string normalize_default_effort(std::string_view raw) {
         "': expected none, off, minimal, low, medium, high, xhigh, or max");
 }
 
+namespace {
+
+int compute_answer_reserve(int max_new_tokens, int reserve_tokens, bool has_tools) noexcept {
+    if (max_new_tokens <= 1) return 0;
+    if (reserve_tokens > 0) {
+        if (max_new_tokens >= 8) {
+            constexpr int k_tool_min_reserve_tokens = 1024;
+            const int target_reserve =
+                has_tools ? std::max(reserve_tokens,
+                                     std::min(max_new_tokens / 3, k_tool_min_reserve_tokens))
+                          : reserve_tokens;
+            const int min_res = std::min(64, max_new_tokens / 2);
+            return std::min(
+                {target_reserve, max_new_tokens - 1, std::max(min_res, max_new_tokens / 3)});
+        }
+        return std::min(reserve_tokens, max_new_tokens - 1);
+    }
+    return 1;
+}
+
+}  // namespace
+
 int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_budget,
                               int reserve_tokens, bool has_tools,
                               int thinking_max_tokens) noexcept {
     if (max_new_tokens <= 0) return 0;
     if (explicit_budget.has_value()) {
-        return (*explicit_budget > 0 && *explicit_budget < max_new_tokens) ? *explicit_budget : 0;
+        if (*explicit_budget <= 0) return 0;
+        if (*explicit_budget < max_new_tokens) return *explicit_budget;
+        const int answer_reserve = compute_answer_reserve(max_new_tokens, reserve_tokens, has_tools);
+        return std::max(1, max_new_tokens - answer_reserve);
     }
     int budget = 0;
     if (reserve_tokens > 0 && max_new_tokens >= 8) {
-        constexpr int k_tool_min_reserve_tokens = 1024;
-        const int target_reserve =
-            has_tools ? std::max(reserve_tokens,
-                                 std::min(max_new_tokens / 3, k_tool_min_reserve_tokens))
-                      : reserve_tokens;
-        const int min_res = std::min(64, max_new_tokens / 2);
-        const int eff_reserve = std::min(
-            {target_reserve, max_new_tokens - 1, std::max(min_res, max_new_tokens / 3)});
-        budget = max_new_tokens - eff_reserve;
+        budget = max_new_tokens - compute_answer_reserve(max_new_tokens, reserve_tokens, has_tools);
     }
     if (thinking_max_tokens > 0 && thinking_max_tokens < max_new_tokens) {
         budget = budget > 0 ? std::min(budget, thinking_max_tokens) : thinking_max_tokens;

@@ -1,7 +1,8 @@
 #pragma once
 
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "models/common/model.h"
+#include "models/common/vision/layout.h"
 
 #include <filesystem>
 #include <memory>
@@ -45,17 +46,34 @@ struct FootprintProbeInput {
     bool has_drafter = false;
     bool use_pruned_unembed = true;
     gpu::Facts facts{};
+    bool supports_nvfp4_gemm = false;
+    int drafter_vocab_override = 0;
+    gpu::DenseRepackMode dense_repack = gpu::DenseRepackMode::auto_pick;
+    std::optional<weights::Policy> weight_policy;
+};
+
+struct VisionSource {
+    std::optional<std::filesystem::path> path;
+    vision_host::Layout layout{};
 };
 
 using RuntimeFactory = std::unique_ptr<ModelRuntime> (*)(const RuntimeConfig&, edit::Plan);
 
 struct FamilyCaps {
+    bool has_runtime = false;
     draft::Kind default_drafter = draft::Kind::none;
     bool default_drafter_requires_mtp = false;
+    bool supports_native_hybrid = false;
     bool supports_peer_vram_experts = false;
     bool supports_ablation = false;
     bool supports_vision_resident = false;
+    bool supports_tier_parking = true;
+    bool supports_per_layer_policy = false;
+    bool supports_embed_policy = false;
+    bool supports_quant_override_dir = false;
     int max_verify_nodes = 16;
+    int max_dflash2_cascade_passes = 1;
+    BatchSpec batch{};
 };
 
 static_assert(std::is_trivially_copyable_v<FamilyCaps>);
@@ -74,6 +92,7 @@ struct Family {
     Sampling (*default_sampling)() = nullptr;
     FamilyCaps caps{};
     draft::Kind (*drafter_for_path)(const std::filesystem::path&) = nullptr;
+    vision_host::Layout (*probe_vision)(const checkpoint::Bundle&, const FootprintProbeInput&) = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<Family>);
@@ -82,17 +101,23 @@ static_assert(!std::is_polymorphic_v<Family>);
 std::span<const Family> families() noexcept;
 const Family* find_family(ArchFamily id) noexcept;
 const Family* probe_family(std::string_view arch_name) noexcept;
+bool has_runtime(ArchFamily id) noexcept;
 
 ArchFamily classify_arch(std::string_view name) noexcept;
 DetectedModel detect_model(const std::filesystem::path& model_path);
 std::optional<std::filesystem::path> discover_sidecar_drafter(
     ArchFamily family, const std::filesystem::path& model_path);
+VisionSource resolve_vision(ArchFamily family, const FootprintProbeInput& in);
+gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in,
+                                    const VisionSource& vision);
 gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in);
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path);
 
 void register_factory(ArchFamily family, RuntimeFactory factory);
 
 void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan);
+void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
+                          const weights::Policy& policy, weights::DenseFormat base_dense);
 
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan);
 

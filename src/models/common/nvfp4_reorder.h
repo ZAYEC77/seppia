@@ -1,15 +1,19 @@
 #pragma once
 
 #include "core/checkpoint.h"
+#include "core/checked.h"
 #include "core/convert.h"
 #include "core/math.h"
 #include "seppia/weights.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace seppia::model {
 
@@ -65,6 +69,26 @@ struct BlockNvfp4Ggml {
 };
 static_assert(sizeof(BlockNvfp4Ggml) == 36);
 
+inline constexpr std::size_t k_nvfp4_chunk_bytes = std::size_t{32} << 20;
+
+struct Nvfp4Chunk {
+    int rows;
+    std::size_t codes;
+    std::size_t scales;
+};
+
+inline Nvfp4Chunk nvfp4_chunk(int rows, int cols) {
+    if (rows <= 0 || cols <= 0 || cols % k_nvfp4_ggml_block_elems != 0) {
+        throw std::invalid_argument("invalid NVFP4 chunk dimensions");
+    }
+    const auto src = checked::mul(cols / k_nvfp4_ggml_block_elems, sizeof(BlockNvfp4Ggml));
+    const auto codes = cols / 2;
+    const auto scales = cols / k_nvfp4_subblock_elems;
+    const auto row = checked::add(src, checked::add(codes, scales));
+    const auto n = std::clamp(k_nvfp4_chunk_bytes / row, std::size_t{1}, std::size_t(rows));
+    return {checked::narrow<int>(n), checked::mul(n, codes), checked::mul(n, scales)};
+}
+
 inline constexpr std::array<float, 16> k_e2m1_values = {
     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
@@ -89,8 +113,19 @@ void reorder_nvfp4_row(const void* ggml_blocks, int cols, uint8_t* out_codes, ui
 void reorder_nvfp4_matrix(const void* ggml_data, int rows, int cols, uint8_t* out_codes, uint8_t* out_scales);
 void reorder_nvfp4_gate_up_experts(const void* ggml_data, int experts, int inter, int hidden,
                                    uint8_t* out_codes, uint8_t* out_scales);
+void reorder_nvfp4_separate_gate_up_experts(const void* gate_ggml,
+                                            std::span<const float> gate_factors,
+                                            const void* up_ggml,
+                                            std::span<const float> up_factors, int experts,
+                                            int inter, int hidden, uint8_t* out_codes,
+                                            uint8_t* out_scales, std::span<float> out_factors);
 void reorder_nvfp4_down_experts(const void* ggml_data, int experts, int hidden, int inter,
                                 uint8_t* out_codes, uint8_t* out_scales);
+std::string gguf_nvfp4_scale_name(std::string_view weight_name);
+float read_gguf_nvfp4_dense_scale(const checkpoint::Bundle& bundle, std::string_view weight_name);
+std::vector<float> read_gguf_nvfp4_expert_scales(const checkpoint::Bundle& bundle,
+                                                 std::string_view weight_name, int num_experts,
+                                                 bool required = false);
 float pack_modelopt_nvfp4_gate_up_expert(const uint8_t* gate_codes, const uint8_t* gate_scales,
                                          float gate_scale_2, const uint8_t* up_codes,
                                          const uint8_t* up_scales, float up_scale_2, int inter,
@@ -106,5 +141,13 @@ void resolve_nvfp4_factors(std::span<const float> gguf_scale, int experts, std::
 void dequant_row_f32(weights::Storage type, const void* src, int cols, float* out, float global_scale = 1.0f);
 void dequant_nvfp4_native_row_f32(const uint8_t* codes, const uint8_t* scales, int cols, float* out,
                                   float global_scale = 1.0f);
+std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
+                                   const checkpoint::TensorInfo& info,
+                                   float global_scale = 1.0f);
+std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
+                                   std::string_view name,
+                                   float global_scale = 1.0f);
+std::vector<float> read_norm_f32(const checkpoint::Bundle& bundle, std::string_view name,
+                                 std::size_t count, bool add_one);
 
 }  // namespace seppia::model

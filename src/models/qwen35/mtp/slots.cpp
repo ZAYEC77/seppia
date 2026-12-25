@@ -25,9 +25,12 @@ namespace seppia::models::qwen35 {
 draft::SlotCaps MtpDrafter::slot_caps() const noexcept {
     if (slots_initialized_ && slot_pool_.initialized()) return slot_pool_.slot_caps();
     const int base_ctx = std::max(16, max_ctx_tokens_);
+    const std::size_t usable =
+        cuda::available_vram_above_floor(-1, rt_.runtime_config().vram_floor_bytes) +
+        (slot_pool_.initialized() ? slot_pool_.pool_bytes() : std::size_t{0});
     int planned = 1;
-    return plan_mtp_slot_caps(make_pool_spec(base_ctx), k_mtp_max_neural_slots,
-                              std::numeric_limits<std::size_t>::max(), planned);
+    return plan_mtp_slot_caps(make_pool_spec(base_ctx, usable, k_mtp_max_neural_slots),
+                              k_mtp_max_neural_slots, usable, planned);
 }
 
 void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
@@ -51,8 +54,7 @@ void MtpDrafter::warm_slots(std::span<const int> slot_counts, int verify_row_cap
     const int draft_vocab = active_draft_vocab();
     auto s = static_cast<cudaStream_t>(stream);
     batch_staging_.warm_batch_graphs(
-        draft_graphs_, slot_counts, k_base_buckets, slot_pool_.slot_count(), steps,
-        vram_floor_bytes, "qwen35::mtp: stopped boot slot graph pre-warm at VRAM floor", stream,
+        draft_graphs_, slot_counts, k_base_buckets, slot_pool_, steps, vram_floor_bytes, stream,
         [&](int exec_slots) {
             return MtpGraphKey{MtpGraphMode::batch_propose, 0, steps, draft_vocab, nullptr,
                                exec_slots, false};
@@ -246,12 +248,9 @@ draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
         if (graphs_enabled_) {
             const MtpGraphKey key{MtpGraphMode::batch_propose, 0, batch.max_effective_steps,
                                   draft_vocab, nullptr, batch.exec_slots, batch.has_stochastic};
-            const auto replay = model::capture_or_replay(draft_graphs_, key, s, run_pass);
-            if (replay.status == model::GraphReplay::fallback) {
-                perf::state().note("mtp_batch_graph_fallback",
-                                   replay.error ? replay.error : "capture_fallback");
-                run_pass();
-            }
+            model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
+                                  "mtp_batch_graph_fallback",
+                                  "qwen35::mtp: batch graph capture failed", run_pass);
         } else {
             run_pass();
         }

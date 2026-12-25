@@ -156,10 +156,12 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
     nn::Tensor<__nv_bfloat16> x_moe_pre{};
     const bool pre_moe_shortcut = !keys_only && weights_->cfg.is_moe && weights_->cfg.shortcut_moe &&
                                   weights_->ffn_pre_exp_norm != nullptr;
+    LatentMoeFork mtp_fork{};
     if (pre_moe_shortcut) {
         x_moe_pre = c.alloc<__nv_bfloat16>(rows, dim);
         nn::RmsNorm<__nv_bfloat16, float>{weights_->ffn_pre_exp_norm, m.rms_norm_eps}.forward(
             c, x, x_moe_pre);
+        rt_.fork_latent_moe(c, weights_->moe, x_moe_pre, rows, is_prefill, mtp_fork);
     }
 
     auto x_attn = c.alloc<__nv_bfloat16>(rows, dim);
@@ -368,7 +370,7 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
         auto routed_out = c.alloc<__nv_bfloat16>(rows, dim);
         nn::Tensor<const __nv_bfloat16> x_routed = pre_moe_shortcut ? x_moe_pre : x_ffn;
         rt_.run_latent_moe_exec(c, weights_->moe, x_ffn, x_routed, shared_out, routed_out, rows,
-                                is_prefill);
+                                is_prefill, &mtp_fork);
         nn::add_inplace(c, x, shared_out);
         nn::add_inplace(c, x, routed_out);
     } else {
@@ -393,10 +395,9 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
     if (use_pruned_argmax && argmax_out != nullptr && rt_.state().pruned_unembed.ready &&
         lm_head_override == nullptr) {
         if (!c.is_measuring()) {
-            const auto h = rt_.state().pruned_unembed.handle();
-            kernels::head::pruned::argmax(h_final.data, rows, h.weights, h.index, argmax_out, h.ws,
-                                          c.stream, nullptr, arch.softmax_tanh_gating,
-                                          max_prob_out);
+            rt_.state().pruned_unembed.argmax_rows(h_final.data, rows, argmax_out, c.stream,
+                                                   nullptr, arch.softmax_tanh_gating,
+                                                   max_prob_out);
         }
         return;
     }
@@ -468,8 +469,8 @@ draft::Proposal MtpDrafter::override_proposal(std::span<const int32_t> tokens, S
 
 void MtpDrafter::emit_batch_head(nn::Ctx& c, int exec_slots, int step_idx,
                                  nn::Tensor<const __nv_bfloat16> h_final, bool stochastic,
-                                 bool use_pruned_argmax,
-                                 const weights::Dense* lm_head_override) const {
+                                 bool use_pruned_argmax, const weights::Dense* lm_head_override,
+                                 int pruned_vocab_limit) const {
     const ModelConfig& m = rt_.config();
     const ArchConfig& arch = rt_.arch();
     const weights::Dense& head_w =
@@ -500,10 +501,9 @@ void MtpDrafter::emit_batch_head(nn::Ctx& c, int exec_slots, int step_idx,
     if (!stochastic && use_pruned_argmax && rt_.state().pruned_unembed.ready &&
         lm_head_override == nullptr && exec_slots <= kernels::head::pruned::k_max_batch_rows) {
         if (!c.is_measuring()) {
-            const auto h = rt_.state().pruned_unembed.handle();
-            kernels::head::pruned::argmax(h_final.data, exec_slots, h.weights, h.index,
-                                          cand_ids.data, h.ws, c.stream, nullptr,
-                                          arch.softmax_tanh_gating);
+            rt_.state().pruned_unembed.argmax_rows(h_final.data, exec_slots, cand_ids.data,
+                                                   c.stream, nullptr, arch.softmax_tanh_gating,
+                                                   nullptr, pruned_vocab_limit);
             emit_commit();
         }
         return;
@@ -621,10 +621,12 @@ void MtpDrafter::emit_batch_step(nn::Ctx& c, int rows, int bucket_slots, int ste
     nn::Tensor<__nv_bfloat16> x_moe_pre{};
     const bool pre_moe_shortcut = !keys_only && weights_->cfg.is_moe && weights_->cfg.shortcut_moe &&
                                   weights_->ffn_pre_exp_norm != nullptr;
+    LatentMoeFork mtp_fork{};
     if (pre_moe_shortcut) {
         x_moe_pre = c.alloc<__nv_bfloat16>(rows, dim);
         nn::RmsNorm<__nv_bfloat16, float>{weights_->ffn_pre_exp_norm, m.rms_norm_eps}.forward(
             c, x, x_moe_pre);
+        rt_.fork_latent_moe(c, weights_->moe, x_moe_pre, rows, false, mtp_fork);
     }
 
     auto x_attn = c.alloc<__nv_bfloat16>(rows, dim);
@@ -785,7 +787,7 @@ void MtpDrafter::emit_batch_step(nn::Ctx& c, int rows, int bucket_slots, int ste
         auto routed_out = c.alloc<__nv_bfloat16>(rows, dim);
         nn::Tensor<const __nv_bfloat16> x_routed = pre_moe_shortcut ? x_moe_pre : x_ffn;
         rt_.run_latent_moe_exec(c, weights_->moe, x_ffn, x_routed, shared_out, routed_out, rows,
-                                false);
+                                false, &mtp_fork);
         nn::add_inplace(c, x, shared_out);
         nn::add_inplace(c, x, routed_out);
     } else {
@@ -806,7 +808,15 @@ void MtpDrafter::emit_batch_step(nn::Ctx& c, int rows, int bucket_slots, int ste
         h_out_dev != nullptr ? nn::Tensor<__nv_bfloat16>{h_out_dev, rows, dim}
                              : c.alloc<__nv_bfloat16>(rows, dim);
     nn::RmsNorm<__nv_bfloat16, float>{weights_->out_norm, m.rms_norm_eps}.forward(c, x, h_final);
-    emit_batch_head(c, rows, step_idx, h_final, stochastic, use_pruned_argmax, lm_head_override);
+    const int batch_vocab_limit =
+        (use_pruned_argmax && !stochastic && lm_head_override == nullptr)
+            ? ((step_idx == 0)
+                   ? std::min(196608, m.vocab_size)
+                   : std::min(shortlist_escalated_128k_ ? k_mtp_wide_vocab : k_mtp_narrow_vocab,
+                              m.vocab_size))
+            : 0;
+    emit_batch_head(c, rows, step_idx, h_final, stochastic, use_pruned_argmax, lm_head_override,
+                    batch_vocab_limit);
 }
 
 void MtpDrafter::emit_batch_propose(nn::Ctx& c, int exec_slots, int steps, bool sparse_dsa,
@@ -990,7 +1000,7 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
         double run_prob = 1.0;
         float cum_p = 1.0f;
         int32_t cur_tok = anchor_token;
-        const bool use_step_graph = rt_.graphs_enabled() && !rt_.weights().embed_on_host;
+        const bool use_step_graph = rt_.graphs_enabled();
         for (int d = 0; d < steps; ++d) {
             const weights::Dense* step_head =
                 has_pruned ? nullptr : ((d == 0) ? head_d0_fallback : head_d1_fallback);
@@ -1039,6 +1049,9 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
                 key.dsa_horizon_bucket = h_bucket;
                 rt_.run_or_replay_step(key, emit_step);
             } else {
+                if (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0) {
+                    rt_.weights().spill_moe->begin_window(stream);
+                }
                 nn::Ctx c = nn::Ctx::over(rt_.state().decode_scratch.data(),
                                           rt_.state().decode_scratch.capacity_bytes(), stream);
                 emit_step(c);
@@ -1095,14 +1108,12 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
     bool is_q4_head = false;
     uint16_t shortlist_flags = 0;
 
-    if (!use_pruned_d0 || steps > 1) {
+    if (!use_pruned_d0) {
         const weights::Dense& draft_head = ensure_draft_lm_head(stream);
-        if (!use_pruned_d0) {
-            head_d0 = &draft_head;
-            if (draft_head.format == weights::DenseFormat::q4_0) is_q4_head = true;
-            if (draft_head.rows < m.vocab_size) {
-                shortlist_flags |= static_cast<uint16_t>(k_step_mtp_shortlist_128k);
-            }
+        head_d0 = &draft_head;
+        if (draft_head.format == weights::DenseFormat::q4_0) is_q4_head = true;
+        if (draft_head.rows < m.vocab_size) {
+            shortlist_flags |= static_cast<uint16_t>(k_step_mtp_shortlist_128k);
         }
         if (steps > 1) {
             if (draft_lm_head_64k_.data != nullptr) {
@@ -1113,7 +1124,7 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
                     shortlist_escalated_128k_
                         ? static_cast<uint16_t>(k_step_mtp_shortlist_128k)
                         : static_cast<uint16_t>(k_step_mtp_shortlist_narrow);
-            } else if (!use_pruned_d1) {
+            } else {
                 head_d1 = &draft_head;
                 if (draft_head.format == weights::DenseFormat::q4_0) is_q4_head = true;
             }
@@ -1174,6 +1185,9 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
                 }
             } else {
                 tok_in = (d == 0) ? dev_step_tok_ : (dev_prop_tokens_ + d - 1);
+            }
+            if (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0) {
+                rt_.weights().spill_moe->begin_window(stream);
             }
             const __nv_bfloat16* h_in = (d == 0) ? dev_last_h_ : dev_step_h_[d & 1];
             nn::Ctx c = nn::Ctx::over(rt_.state().decode_scratch.data(),

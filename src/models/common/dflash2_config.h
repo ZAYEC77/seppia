@@ -6,18 +6,27 @@
 #include "models/common/spec/suffix.h"
 #include "seppia/draft.h"
 #include "seppia/gpu_facts.h"
+#include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
+
+namespace seppia::checkpoint {
+class Bundle;
+struct TensorInfo;
+}  // namespace seppia::checkpoint
 
 namespace seppia::gguf {
 class File;
@@ -26,7 +35,8 @@ class File;
 namespace seppia::dflash2 {
 
 inline constexpr int k_max_block_size = 16;
-inline constexpr int k_max_batch_draft_slots = 16;
+inline constexpr int k_max_batch_draft_slots = 64;
+inline constexpr int k_min_full_ring_tokens = 4096;
 inline constexpr int k_max_batch_draft_rows = 128;
 inline constexpr int k_max_batch_draft_graphs = 64;
 inline constexpr int k_max_batch_layers = 16;
@@ -44,7 +54,6 @@ inline constexpr int k_q4_max_top_k = 32;
 inline constexpr int k_shortlist_tier0 = 98304;
 inline constexpr int k_shortlist_hot_slots = 512;
 inline constexpr int k_max_shortlist_tiers = 4;
-inline constexpr std::size_t k_compact_q4_vram_headroom_bytes = std::size_t{256} << 20;
 inline constexpr int k_exl3_shortlist_hot_strips = 64;
 inline constexpr int k_exl3_shortlist_tail_strips = 4;
 inline constexpr int k_exl3_shortlist_tier0_strips = 324;
@@ -59,38 +68,100 @@ using seppia::kernels::head::q6k_topk_blocks;
 
 constexpr std::size_t q4_lm_head_bytes(int rows, int cols) noexcept {
     if (rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
-    return static_cast<std::size_t>((rows + 15) / 16) * static_cast<std::size_t>(cols / 32) *
+    return ((static_cast<std::size_t>(rows) + 15) / 16) * static_cast<std::size_t>(cols / 32) *
            k_q4_tile_bytes;
 }
 
 constexpr int q4_topk_blocks(int prefix_vocab) noexcept {
     if (prefix_vocab <= 0) return 0;
-    const int tiles = (prefix_vocab + 15) / 16;
+    const int tiles = (prefix_vocab - 1) / 16 + 1;
     return tiles < k_q4_topk_max_blocks ? tiles : k_q4_topk_max_blocks;
 }
 
 constexpr int q4_hot_tail_blocks(int hot_count) noexcept {
     if (hot_count <= 0) return 0;
-    const int blocks = (hot_count + 3) / 4;
+    const int blocks = (hot_count - 1) / 4 + 1;
     return blocks < 128 ? blocks : 128;
+}
+
+enum class ShortlistMode : uint8_t { full, rows, compact_q4, strips };
+
+struct CompactQ4 {
+    int tier = -1;
+    int rows = 0;
+    std::size_t bytes = 0;
+};
+
+constexpr bool should_build_compact_q4(std::size_t avail_vram_bytes,
+                                       std::size_t vram_reserve_bytes,
+                                       std::size_t compact_q4_bytes) noexcept {
+    return compact_q4_bytes > 0 && avail_vram_bytes >= vram_reserve_bytes &&
+           compact_q4_bytes <= avail_vram_bytes - vram_reserve_bytes;
 }
 
 struct ShortlistTierPlan {
     std::array<int, k_max_shortlist_tiers> vocabs{};
     int count = 0;
+    std::size_t map_elems = 0;
+    int total_strips = 0;
+    std::array<CompactQ4, 2> compact{};
+
+    constexpr std::size_t map_bytes() const noexcept { return map_elems * sizeof(int32_t); }
+    constexpr int map_length(std::size_t tier) const noexcept {
+        return total_strips ? vocabs[tier] / 128 : vocabs[tier];
+    }
+    constexpr int tail_count() const noexcept {
+        return total_strips ? k_exl3_shortlist_tail_strips : 0;
+    }
+    void fill_map(std::span<int32_t> map) const;
+    constexpr int hot_slots() const noexcept {
+        return total_strips ? k_exl3_shortlist_hot_strips : k_shortlist_hot_slots;
+    }
+    constexpr std::size_t hot_pin_bytes() const noexcept {
+        return count > 1 ? static_cast<std::size_t>(count - 1) * (total_strips ? 2u : 1u) *
+                               static_cast<std::size_t>(hot_slots()) * sizeof(int32_t)
+                         : 0;
+    }
+    constexpr CompactQ4 preferred(std::size_t free_bytes = SIZE_MAX,
+                                  std::size_t reserve_bytes = 0) const noexcept {
+        for (auto it = compact.rbegin(); it != compact.rend(); ++it) {
+            if (should_build_compact_q4(free_bytes, reserve_bytes, it->bytes)) return *it;
+        }
+        return {};
+    }
 };
 
-constexpr ShortlistTierPlan plan_shortlist_tiers(int valid_vocab, int selector_top_k) noexcept {
+static_assert(std::is_trivially_copyable_v<ShortlistTierPlan>);
+
+constexpr ShortlistTierPlan plan_shortlist_tiers(int valid_vocab, int selector_top_k,
+                                                int cols = 0, int vocab_override = 0,
+                                                ShortlistMode mode = ShortlistMode::compact_q4) noexcept {
     ShortlistTierPlan plan{};
-    if (valid_vocab <= 0) return plan;
+    if (valid_vocab <= 0 || selector_top_k <= 0 || selector_top_k > valid_vocab) return plan;
     constexpr int k_min_margin = 4096;
     constexpr int k_min_step = 8192;
     constexpr int k_align = 4096;
-    const bool can_prune = (valid_vocab > k_shortlist_tier0 + k_min_margin) &&
-                           (k_shortlist_tier0 > k_shortlist_hot_slots + selector_top_k);
-    if (!can_prune) {
-        plan.vocabs[0] = valid_vocab;
+    if (vocab_override > 0 || mode == ShortlistMode::full ||
+        (mode != ShortlistMode::strips &&
+         (valid_vocab <= k_shortlist_tier0 + k_min_margin ||
+          selector_top_k >= k_shortlist_tier0 - k_shortlist_hot_slots))) {
+        plan.vocabs[0] = vocab_override > 0
+                             ? std::clamp(vocab_override, selector_top_k, valid_vocab)
+                             : valid_vocab;
         plan.count = 1;
+        return plan;
+    }
+    if (mode == ShortlistMode::strips) {
+        static_assert(k_exl3_shortlist_tier0_strips >
+                      k_exl3_shortlist_hot_strips + k_exl3_shortlist_tail_strips);
+        plan.total_strips = (valid_vocab - 1) / 128 + 1;
+        for (int strips : {k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
+                           k_exl3_shortlist_tier2_strips}) {
+            if (strips >= plan.total_strips - 32) break;
+            plan.vocabs[static_cast<std::size_t>(plan.count++)] = strips * 128;
+            plan.map_elems += static_cast<std::size_t>(strips);
+        }
+        plan.vocabs[static_cast<std::size_t>(plan.count++)] = valid_vocab;
         return plan;
     }
     auto push_tier = [&](int v) {
@@ -101,30 +172,26 @@ constexpr ShortlistTierPlan plan_shortlist_tiers(int valid_vocab, int selector_t
             v < plan.vocabs[static_cast<std::size_t>(plan.count - 1)] + k_min_step) {
             return;
         }
-        plan.vocabs[static_cast<std::size_t>(plan.count++)] = v;
+        const auto tier = static_cast<std::size_t>(plan.count);
+        plan.vocabs[tier] = v;
+        plan.map_elems += static_cast<std::size_t>(v);
+        if (mode == ShortlistMode::compact_q4 && tier < plan.compact.size() &&
+            selector_top_k <= k_q4_max_top_k) {
+            const int rows = v - k_shortlist_hot_slots;
+            const std::size_t bytes = q4_lm_head_bytes(rows, cols);
+            if (bytes > 0) plan.compact[tier] = {plan.count, rows, bytes};
+        }
+        ++plan.count;
     };
     const int t0 = k_shortlist_tier0;
     const int t1 = t0 * 2;
     push_tier(t0);
     push_tier(t1);
     const int prev = plan.vocabs[static_cast<std::size_t>(plan.count - 1)];
-    const int mid = ((prev + valid_vocab) / 2) & ~(k_align - 1);
+    const int mid = (prev + (valid_vocab - prev) / 2) & ~(k_align - 1);
     push_tier(mid);
     plan.vocabs[static_cast<std::size_t>(plan.count++)] = valid_vocab;
     return plan;
-}
-
-constexpr bool should_build_compact_q4(std::size_t avail_vram_bytes,
-                                       std::size_t vram_reserve_bytes,
-                                       std::size_t compact_q4_bytes) noexcept {
-    if (compact_q4_bytes == 0) return false;
-    std::size_t rem = avail_vram_bytes;
-    for (const std::size_t need :
-         {vram_reserve_bytes, compact_q4_bytes, k_compact_q4_vram_headroom_bytes}) {
-        if (rem < need) return false;
-        rem -= need;
-    }
-    return true;
 }
 
 constexpr int bucket_batch_slots(int active_slots, int max_slots) noexcept {
@@ -134,6 +201,8 @@ constexpr int bucket_batch_slots(int active_slots, int max_slots) noexcept {
     else if (active_slots <= 2) b = 2;
     else if (active_slots <= 4) b = 4;
     else if (active_slots <= 8) b = 8;
+    else if (active_slots <= 16) b = 16;
+    else if (active_slots <= 32) b = 32;
     else b = k_max_batch_draft_slots;
     if (b > max_slots) b = max_slots;
     return b < active_slots ? active_slots : b;
@@ -166,6 +235,11 @@ enum class TapMode : uint8_t {
     block_readout = 1,
 };
 
+struct RingOffsets {
+    std::size_t k = 0;
+    std::size_t v = 0;
+};
+
 struct Config {
     int hidden_size = 0;
     int intermediate_size = 0;
@@ -196,7 +270,12 @@ struct Config {
     std::vector<int> target_layer_ids;
     std::vector<uint8_t> layer_is_sliding;
     std::vector<uint8_t> layer_uses_rope;
+    std::string target_architecture;
 
+    int effective_vocab(int target_vocab) const noexcept {
+        const int rows = target_vocab > 0 ? std::min(vocab_size, target_vocab) : vocab_size;
+        return valid_vocab_size > 0 ? std::min(rows, valid_vocab_size) : rows;
+    }
     int num_taps() const noexcept { return static_cast<int>(target_layer_ids.size()); }
     int num_draft_tokens() const noexcept { return block_size > 1 ? block_size - 1 : 0; }
     int q_dim() const noexcept { return num_attention_heads * head_dim; }
@@ -226,17 +305,13 @@ struct Config {
         }
         return false;
     }
-    std::size_t full_attention_ring_bytes_per_token() const noexcept {
-        std::size_t full_layers = 0;
-        for (int l = 0; l < num_layers; ++l) {
-            if (!is_sliding_layer(l)) ++full_layers;
-        }
-        return full_layers * 4u * static_cast<std::size_t>(kv_dim()) * sizeof(uint16_t);
-    }
+    std::size_t full_attention_ring_bytes_per_token() const;
     int effective_ring_slots_for(int layer, int max_ctx_tokens,
                                  int full_ring_cap = 0) const noexcept;
     int effective_ring_slots(int max_ctx_tokens, int full_ring_cap = 0) const noexcept;
-    std::size_t total_kv_ring_bytes(int max_ctx_tokens, int full_ring_cap = 0) const noexcept;
+    std::size_t total_kv_ring_bytes(int max_ctx_tokens, int full_ring_cap = 0,
+                                    std::span<int> slots = {},
+                                    std::span<RingOffsets> offsets = {}) const;
     void validate() const;
 };
 
@@ -252,8 +327,6 @@ inline void validate_shared_weights(const Config& cfg, const draft::SharedWeight
     SEPPIA_CHECK(!shared.embed_on_host || shared.embed.format == weights::DenseFormat::bf16,
                  "dflash2: host embedding requires bf16 format");
 }
-
-inline constexpr std::size_t k_codebook_vram_headroom_bytes = std::size_t{512} << 20;
 
 struct CodebookLayout {
     std::size_t pred_data_off_bytes = 0;
@@ -274,8 +347,7 @@ constexpr bool should_use_host_codebooks(std::optional<bool> explicit_pref,
     if (explicit_pref.has_value()) return *explicit_pref;
     std::size_t rem = avail_vram_bytes;
     for (const std::size_t need :
-         {vram_reserve_bytes, dflash_base_vram_bytes, codebook_bytes,
-          k_codebook_vram_headroom_bytes}) {
+         {vram_reserve_bytes, dflash_base_vram_bytes, codebook_bytes}) {
         if (rem < need) return true;
         rem -= need;
     }
@@ -297,7 +369,6 @@ static_assert(!std::is_polymorphic_v<WeightFormatSpec>);
 constexpr int default_full_ring_cap(std::size_t free_above_floor_bytes,
                                     std::size_t full_ring_bytes_per_token = 0,
                                     int max_ctx_tokens = 0) noexcept {
-    if (free_above_floor_bytes == 0) return 0;
     const std::size_t ring_budget = free_above_floor_bytes / 4u;
     const std::size_t bpt =
         full_ring_bytes_per_token > 0 ? full_ring_bytes_per_token : std::size_t{8192};
@@ -305,21 +376,70 @@ constexpr int default_full_ring_cap(std::size_t free_above_floor_bytes,
     const std::size_t target =
         max_ctx_tokens > 0 ? static_cast<std::size_t>(max_ctx_tokens) : std::size_t{524288};
     if (fit_tokens >= target) return 0;
-    const std::size_t clamped = fit_tokens < std::size_t{4096} ? std::size_t{4096} : fit_tokens;
+    const std::size_t clamped = std::max<std::size_t>(k_min_full_ring_tokens, fit_tokens);
     return static_cast<int>(clamped & ~std::size_t{1023});
 }
+
+struct RuntimeFootprint {
+    std::size_t bytes = 0;
+    std::size_t headroom_bytes = 0;
+    std::size_t neural_slot_bytes = 0;
+    int max_neural_slots = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<RuntimeFootprint>);
+static_assert(!std::is_polymorphic_v<RuntimeFootprint>);
 
 std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat weight_fmt,
                                         int max_ctx_tokens, bool host_codebooks,
                                         int full_ring_cap = 0,
-                                        const WeightFormatSpec* format_spec = nullptr) noexcept;
+                                        const WeightFormatSpec* format_spec = nullptr);
+
+RuntimeFootprint estimate_dflash2_runtime_footprint(
+    const Config& cfg, weights::DenseFormat weight_fmt,
+    ShortlistMode mode = ShortlistMode::compact_q4, int vocab_override = 0, int target_vocab = 0,
+    int max_ctx_tokens = 0, int full_ring_cap = k_min_full_ring_tokens);
+
+struct PlacementInput {
+    std::filesystem::path drafter_path;
+    gpu::Facts facts{};
+    weights::Dense unembed{};
+    weights::DenseFormat format = weights::DenseFormat::bf16;
+    int target_vocab = 0;
+    int max_ctx_tokens = 0;
+    int full_ring_cap = k_min_full_ring_tokens;
+    bool embed_on_host = false;
+    std::optional<bool> host_codebooks;
+    int max_tokens = 0;
+    int vocab_override = 0;
+
+    int effective_max_tokens(const Config& cfg) const noexcept {
+        return max_tokens > 0 ? std::min(max_tokens, cfg.num_draft_tokens()) : cfg.num_draft_tokens();
+    }
+};
+
+using MeasurePlacementsFn = std::vector<draft::Placement> (*)(const PlacementInput&);
+std::vector<draft::Placement> measure_placements(const PlacementInput& in);
+draft::Placement resize_placement(const Config& cfg, draft::Placement choice, int max_ctx_tokens);
+
+using ArchMatcherFn = bool (*)(std::string_view lower_arch) noexcept;
 
 Config parse_config_json(std::string_view json_text);
 Config parse_config_gguf(const gguf::File& file);
 Config load_config(const std::filesystem::path& checkpoint_path);
+bool is_compatible(const Config& cfg, const ModelConfig& model_cfg,
+                   ArchMatcherFn arch_matcher = nullptr) noexcept;
+const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle, std::string_view name);
+const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,
+                                             std::string_view name);
+void check_tensor_shape(const checkpoint::TensorInfo& info, std::initializer_list<int64_t> want);
+void read_tensor_bf16_into(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t,
+                           uint16_t* dst, std::size_t expect_elems);
 std::optional<std::filesystem::path> resolve_checkpoint_path(const std::filesystem::path& path);
 bool is_dflash2_checkpoint(const std::filesystem::path& path);
-std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::path& model_path);
+std::optional<std::filesystem::path> discover_checkpoint(
+    const std::filesystem::path& model_path, const ModelConfig* model_cfg = nullptr,
+    ArchMatcherFn arch_matcher = nullptr);
 bool wants_hybrid_dflash2(draft::Kind kind, const draft::Settings& settings,
                           const std::filesystem::path& model_path);
 

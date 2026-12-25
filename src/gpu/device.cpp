@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/memory.h"
+#include "core/os.h"
 #include "kernels/common/l2.h"
 
 #include <cuda_runtime.h>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace seppia::gpu {
 
@@ -36,6 +38,11 @@ Facts read(int device_index) {
     const std::size_t name_len = std::min(std::strlen(prop.name), f.name.size() - 1);
     std::memcpy(f.name.data(), prop.name, name_len);
     f.name[name_len] = '\0';
+    if (cudaDeviceGetPCIBusId(f.pci_bus_id.data(), static_cast<int>(f.pci_bus_id.size()),
+                              device_index) != cudaSuccess) {
+        (void)cudaGetLastError();
+        f.pci_bus_id[0] = '\0';
+    }
     f.cc_major = prop.major;
     f.cc_minor = prop.minor;
     f.sms = prop.multiProcessorCount;
@@ -100,6 +107,22 @@ Facts read(int device_index) {
                                  cudaGetErrorString(err) + ")");
     }
 
+    int can_map_host = 0;
+    if (cudaDeviceGetAttribute(&can_map_host, cudaDevAttrCanMapHostMemory, device_index) ==
+        cudaSuccess) {
+        f.can_map_host_memory = (can_map_host != 0);
+    }
+
+    int integrated = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_index));
+    f.is_unified_memory = (integrated != 0);
+
+    int tcc_driver = 0;
+    if (os::k_is_windows) {
+        CUDA_CHECK(cudaDeviceGetAttribute(&tcc_driver, cudaDevAttrTccDriver, device_index));
+    }
+    f.is_wddm = resolve_is_wddm(os::k_is_windows, os::is_wsl(), f.is_unified_memory, tcc_driver);
+
     int coop = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, device_index));
 
@@ -134,6 +157,27 @@ Facts read(int device_index) {
            });
 
     return f;
+}
+
+std::vector<std::string> device_pci_bus_ids() {
+    if (!cuda::has_driver()) return {};
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+        (void)cudaGetLastError();
+        return {};
+    }
+    std::vector<std::string> out;
+    out.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        char buf[32]{};
+        if (cudaDeviceGetPCIBusId(buf, static_cast<int>(sizeof(buf)), i) == cudaSuccess) {
+            out.emplace_back(buf);
+        } else {
+            (void)cudaGetLastError();
+            out.emplace_back();
+        }
+    }
+    return out;
 }
 
 }  // namespace seppia::gpu

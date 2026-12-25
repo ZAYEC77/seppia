@@ -9,6 +9,7 @@ namespace seppia::gpu {
 
 struct Facts {
     std::array<char, 128> name{};
+    std::array<char, 32> pci_bus_id{};
     int cc_major = 0;
     int cc_minor = 0;
     int sms = 0;
@@ -32,6 +33,9 @@ struct Facts {
     bool has_coop_launch = false;
     bool has_graph_conditionals = false;
     bool has_block_scaled_mma = false;
+    bool can_map_host_memory = false;
+    bool is_unified_memory = false;
+    bool is_wddm = false;
     int max_cluster_size = 1;
 
     constexpr int cc() const noexcept { return cc_major * 10 + cc_minor; }
@@ -57,6 +61,12 @@ static_assert(std::is_trivially_copyable_v<FactsFlagInput>);
 static_assert(!std::is_polymorphic_v<FactsFlagInput>);
 
 void compute_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept;
+
+constexpr bool resolve_is_wddm(bool is_windows, bool is_wsl, bool is_integrated,
+                               int tcc_driver) noexcept {
+    if (is_integrated) return false;
+    return is_wsl || (is_windows && tcc_driver == 0);
+}
 
 constexpr bool has_sm120a_image(int cc) noexcept {
 #if defined(SEPPIA_HAS_SM120F)
@@ -93,6 +103,7 @@ enum class L2PersistMode : uint8_t { off, active_state };
 enum class PdlMode : uint8_t { off, on };
 enum class VisionFormat : uint8_t { auto_pick, bf16, fp8, mxfp8, int8, nvfp4, int4 };
 enum class VisionMode : uint8_t { off, resident, dynamic };
+enum class KvResidentMode : uint8_t { off, auto_pick, fixed };
 
 struct Paths {
     AttnPath attn = AttnPath::atomic_reduce;

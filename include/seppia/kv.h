@@ -52,7 +52,7 @@ static_assert([]() constexpr noexcept {
     return true;
 }());
 
-inline constexpr int k_max_full_visits = 128;
+inline constexpr int k_max_full_visits = 256;
 inline constexpr int k_seal_sink_tokens = 128;
 inline constexpr int k_seal_ring_tokens = 256;
 inline constexpr int k_seal_eff_tail_tokens = 240;
