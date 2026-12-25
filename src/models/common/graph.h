@@ -207,6 +207,8 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries>& cache, co
 
     cache.touch(next);
     if (slot) {
+        perf::state().note("step_graph_lru_evict",
+                           "step graph cache full; evicting least-recently-used graph");
         slot->graph.release();
         *slot = std::move(next);
     } else {

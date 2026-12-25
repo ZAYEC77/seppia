@@ -2520,10 +2520,10 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         tokens <= k_max_step_rows &&
         kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, cache_chunk_m, shape);
     const bool can_s8tc =
-        !is_prefill && !has_expert_lora &&
+        !is_prefill && !use_spill_moe && !has_expert_lora &&
         (chunk_s8tc_cache || kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape));
     const bool can_nvfp4 =
-        !is_prefill && !has_expert_lora &&
+        !is_prefill && !use_spill_moe && !has_expert_lora &&
         kernels::moe::supports_nvfp4_bf16tc_decode(lw.moe.experts, tokens, shape);
     const bool allow_chunked_decode =
         (lw.moe.experts.w13_format == weights::ExpertFormat::nvfp4 ||
@@ -2546,7 +2546,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const kernels::moe::SharedExpert sh_spec{lw.moe.shared_gate, lw.moe.shared_up,
                                              lw.moe.shared_down, shared_out.data};
     const bool use_sh9 =
-        !use_prefill_moe && !has_expert_lora && piggyback_gate && !cache.active() &&
+        !use_prefill_moe && !use_spill_moe && !has_expert_lora && piggyback_gate && !cache.active() &&
         kernels::moe::supports_fused_s8tc_shared_decode(lw.moe.experts, sh_spec, tokens, shape);
     const bool fused_s8tc = !use_prefill_moe && can_s8tc;
     const bool fused_nvfp4 = !use_prefill_moe && !fused_s8tc && can_nvfp4;
@@ -2647,7 +2647,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const cudaStream_t main_stream = c.stream;
         const bool is_exl3_moe = lw.moe.experts.w13_format == weights::ExpertFormat::exl3 ||
                                  lw.moe.experts.w2_format == weights::ExpertFormat::exl3;
-        const bool use_exl3_v2 = !cache.active() && !has_expert_lora &&
+        const bool use_exl3_v2 = !use_spill_moe && !cache.active() && !has_expert_lora &&
                                  kernels::moe::exl3_supports_v2(lw.moe.experts, tokens, shape);
         SEPPIA_CHECK(!is_exl3_moe || use_exl3_v2,
                      "qwen4: EXL3 MoE decode requires V2-compatible 4-bit stripped experts");
@@ -2756,8 +2756,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             if (hc_cache != nullptr) hc_cache->valid = false;
             return;
         }
+        const bool spill_wave_decode = use_spill_moe && tokens > k_spill_max_decode_rows;
         cudaEvent_t down_ready = nullptr;
-        if (use_spill_moe) {
+        if (use_spill_moe && !spill_wave_decode) {
             weights_->spill_moe->record_layer_ring(lw.moe.spill_index, tokens, top_idx.data,
                                                    slot_idx.data,
                                                    reinterpret_cast<const uint16_t*>(x.data),
@@ -2782,7 +2783,25 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const bool fused_nvfp4_hc_write =
             fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
             hc_count == k_hc_count && shared_out.cols == hidden && shared_gate.cols == 1;
-        if (use_exl3_v2) {
+        if (spill_wave_decode) {
+            for (int row0 = 0; row0 < tokens; row0 += k_spill_max_decode_rows) {
+                const int wave = spill_decode_wave_rows(tokens, row0);
+                const std::size_t x_off =
+                    static_cast<std::size_t>(row0) * static_cast<std::size_t>(hidden);
+                const std::size_t k_off =
+                    static_cast<std::size_t>(row0) * static_cast<std::size_t>(shape.top_k);
+                weights_->spill_moe->record_layer_ring(
+                    lw.moe.spill_index, wave, top_idx.data + k_off, slot_idx.data + k_off,
+                    x_u16 + x_off, c.stream, use_pdl, row0 == 0);
+                const nn::Tensor<const __nv_bfloat16> x_wave{x.data + x_off, wave, hidden};
+                moe.decode_chunked(c, x_wave, slot_idx.data + k_off, top_wts.data + k_off,
+                                   moe_acc.data + x_off, mws);
+                const bool is_last_wave = (row0 + wave >= tokens);
+                weights_->spill_moe->record_layer_merge(
+                    lw.moe.spill_index, wave, top_idx.data + k_off, top_wts.data + k_off,
+                    moe_acc.data + x_off, false, nullptr, 0, c.stream, use_pdl, is_last_wave);
+            }
+        } else if (use_exl3_v2) {
             moe_slots_f32 = kernels::moe::exl3_up_down_slots(
                 x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, exl3_ws.data, exl3_ws.bytes,
                 mpol, c.stream, shape);

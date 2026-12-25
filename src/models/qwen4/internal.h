@@ -56,12 +56,12 @@ namespace seppia::models::qwen4 {
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
-inline constexpr int k_max_checkpoint_slots = 32;
+inline constexpr int k_max_checkpoint_slots = models::k_max_checkpoint_slots;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
 inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
-inline constexpr int k_step_graph_cache_cap = 160;
+inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr int k_short_prefill_tokens = 16;
 
 struct StepInDev {

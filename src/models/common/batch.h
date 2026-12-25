@@ -31,6 +31,7 @@ constexpr bool wants_logprobs(const Sampling& s) noexcept {
 }
 
 inline constexpr int k_max_active_slots = kernels::k_max_active_slots;
+inline constexpr int k_max_checkpoint_slots = k_max_active_slots;
 inline constexpr int k_max_spec_verify_rows = kernels::k_max_spec_verify_rows;
 
 using gpu::floor_verify_bucket_rows;

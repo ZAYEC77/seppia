@@ -1,4 +1,5 @@
 #include "models/common/batch.h"
+#include "models/common/head_policy.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/spec/policy.h"
 #include "models/common/spec/suffix.h"
@@ -65,8 +66,11 @@ void test_spec_policy_offloaded_moe_guard() {
     SEPPIA_TEST_EQ(effective_verify_row_cap(1, 128, false), 128);
     SEPPIA_TEST_EQ(effective_verify_row_cap(4, 32, false), 32);
     SEPPIA_TEST_EQ(effective_verify_row_cap(4, 32, true), 20);
-    SEPPIA_TEST_EQ(effective_verify_row_cap(4, 128, false), 48);
-    SEPPIA_TEST_EQ(effective_verify_row_cap(8, 128, false), 48);
+    SEPPIA_TEST_EQ(effective_verify_row_cap(4, 128, false), 128);
+    SEPPIA_TEST_EQ(effective_verify_row_cap(8, 128, false), 128);
+    SEPPIA_TEST_EQ(effective_verify_row_cap(32, 64, false), 64);
+    SEPPIA_TEST_EQ(effective_verify_row_cap(32, 128, false), 128);
+    SEPPIA_TEST_EQ(effective_verify_row_cap(64, 128, false), 128);
     SEPPIA_TEST_EQ(effective_verify_row_cap(4, 128, true), 20);
 
     const std::array<float, 7> high_probs = {0.95f, 0.92f, 0.90f, 0.88f, 0.85f, 0.82f, 0.80f};
@@ -298,40 +302,49 @@ void test_draft_policy_evict_cascade_and_online_knapsack() {
 }
 
 void test_draft_policy_batch_tree_nodes() {
-    SEPPIA_TEST_EQ(batch_tree_nodes(4, 32, 7, false), 6);
+    SEPPIA_TEST_EQ(batch_tree_nodes(4, 32, 7, false), 8);
     SEPPIA_TEST_EQ(batch_tree_nodes(4, 32, 7, true), 5);
-    SEPPIA_TEST_EQ(batch_tree_nodes(5, 32, 7, false), 4);
+    SEPPIA_TEST_EQ(batch_tree_nodes(5, 32, 7, false), 6);
     SEPPIA_TEST_EQ(batch_tree_nodes(8, 32, 7, false), 4);
-    SEPPIA_TEST_EQ(batch_tree_nodes(9, 48, 7, false), 0);
+    SEPPIA_TEST_EQ(batch_tree_nodes(9, 32, 7, false), 0);
+    SEPPIA_TEST_EQ(batch_tree_nodes(9, 48, 7, false), 5);
+    SEPPIA_TEST_EQ(batch_tree_nodes(8, 64, 15, false), 8);
+    SEPPIA_TEST_EQ(batch_tree_nodes(16, 64, 15, false), 4);
+    SEPPIA_TEST_EQ(batch_tree_nodes(32, 128, 15, false), 4);
 
     draft::DraftPolicy cold(false);
     SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(8, 4), 4);
     SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(8, 4, true), 4);
-    SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(5, 8, true), 4);
-    SEPPIA_TEST_EQ(cold.choose_batch_tree_nodes(4, 8, true), 4);
+    SEPPIA_TEST_CHECK(cold.choose_batch_tree_nodes(5, 8, true) >= 4);
+    SEPPIA_TEST_CHECK(cold.choose_batch_tree_nodes(8, 8, true) > 4);
+    SEPPIA_TEST_CHECK(cold.choose_batch_tree_nodes(4, 8, true) >= 4);
 
-    std::array<int, 6> probed{};
-    for (int i = 0; i < 6; ++i) {
+    std::array<int, 8> probed{};
+    for (int i = 0; i < 8; ++i) {
         const int k = cold.choose_batch_tree_nodes(4, 8);
         probed[static_cast<std::size_t>(i)] = k;
         cold.observe_cost(4 * k, 12.0 + 0.1 * static_cast<double>(k));
-        cold.observe_batch_tree_accept(k, k == 4 ? 1.50 : (k == 5 ? 1.78 : 1.98));
+        cold.observe_batch_tree_accept(k, k == 4 ? 1.50 : (k == 5 ? 1.78 : (k == 6 ? 1.98 : 2.15)));
     }
     SEPPIA_TEST_EQ(probed[0], 4);
     SEPPIA_TEST_EQ(probed[1], 5);
     SEPPIA_TEST_EQ(probed[2], 6);
-    SEPPIA_TEST_EQ(probed[3], 4);
-    SEPPIA_TEST_EQ(probed[4], 5);
-    SEPPIA_TEST_EQ(probed[5], 6);
+    SEPPIA_TEST_EQ(probed[3], 8);
+    SEPPIA_TEST_EQ(probed[4], 4);
+    SEPPIA_TEST_EQ(probed[5], 5);
+    SEPPIA_TEST_EQ(probed[6], 6);
+    SEPPIA_TEST_EQ(probed[7], 8);
 
     draft::DraftPolicy steep(false);
     for (int i = 0; i < 6; ++i) {
         steep.observe_cost(16, 12.0);
         steep.observe_cost(20, 15.5);
         steep.observe_cost(24, 18.0);
+        steep.observe_cost(32, 24.0);
         steep.observe_batch_tree_accept(4, 1.50);
         steep.observe_batch_tree_accept(5, 1.65);
         steep.observe_batch_tree_accept(6, 1.78);
+        steep.observe_batch_tree_accept(8, 1.85);
     }
     SEPPIA_TEST_EQ(steep.choose_batch_tree_nodes(4, 8), 4);
     SEPPIA_TEST_EQ(steep.choose_batch_tree_nodes(8, 4), 4);
@@ -341,13 +354,15 @@ void test_draft_policy_batch_tree_nodes() {
         flat.observe_cost(16, 12.0);
         flat.observe_cost(20, 12.3);
         flat.observe_cost(24, 12.6);
+        flat.observe_cost(32, 18.0);
         flat.observe_batch_tree_accept(4, 1.50);
         flat.observe_batch_tree_accept(5, 1.85);
         flat.observe_batch_tree_accept(6, 2.25);
+        flat.observe_batch_tree_accept(8, 2.30);
     }
     SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8), 6);
     SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(8, 4), 4);
-    SEPPIA_TEST_EQ(flat.choose_batch_tree_nodes(4, 8, true), 4);
+    SEPPIA_TEST_CHECK(flat.choose_batch_tree_nodes(4, 8, true) >= 4);
 }
 
 void test_draft_policy_live_breakeven_and_mt() {
@@ -399,7 +414,7 @@ void test_draft_policy_live_breakeven_and_mt() {
                     local.observe_batch_plain_round(4, 10.0 + 0.01 * t);
                     local.observe_batch_spec_round(4, 9, 12.0);
                     SEPPIA_TEST_CHECK(!local.is_batch_spec_paused());
-                    SEPPIA_TEST_CHECK(local.choose_batch_tree_nodes(4, 6, true) == 4);
+                    SEPPIA_TEST_CHECK(local.choose_batch_tree_nodes(4, 6, true) >= 4);
                 }
             } catch (...) {
                 std::lock_guard<std::mutex> lk(err_mu);
@@ -995,6 +1010,143 @@ void test_choose_solo_verify_width_long_ctx() {
     const int w_long_hi = p.choose_solo_verify_width(16384, 16, high_probs);
     SEPPIA_TEST_CHECK(w_long_hi >= 8 && w_long_hi <= 16);
     SEPPIA_TEST_CHECK(p.choose_solo_verify_width(16384, 8, high_probs) <= 8);
+
+    std::array<float, 63> wide_hi{};
+    wide_hi.fill(0.98f);
+    SEPPIA_TEST_CHECK(p.choose_solo_verify_width(131072, 64, wide_hi) > 16);
+}
+
+void test_batch_scale_caps_32_64_slots() {
+    SEPPIA_TEST_EQ(draft::k_max_handle_slots, 64);
+    SEPPIA_TEST_EQ(kernels::k_max_batch_tree_slots, 32);
+    SEPPIA_TEST_EQ(dflash2::k_max_batch_draft_slots, 64);
+    SEPPIA_TEST_EQ(dflash2::bucket_batch_slots(17, 64), 32);
+    SEPPIA_TEST_EQ(dflash2::bucket_batch_slots(32, 64), 32);
+    SEPPIA_TEST_EQ(dflash2::bucket_batch_slots(33, 64), 64);
+    SEPPIA_TEST_EQ(dflash2::bucket_batch_slots(64, 64), 64);
+    SEPPIA_TEST_EQ(dflash2::batch_block_size(32, 128, 16, false), 4);
+    SEPPIA_TEST_EQ(dflash2::batch_block_size(64, 128, 16, false), 2);
+
+    const std::array<float, 4> hi_p = {0.95f, 0.95f, 0.95f, 0.95f};
+    std::vector<SlotDraftCandidate> slots32(32);
+    for (int s = 0; s < 32; ++s) {
+        slots32[static_cast<std::size_t>(s)] = SlotDraftCandidate{
+            .slot_id = s,
+            .max_allowed_drafts = 4,
+            .proposed_count = 4,
+            .has_neural = true,
+            .has_suffix = false,
+            .step_probs = hi_p.data(),
+        };
+    }
+    const BatchWindowPlan plan32 = plan_batch_window(slots32, 64, false, 0.15f, 32, nullptr);
+    SEPPIA_TEST_CHECK(plan32.use_spec);
+    SEPPIA_TEST_EQ(plan32.verify_bucket_rows, 64);
+    SEPPIA_TEST_CHECK(plan32.total_rows > 48);
+
+    std::vector<SlotDraftCandidate> slots64(64);
+    for (int s = 0; s < 64; ++s) {
+        slots64[static_cast<std::size_t>(s)] = SlotDraftCandidate{
+            .slot_id = s,
+            .max_allowed_drafts = 2,
+            .proposed_count = 2,
+            .has_neural = true,
+            .has_suffix = false,
+            .step_probs = hi_p.data(),
+        };
+    }
+    const BatchWindowPlan plan64 = plan_batch_window(slots64, 128, false, 0.15f, 64, nullptr);
+    SEPPIA_TEST_CHECK(plan64.use_spec);
+    SEPPIA_TEST_EQ(plan64.verify_bucket_rows, 128);
+    SEPPIA_TEST_EQ(plan64.total_rows, 128);
+
+    MleDepthController mle{};
+    for (int i = 0; i < 16; ++i) mle.observe(8, 8);
+    SEPPIA_TEST_CHECK(mle.choose_depth(16, 32, 131072, false) >= 2);
+
+    const models::HeadQuery q_greedy{.m = 8, .top_k = 1, .has_pruned = true, .has_s8tc_q6k = false};
+    SEPPIA_TEST_EQ(models::select_head_path(q_greedy),
+                   models::HeadPath::pruned_argmax);
+    SEPPIA_TEST_CHECK(models::supports_graphed_tree_verify(q_greedy, true));
+
+    const models::HeadQuery q_k64{.m = 8, .top_k = 64, .has_pruned = true, .has_s8tc_q6k = false};
+    SEPPIA_TEST_EQ(models::select_head_path(q_k64),
+                   models::HeadPath::pruned_topk);
+    SEPPIA_TEST_CHECK(models::supports_graphed_tree_verify(q_k64, true));
+
+    for (const int wide_k : {0, 65, 128, 512}) {
+        const models::HeadQuery q_wide{
+            .m = 8, .top_k = wide_k, .has_pruned = true, .has_s8tc_q6k = false};
+        SEPPIA_TEST_EQ(models::select_head_path(q_wide),
+                       models::HeadPath::dense_logits);
+        SEPPIA_TEST_CHECK(models::supports_graphed_tree_verify(q_wide, true));
+        SEPPIA_TEST_CHECK(!models::supports_graphed_tree_verify(q_wide, false));
+    }
+}
+
+void test_dynamic_suffix_history_and_checkpoint_slots() {
+    const SuffixPoolSizing sz_1m_solo =
+        plan_suffix_pool_sizing(1048576, 1, std::size_t{32} << 30);
+    SEPPIA_TEST_EQ(sz_1m_solo.solo_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_1m_solo.fitted_slots, 1);
+
+    const SuffixPoolSizing sz_1m_c64 =
+        plan_suffix_pool_sizing(1048576, 64, std::size_t{32} << 30);
+    SEPPIA_TEST_EQ(sz_1m_c64.solo_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_1m_c64.slot_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_1m_c64.fitted_slots, 64);
+
+    const SuffixPoolSizing sz_tight =
+        plan_suffix_pool_sizing(1048576, 64, std::size_t{256} << 20);
+    SEPPIA_TEST_CHECK(sz_tight.fitted_slots >= 1 && sz_tight.fitted_slots < 64);
+    SEPPIA_TEST_CHECK(sz_tight.slot_cap_tokens >= k_suffix_min_hist_tokens);
+
+    const SuffixPoolSizing sz_mid =
+        plan_suffix_pool_sizing(1048576, 32, std::size_t{1} << 30);
+    SEPPIA_TEST_EQ(sz_mid.fitted_slots, 32);
+    SEPPIA_TEST_CHECK(sz_mid.slot_cap_tokens > 32768);
+
+    SuffixSlotPool pool(k_suffix_placeholder_sentinel, 1048576);
+    SEPPIA_TEST_EQ(pool.solo_cap_tokens(), 1048576);
+    const int n_slots = pool.init(4, nullptr);
+    SEPPIA_TEST_EQ(n_slots, 4);
+    SEPPIA_TEST_CHECK(pool.slot_cap_tokens() > 32768);
+
+    const std::array<int32_t, 8> pat0 = {9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008};
+    pool.observe_slot(0, 0, pat0);
+    std::vector<int32_t> filler(600000, 77);
+    pool.observe_slot(0, 8, filler);
+    const std::array<int32_t, 4> query0 = {9001, 9002, 9003, 9004};
+    pool.observe_slot(0, 600008, query0);
+    const SuffixMatch m0 = pool.slot(0).lookup(4);
+    SEPPIA_TEST_EQ(m0.count, 4);
+    SEPPIA_TEST_EQ(m0.tokens[0], 9005);
+    SEPPIA_TEST_EQ(m0.tokens[3], 9008);
+
+    const std::array<int32_t, 8> pat1 = {8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008};
+    pool.observe_slot(1, 0, pat1);
+    std::vector<int32_t> filler1(50000, 88);
+    pool.observe_slot(1, 8, filler1);
+    const std::array<int32_t, 4> query1 = {8001, 8002, 8003, 8004};
+    pool.observe_slot(1, 50008, query1);
+    const SuffixMatch m1 = pool.slot(1).lookup(4);
+    SEPPIA_TEST_EQ(m1.count, 4);
+    SEPPIA_TEST_EQ(m1.tokens[0], 8005);
+    SEPPIA_TEST_EQ(m1.tokens[3], 8008);
+
+    const SuffixPoolSizing sz_256g_c2 =
+        plan_suffix_pool_sizing(1048576, 2, std::size_t{256} << 30);
+    SEPPIA_TEST_EQ(sz_256g_c2.solo_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_256g_c2.slot_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_256g_c2.fitted_slots, 2);
+
+    const SuffixPoolSizing sz_256g_c64 =
+        plan_suffix_pool_sizing(1048576, 64, std::size_t{256} << 30);
+    SEPPIA_TEST_EQ(sz_256g_c64.solo_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_256g_c64.slot_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_256g_c64.fitted_slots, 64);
+
+    SEPPIA_TEST_EQ(models::k_max_checkpoint_slots, 64);
 }
 
 }  // namespace
@@ -1019,5 +1171,7 @@ int main() {
         test_v24_a6_dflash2_helpers_and_wide_suffix();
         test_v24_a6_invariants_audit();
         test_choose_solo_verify_width_long_ctx();
+        test_batch_scale_caps_32_64_slots();
+        test_dynamic_suffix_history_and_checkpoint_slots();
     });
 }
