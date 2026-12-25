@@ -59,6 +59,44 @@ The version and both archive hashes live in `nix/release.json`. Nix verifies
 the SHA-256 of each download; `flake.lock` fixes the nixpkgs dependency
 revision (and thus the source-build toolkit).
 
+### Run AtomicChat Muse Glimmer (GGUF)
+
+With a configured NVIDIA driver, launch the text-only preset in one command:
+
+~~~sh
+nix run .#atomic-chat-muse-glimmer
+# Or directly from the repository:
+nix run github:sfumato-ai/seppia#atomic-chat-muse-glimmer
+
+# Customize quantization and context:
+nix run .#atomic-chat-muse-glimmer -- --quant Q4_K_M --ctx auto:131072
+nix run .#atomic-chat-muse-glimmer -- --help
+~~~
+
+The launcher selects the pinned official binary (CUDA 13.4 on R580+, CUDA 12.8
+on R570+), runs `doctor`, then downloads only one GGUF from
+[AtomicChat](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF).
+The model revision and SHA-256 are pinned, interrupted downloads resume and
+concurrent launchers share a download lock. The cache is
+`${XDG_DATA_HOME:-$HOME/.local/share}/seppia/models/muse-glimmer-uncensored`,
+outside the Nix store; use `--model-dir` to select another location.
+A checksum mismatch stops before inference; move an invalid cached model aside
+or remove an invalid completed `.part` file before retrying.
+
+Default `Q4_K_M` needs 16.9 GB disk space for the GGUF alone; allow extra space
+for the Nix closure and VRAM for KV/cache overhead. `Q3_K_M` (13.7 GB) and
+`Q5_K_M` (19.8 GB) are also available. The default `--ctx auto:32768` fits
+the available VRAM up to 32,768 tokens; use `--ctx auto:131072` to raise
+the cap. `--cuda cu128` allows the compatible release on newer drivers;
+`--device` and `--port` select the CUDA device and local HTTP port.
+
+Open http://127.0.0.1:8003 after the server starts (OpenAI API at `/v1`).
+The preset keeps the server local, uses INT8 KV, one slot, and disables
+vision/drafting for the initial compatibility run. Stop with Ctrl+C; restart
+with the same command to reuse the model. For other inference flags use
+`seppia-bin-cu134` / `seppia-bin-cu128` directly with the cached GGUF.
+The launcher CI uses small offline fixtures, not live GPU inference.
+
 ### Automatic binary release updates
 
 The **Update Nix binary release** workflow checks the official upstream
@@ -168,6 +206,7 @@ cmake --build --preset sm86 --target seppia
 nix flake check --no-build --no-update-lock-file
 # Run one check or the complete matrix (the latter builds both CUDA variants).
 nix build .#checks.x86_64-linux.module -L
+nix build .#checks.x86_64-linux.atomic-chat-muse-glimmer -L
 nix build .#checks.x86_64-linux.cpu -L
 nix build .#checks.x86_64-linux.binary-cu134 -L
 nix flake check -L

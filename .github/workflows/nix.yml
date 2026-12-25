@@ -49,6 +49,10 @@ jobs:
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       - run: nix flake check --no-build --no-update-lock-file --show-trace
       - run: nix build .#checks.x86_64-linux.module -L --no-update-lock-file
+      - name: Model launcher smoke and offline tests
+        run: |
+          nix run .#atomic-chat-muse-glimmer -- --help
+          nix build .#checks.x86_64-linux.atomic-chat-muse-glimmer -L --no-update-lock-file
 
   check:
     name: Nix check (${{ matrix.check }})

@@ -21,6 +21,10 @@
       bin134 = binary "cu134";
       bin128 = binary "cu128";
       module = import ./nix/module.nix self;
+      flakeRef = "path:${self.outPath}";
+      atomicChatMuseGlimmer = import ./nix/atomic-chat-muse-glimmer.nix {
+        inherit pkgs flakeRef;
+      };
       smoke = package: toolkit: expectedVersion: pkgs.callPackage ./nix/smoke.nix {
         inherit package toolkit expectedVersion;
       };
@@ -35,6 +39,11 @@
         # Single-architecture builds keep CI and local development inexpensive.
         seppia-sm86 = cu134.override { cudaArchitectures = [ "86" ]; };
         seppia-cu128-sm86 = cu128.override { cudaArchitectures = [ "86" ]; };
+      };
+
+      apps.${system}.atomic-chat-muse-glimmer = {
+        type = "app";
+        program = pkgs.lib.getExe atomicChatMuseGlimmer;
       };
 
       nixosModules = {
@@ -55,6 +64,9 @@
       checks.${system} = {
         cpu = pkgs.callPackage ./nix/cpu-tests.nix { inherit version; };
         module = import ./nix/module-test.nix { inherit pkgs nixpkgs system module; };
+        atomic-chat-muse-glimmer = import ./nix/atomic-chat-muse-glimmer-test.nix {
+          inherit pkgs flakeRef;
+        };
         binary-cu134 = smoke bin134 "13.4" bin134.version;
         binary-cu128 = smoke bin128 "12.8" bin128.version;
         source-cu134 = smoke self.packages.${system}.seppia-sm86 "13.4" null;
