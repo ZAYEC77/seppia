@@ -112,8 +112,7 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
     const ExpertFormat fmt = expert.w13_format;
     Expert up_ex = expert;
     up_ex.w2_format = fmt;
-    up_ex.w13_layout = ExpertLayout::row_major;
-    up_ex.w2_layout = ExpertLayout::row_major;
+    up_ex.w2_layout = expert.w13_layout;
     const int max_m = std::max(
         k_max_m, decode_chunk_limit(up_ex, shape, false, false, delta_gu != nullptr, false));
     SEPPIA_CHECK(m >= 1 && m <= max_m, "moe::up: m out of range");
@@ -130,14 +129,14 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
         SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: mxfp8_block32 requires w13_scale");
         SEPPIA_CHECK((shape.hidden % 32) == 0 && (shape.inter % 32) == 0,
                      "moe::up: mxfp8_block32 requires hidden and inter divisible by 32");
-        SEPPIA_CHECK(expert.gate_up == GateUpLayout::split,
-                     "moe::up: mxfp8_block32 requires GateUpLayout::split");
+        SEPPIA_CHECK(expert.gate_up != GateUpLayout::interleaved,
+                     "moe::up: mxfp8_block32 requires split or nongated layout");
     } else if (fmt == ExpertFormat::fp8_block) {
         SEPPIA_CHECK(expert.w13_scale != nullptr, "moe::up: fp8_block requires w13_scale");
         SEPPIA_CHECK((shape.hidden % 128) == 0 && (shape.inter % 128) == 0,
                      "moe::up: fp8_block requires hidden and inter divisible by 128");
-        SEPPIA_CHECK(expert.gate_up == GateUpLayout::split,
-                     "moe::up: fp8_block requires GateUpLayout::split");
+        SEPPIA_CHECK(expert.gate_up != GateUpLayout::interleaved,
+                     "moe::up: fp8_block requires split or nongated layout");
     }
     SEPPIA_CHECK((shape.hidden % 32) == 0 && (shape.hidden % expert_block_qk(fmt)) == 0,
                  "moe::up: hidden dim must be divisible by 32 and expert block size");
@@ -394,10 +393,11 @@ moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
         uint32_t wv[16];
         load_x_chunk<true>(x_row + chunk * 32, xv);
         if constexpr (k_s8tc) {
-            decode_s8tc_row_chunk32<k_fmt>(w, e, local_g, 2 * inter, hidden, chunk, wv);
+            const int s8_rows = k_nongated ? inter : (2 * inter);
+            decode_s8tc_row_chunk32<k_fmt>(w, e, local_g, s8_rows, hidden, chunk, wv);
             acc_g += dot_bf16x2_16(wv, xv);
             if constexpr (!k_nongated) {
-                decode_s8tc_row_chunk32<k_fmt>(w, e, local_u, 2 * inter, hidden, chunk, wv);
+                decode_s8tc_row_chunk32<k_fmt>(w, e, local_u, s8_rows, hidden, chunk, wv);
                 acc_u += dot_bf16x2_16(wv, xv);
             }
         } else {
@@ -443,14 +443,10 @@ void launch_up_runtime_s8tc(dim3 grid, const uint16_t* x_bf16, const int32_t* id
                             cudaStream_t stream) {
     dispatch_up_act_mode(act_mode, [&](auto act_c) {
         constexpr UpActMode k_mode = std::decay_t<decltype(act_c)>::value;
-        if constexpr (k_mode != UpActMode::nongated_sqrelu_tanh) {
-            CUDA_CHECK(pdl_launch(
-                moe_up_runtime_kernel<k_f, k_mode, true>, grid, dim3(256), 0, stream, enable_pdl,
-                x_bf16, idx, w, nullptr, wfactor, shape.hidden, shape.inter, shape.top_k, out_bf16,
-                delta_gu, shape.swiglu_limit, shape.act_clamp));
-        } else {
-            SEPPIA_UNREACHABLE();
-        }
+        CUDA_CHECK(pdl_launch(
+            moe_up_runtime_kernel<k_f, k_mode, true>, grid, dim3(256), 0, stream, enable_pdl,
+            x_bf16, idx, w, nullptr, wfactor, shape.hidden, shape.inter, shape.top_k, out_bf16,
+            delta_gu, shape.swiglu_limit, shape.act_clamp));
     });
 }
 
@@ -486,12 +482,13 @@ void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert&
 
 UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float2* delta_gu,
                     const Workspace* ws) noexcept {
+    const bool valid_act = is_supported_moe_act_layout(expert.gate_up, shape.act);
     const bool gated_swiglu =
         (expert.gate_up != GateUpLayout::nongated && shape.act == MoeAct::swiglu);
     if (expert.w13_layout == ExpertLayout::s8tc_16x256) {
-        return (gated_swiglu && shape.top_k <= 64) ? UpPath::s8tc : UpPath::runtime;
+        return (valid_act && shape.top_k <= 64) ? UpPath::s8tc : UpPath::runtime;
     }
-    if (gated_swiglu && expert.w13_format == ExpertFormat::nvfp4 &&
+    if (valid_act && expert.w13_format == ExpertFormat::nvfp4 &&
         static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
             static_cast<std::size_t>(k_nvfp4_max_slots) &&
         (shape.hidden % 32) == 0) {
@@ -505,7 +502,7 @@ UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float
     }
     if (gated_swiglu && expert.w13_format != ExpertFormat::nvfp4 &&
         !(detail::is_fast_expert_format(expert.w13_format) && expert.w13_factor != nullptr) &&
-        shape.has_fast_tile()) {
+        shape.tile_spec() != MoeTileSpec::generic && m <= k_max_m) {
         return UpPath::fast_tile;
     }
     return UpPath::runtime;

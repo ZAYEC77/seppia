@@ -15,10 +15,13 @@ inline constexpr int k_wgemm_q8_tn = 128;
 
 constexpr int wgemm_q8_k_align(ExpertFormat fmt) noexcept {
     switch (fmt) {
+        case ExpertFormat::q4_0:
         case ExpertFormat::q8_0:
         case ExpertFormat::iq4_nl:
         case ExpertFormat::mxfp4:
             return 128;
+        case ExpertFormat::q2_k:
+        case ExpertFormat::iq3_s:
         case ExpertFormat::iq4_xs:
         case ExpertFormat::q4_k:
         case ExpertFormat::q5_k:
@@ -33,13 +36,7 @@ constexpr int wgemm_q8_k_align(ExpertFormat fmt) noexcept {
 constexpr bool wgemm_q8_supported_shape(ExpertFormat fmt, GateUpLayout layout, bool is_up, int m,
                                         int n, int k, bool is_swiglu = true) noexcept {
     if (m <= 0 || n <= 0 || k <= 0) return false;
-    if (is_up) {
-        if (layout == GateUpLayout::nongated) {
-            if (fmt != ExpertFormat::mxfp4 || is_swiglu) return false;
-        } else if (!is_swiglu) {
-            return false;
-        }
-    }
+    if (is_up && ((layout == GateUpLayout::nongated) == is_swiglu)) return false;
     const int k_align = wgemm_q8_k_align(fmt);
     if (k_align == 0) return false;
     return (k % k_align) == 0 && (n % k_wgemm_q8_tn) == 0;
@@ -49,7 +46,7 @@ constexpr bool supports_s8tc_decode_shape(ExpertFormat w13_fmt, ExpertFormat w2_
                                           GateUpLayout gate_up, int m, int hidden, int inter,
                                           int experts, int top_k, bool is_swiglu = true) noexcept {
     if (m <= 1 || m > 64) return false;
-    if (gate_up == GateUpLayout::nongated || !is_swiglu) return false;
+    if ((gate_up == GateUpLayout::nongated) == is_swiglu) return false;
     if (hidden <= 0 || inter <= 0 || experts <= 0 || top_k <= 0) return false;
     if (m * top_k > 512 || (inter % 32) != 0) return false;
     return supports_moe_s8tc_gate_up(w13_fmt, gate_up, inter, hidden) &&
@@ -93,8 +90,7 @@ inline constexpr int k_s8tc_max_decode_m = 64;
 inline constexpr int k_s8tc_max_slots = 512;
 inline constexpr int k_exl3_moe_max_m = 16;
 inline constexpr int k_exl3_moe_max_topk = 16;
-inline constexpr int k_exl3_v2_max_slots = 128;
-inline constexpr int k_exl3_v2_max_experts = 512;
+inline constexpr int k_exl3_v2_wave_slots = 128;
 inline constexpr int k_tile_rows_decode = 16;
 
 constexpr int down_tiles(int hidden) noexcept {
@@ -107,7 +103,7 @@ constexpr bool is_supported_exl3_moe_bits(int bits) noexcept {
 
 constexpr bool supports_nvfp4_bf16tc_decode_shape(const weights::Expert& expert,
                                                   const MoeShape& shape) noexcept {
-    if (expert.gate_up == GateUpLayout::nongated || shape.act != MoeAct::swiglu) return false;
+    if (!is_supported_moe_act_layout(expert.gate_up, shape.act)) return false;
     if (shape.hidden <= 0 || shape.inter <= 0 || shape.experts <= 0 || shape.top_k <= 0) {
         return false;
     }
@@ -143,14 +139,14 @@ constexpr bool supports_exl3_v2_decode_shape(const weights::Expert& expert,
         return false;
     }
     if (expert.exl3_codebook != static_cast<uint8_t>(Exl3Codebook::mcg)) return false;
-    constexpr uint8_t k_req = k_exl3_flag_shared_w13_suh | k_exl3_flag_moe_strips;
+    constexpr uint8_t k_req = k_exl3_flag_moe_strips;
     if ((expert.exl3_flags & k_req) != k_req) return false;
     if (shape.hidden <= 0 || shape.inter <= 0 || (shape.hidden % 128) != 0 ||
         (shape.inter % 128) != 0) {
         return false;
     }
-    if (shape.top_k < 1 || shape.top_k > k_exl3_moe_max_topk) return false;
-    return shape.experts >= 1 && shape.experts <= k_exl3_v2_max_experts;
+    if (shape.top_k < 1 || shape.top_k > k_exl3_v2_wave_slots) return false;
+    return shape.experts >= 1;
 }
 
 constexpr bool can_split_moe_fill(int rows, int live_slots, int experts, int plane_count,
@@ -187,7 +183,7 @@ constexpr int decode_chunk_limit(const weights::Expert& experts, const MoeShape&
         return clamp_decode_rows(k_mxfp4_max_decode_m, k_mxfp4_max_slots, shape.top_k);
     }
     if (!has_lora_up && !has_lora_down && supports_exl3_v2_decode_shape(experts, shape)) {
-        return clamp_decode_rows(k_exl3_moe_max_m, k_exl3_v2_max_slots, shape.top_k);
+        return k_exl3_moe_max_m;
     }
     return k_max_decode_m;
 }
