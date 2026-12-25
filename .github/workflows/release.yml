@@ -25,6 +25,7 @@ jobs:
         include:
           - runner: ubuntu-22.04
             os_label: linux-x86_64
+            cache_prefix: cuda-linux-cu134
             cuda_tag: cu134
             cuda_ver: "13.4"
             cuda_pkg: "13-4"
@@ -32,6 +33,7 @@ jobs:
             l2_hints: "true"
           - runner: ubuntu-22.04
             os_label: linux-x86_64
+            cache_prefix: cuda-linux-cu128
             cuda_tag: cu128
             cuda_ver: "12.8"
             cuda_pkg: "12-8"
@@ -39,6 +41,7 @@ jobs:
             l2_hints: "false"
           - runner: windows-2022
             os_label: windows-x86_64
+            cache_prefix: cuda-win-cu134
             cuda_tag: cu134
             cuda_ver: "13.4"
             cuda_major: "13"
@@ -49,6 +52,7 @@ jobs:
             l2_hints: "true"
           - runner: windows-2022
             os_label: windows-x86_64
+            cache_prefix: cuda-win-cu128
             cuda_tag: cu128
             cuda_ver: "12.8"
             cuda_major: "12"
@@ -59,91 +63,39 @@ jobs:
             l2_hints: "false"
 
     steps:
-      - name: Configure Windows Defender exclusions and D-drive temp
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $fastTmp = "$env:RUNNER_TEMP\tmp"
-          New-Item -ItemType Directory -Force -Path $fastTmp | Out-Null
-          "TEMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "TMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          try {
-            foreach ($p in @(
-              $env:GITHUB_WORKSPACE,
-              $env:RUNNER_TEMP,
-              "C:\Program Files\NVIDIA GPU Computing Toolkit",
-              "C:\Program Files\Microsoft Visual Studio"
-            )) {
-              if ($p) { Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }
-            }
-            foreach ($proc in @(
-              "nvcc.exe", "cicc.exe", "ptxas.exe", "cudafe++.exe", "fatbinary.exe",
-              "cl.exe", "link.exe", "lib.exe", "ninja.exe", "sccache.exe"
-            )) {
-              Add-MpPreference -ExclusionProcess $proc -ErrorAction SilentlyContinue
-            }
-          } catch {
-            Write-Warning "Skipping Windows Defender exclusions: $_"
-          }
+      - uses: actions/checkout@v4
 
-      - name: Checkout
-        uses: actions/checkout@v4
+      - name: Setup Windows fast build environment
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/setup-windows-fast
+        with:
+          include-cuda: "true"
 
       - name: Install Linux toolchain (g++-13, Ninja, CUDA ${{ matrix.cuda_ver }})
         if: runner.os == 'Linux'
+        uses: ./.github/actions/install-apt
+        with:
+          add-toolchain-ppa: "true"
+          cuda-ubuntu-repo: "ubuntu2204"
+          packages: >-
+            ninja-build libsqlite3-0 g++-13 gcc-13
+            cuda-nvcc-${{ matrix.cuda_pkg }}
+            cuda-cuobjdump-${{ matrix.cuda_pkg }}
+            cuda-nvdisasm-${{ matrix.cuda_pkg }}
+            cuda-cudart-dev-${{ matrix.cuda_pkg }}
+            libcublas-dev-${{ matrix.cuda_pkg }}
+
+      - name: Configure Linux CUDA ${{ matrix.cuda_ver }} + GCC 13 env
+        if: runner.os == 'Linux'
         shell: bash
         run: |
-          set -euo pipefail
-          sudo apt-get -o Acquire::Retries=10 update
-          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build curl ca-certificates gnupg libsqlite3-0
-          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
-          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
-          sudo dpkg -i /tmp/cuda-keyring.deb
-          for attempt in 1 2 3 4 5; do
-            sudo apt-get -o Acquire::Retries=10 update && sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
-              g++-13 gcc-13 \
-              "cuda-nvcc-${{ matrix.cuda_pkg }}" \
-              "cuda-cuobjdump-${{ matrix.cuda_pkg }}" \
-              "cuda-nvdisasm-${{ matrix.cuda_pkg }}" \
-              "cuda-cudart-dev-${{ matrix.cuda_pkg }}" \
-              "libcublas-dev-${{ matrix.cuda_pkg }}" && break
-            if [[ "${attempt}" -eq 5 ]]; then
-              echo "apt failed after 5 attempts" >&2
-              exit 1
-            fi
-            echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
-            sleep 15
-          done
           command -v g++-13 >/dev/null
-          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
-          tar -xf /tmp/ccache.tar.xz -C /tmp
-          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
-          rm -rf /tmp/ccache.tar.xz /tmp/ccache-4.10.2-linux-x86_64
-          ccache --version
           "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" --version
           echo "/usr/local/cuda-${{ matrix.cuda_ver }}/bin" >> "$GITHUB_PATH"
           echo "CC=gcc-13" >> "$GITHUB_ENV"
           echo "CXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
           echo "CUDACXX=/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" >> "$GITHUB_ENV"
-          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
-          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
-          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
-          echo "CCACHE_COMPRESSION=true" >> "$GITHUB_ENV"
-          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
-
-      - name: Restore ccache (Linux)
-        if: runner.os == 'Linux'
-        id: ccache-restore
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: release-v2-linux-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
-          restore-keys: |
-            release-v2-linux-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-
-            release-v2-linux-${{ matrix.cuda_tag }}-
-            cuda-compile-v2-linux-${{ matrix.cuda_tag }}-sm120-
 
       - name: Install Windows CUDA ${{ matrix.cuda_ver }} Toolkit
         if: runner.os == 'Windows'
@@ -169,23 +121,15 @@ jobs:
             "$dllDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           }
 
-      - name: Setup sccache (Windows)
-        if: runner.os == 'Windows'
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Setup sccache (Cloudflare R2)
+        uses: ./.github/actions/setup-sccache-r2
         with:
-          version: "v0.22.0"
-          disable_annotations: "true"
-
-      - name: Configure sccache environment (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          sccache --version
-          "SCCACHE_DIR=$env:RUNNER_TEMP\sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCCACHE_CACHE_SIZE=6G" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCCACHE_IDLE_TIMEOUT=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "SCCACHE_GHA_ENABLED=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          prefix: ${{ matrix.cache_prefix }}
+          fallback-size: "6G"
+          bucket: ${{ secrets.R2_BUCKET }}
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
       - name: Setup MSVC 2022 environment
         if: runner.os == 'Windows'
@@ -193,118 +137,42 @@ jobs:
         with:
           arch: x64
 
-      - name: Restore sccache (Windows)
-        if: runner.os == 'Windows'
-        id: sccache-restore
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: release-v2-win-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
-          restore-keys: |
-            release-v2-win-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-
-            release-v2-win-${{ matrix.cuda_tag }}-
-
-      - name: Seed Windows sccache from main sm120 cache on cold tag
-        if: ${{ runner.os == 'Windows' && steps.sccache-restore.outputs.cache-matched-key == '' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: release-v2-seed-sm120-${{ matrix.cuda_tag }}-${{ github.sha }}
-          restore-keys: |
-            cuda-compile-v3-win-cu128-sm120-
-
-      - name: Seed Windows cu128 sccache from main sm89 cache on cold tag
-        if: ${{ runner.os == 'Windows' && matrix.cuda_tag == 'cu128' && steps.sccache-restore.outputs.cache-matched-key == '' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}\sccache-seed-sm89
-          key: release-v2-seed-sm89-${{ matrix.cuda_tag }}-${{ github.sha }}
-          restore-keys: |
-            cuda-compile-v3-win-cu128-sm89-
-
-      - name: Merge Windows sm89 seed into sccache
-        if: ${{ runner.os == 'Windows' && matrix.cuda_tag == 'cu128' && steps.sccache-restore.outputs.cache-matched-key == '' }}
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $src = "$env:RUNNER_TEMP\sccache-seed-sm89"
-          $dst = "$env:RUNNER_TEMP\sccache"
-          if (Test-Path $src) {
-            New-Item -ItemType Directory -Force -Path $dst | Out-Null
-            robocopy $src $dst /E /XC /XN /XO /NFL /NDL /NJH /NJS /NP | Out-Null
-            if ($LASTEXITCODE -gt 7) { throw "robocopy failed with exit code $LASTEXITCODE" }
-            $global:LASTEXITCODE = 0
-            Remove-Item -Recurse -Force $src
-          }
-
-      - name: Configure CMake (fatbin sm_86;sm_89;sm_120)
+      - name: Configure and build fatbin (sm_86;sm_89;sm_120)
         shell: bash
         run: |
           set -euo pipefail
+          sccache --zero-stats || true
           EXTRA_FLAGS=()
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
-            ccache -z
-            ccache --max-size=6G
             EXTRA_FLAGS+=(
-              -DCMAKE_C_COMPILER_LAUNCHER=ccache
-              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-              -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
               -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
               -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
             )
           else
-            sccache --zero-stats || true
             EXTRA_FLAGS+=(
               -DCMAKE_C_COMPILER=cl
               -DCMAKE_CXX_COMPILER=cl
               -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
-              -DCMAKE_C_COMPILER_LAUNCHER=sccache
-              -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-              -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache
             )
           fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
-            -DCMAKE_CUDA_FLAGS="-t=2" \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
             -DSEPPIA_BUILD_TESTS=ON \
             -DSEPPIA_BUILD_CLI=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
+          cmake --build build --target seppia test_dispatch_matrix --parallel 4
 
-      - name: Build CLI and dispatch matrix test
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmake --build build --target seppia test_dispatch_matrix --parallel 3
-
-      - name: Show ccache stats (Linux)
-        if: ${{ runner.os == 'Linux' && !cancelled() }}
-        shell: bash
-        run: ccache -s || true
-
-      - name: Show sccache stats & stop server (Windows)
-        if: ${{ runner.os == 'Windows' && !cancelled() }}
+      - name: Show sccache stats & stop server
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           sccache --show-stats || true
           sccache --stop-server || true
-
-      - name: Save ccache (Linux)
-        if: ${{ runner.os == 'Linux' && !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: release-v2-linux-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
-
-      - name: Save sccache (Windows)
-        if: ${{ runner.os == 'Windows' && !cancelled() && steps.sccache-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}\sccache
-          key: release-v2-win-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
 
       - name: Static SASS register spill audit (${{ matrix.cuda_tag }})
         if: runner.os == 'Linux'
