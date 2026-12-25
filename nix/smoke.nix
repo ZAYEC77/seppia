@@ -1,4 +1,4 @@
-{ runCommand, lib, jq, package, toolkit }:
+{ runCommand, lib, jq, package, toolkit, expectedVersion ? null }:
 
 runCommand "seppia-smoke-cuda-${toolkit}" {
   nativeBuildInputs = [ jq ];
@@ -7,7 +7,11 @@ runCommand "seppia-smoke-cuda-${toolkit}" {
   export XDG_CACHE_HOME="$HOME/.cache"
   export CUDA_VISIBLE_DEVICES=""
   mkdir -p "$HOME"
-  ${lib.getExe package} --version
+  ${lib.getExe package} --version > version.txt
+  cat version.txt
+  ${lib.optionalString (expectedVersion != null) ''
+    grep -Fx ${lib.escapeShellArg "seppia v${expectedVersion}"} version.txt
+  '' }
   ${lib.getExe package} --help > help.txt
   grep -qi 'usage:' help.txt
   rc=0
@@ -19,5 +23,5 @@ runCommand "seppia-smoke-cuda-${toolkit}" {
      and .build.l2_hints == ($toolkit == "13.4")
      and .history.opencode.sqlite == true' doctor.json
   mkdir -p "$out"
-  cp help.txt doctor.json "$out/"
+  cp version.txt help.txt doctor.json "$out/"
 ''

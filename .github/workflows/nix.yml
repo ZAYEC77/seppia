@@ -7,6 +7,10 @@ on:
       - "flake.lock"
       - "nix/**"
       - ".github/workflows/nix.yml"
+      - ".github/workflows/nix-release.yml"
+      - "scripts/update_nix_release.py"
+      - "scripts/test_update_nix_release.py"
+      - "scripts/premerge_gate.py"
       - "CMakeLists.txt"
       - "cmake/**"
   push:
@@ -16,6 +20,10 @@ on:
       - "flake.lock"
       - "nix/**"
       - ".github/workflows/nix.yml"
+      - ".github/workflows/nix-release.yml"
+      - "scripts/update_nix_release.py"
+      - "scripts/test_update_nix_release.py"
+      - "scripts/premerge_gate.py"
       - "CMakeLists.txt"
       - "cmake/**"
   workflow_dispatch:

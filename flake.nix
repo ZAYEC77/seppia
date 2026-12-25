@@ -21,8 +21,8 @@
       bin134 = binary "cu134";
       bin128 = binary "cu128";
       module = import ./nix/module.nix self;
-      smoke = package: toolkit: pkgs.callPackage ./nix/smoke.nix {
-        inherit package toolkit;
+      smoke = package: toolkit: expectedVersion: pkgs.callPackage ./nix/smoke.nix {
+        inherit package toolkit expectedVersion;
       };
     in {
       packages.${system} = {
@@ -55,10 +55,10 @@
       checks.${system} = {
         cpu = pkgs.callPackage ./nix/cpu-tests.nix { inherit version; };
         module = import ./nix/module-test.nix { inherit pkgs nixpkgs system module; };
-        binary-cu134 = smoke bin134 "13.4";
-        binary-cu128 = smoke bin128 "12.8";
-        source-cu134 = smoke self.packages.${system}.seppia-sm86 "13.4";
-        source-cu128 = smoke self.packages.${system}.seppia-cu128-sm86 "12.8";
+        binary-cu134 = smoke bin134 "13.4" bin134.version;
+        binary-cu128 = smoke bin128 "12.8" bin128.version;
+        source-cu134 = smoke self.packages.${system}.seppia-sm86 "13.4" null;
+        source-cu128 = smoke self.packages.${system}.seppia-cu128-sm86 "12.8" null;
       };
     };
 }

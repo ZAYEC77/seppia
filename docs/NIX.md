@@ -19,7 +19,7 @@ Run the following commands in a checkout of this repository. Use `nix run` for
 temporary execution or `nix profile install` for persistent installation:
 
 ~~~sh
-# Fast installation: fixed, official v0.8.5 release archive (CUDA 13.4).
+# Fast installation: fixed, official pinned release archive (CUDA 13.4).
 nix run .#seppia-bin-cu134 -- doctor
 nix profile install .#seppia-bin-cu134
 
@@ -39,7 +39,7 @@ nix run .#seppia-bin-cu134 -- serve /data/models/Qwen4-35B-A3B --port 18080
 | --- | --- |
 | `default`, `seppia`, `seppia-cu134` | Source build, CUDA 13.4 |
 | `seppia-cu128` | Source build, CUDA 12.8 |
-| `seppia-bin-cu134`, `seppia-bin-cu128` | Official v0.8.5 release binaries, SHA-256 pinned |
+| `seppia-bin-cu134`, `seppia-bin-cu128` | Official pinned release binaries, SHA-256 pinned |
 | `seppia-sm86`, `seppia-cu128-sm86` | Source builds for RTX 3090 / Ampere only |
 
 Source production packages build `sm_86`, `sm_89`, and `sm_120` (with Seppia's
@@ -55,9 +55,41 @@ seppia.packages.x86_64-linux.seppia.override {
 The prebuilt packages intentionally track a fixed upstream release, not the
 moving source checkout. The official binary archives are CLI-only (the SDK
 headers are not included); use a source package for the installed C++ SDK.
-Updating a release requires updating both version and
-asset hashes in `nix/binary.nix`. `flake.lock` fixes the nixpkgs dependency
+The version and both archive hashes live in `nix/release.json`. Nix verifies
+the SHA-256 of each download; `flake.lock` fixes the nixpkgs dependency
 revision (and thus the source-build toolkit).
+
+### Automatic binary release updates
+
+The **Update Nix binary release** workflow checks the official upstream
+latest stable release at 17 minutes past every hour and on manual dispatch
+from the default branch. It also listens for release publication in the
+same repository (not releases in other repositories; polling covers forks
+and releases published using `GITHUB_TOKEN`).
+
+The updater accepts only stable, newer version tags with both uploaded
+CUDA archives and valid GitHub-provided SHA-256 digests. It refuses
+downgrades, missing assets and changed hashes for an already pinned version.
+Both hashes and the version are written together. If nothing changed, it
+does not rebuild or publish a PR.
+
+For a new release, CI downloads and checks both pinned archives, verifies
+the reported CLI version and runs the existing smoke tests in a read-only
+job. A separate write-enabled job re-fetches the release, verifies that the
+base commit and manifest match the tested ones and opens or updates a PR
+from `automation/nix-release` to the default branch. It never auto-merges.
+The repository must allow GitHub Actions to create pull requests (Settings →
+Actions → General → Workflow permissions). GitHub may require a maintainer
+to approve workflows on bot-created PRs; the two binary checks already run
+before publication. Scheduled workflows require this workflow on the
+default branch and may need to be enabled on forks.
+
+To update the manifest manually in a checkout:
+~~~sh
+python3 scripts/update_nix_release.py
+python3 scripts/test_update_nix_release.py
+nix build .#checks.x86_64-linux.binary-cu128 .#checks.x86_64-linux.binary-cu134 -L
+~~~
 
 ## NixOS service
 
