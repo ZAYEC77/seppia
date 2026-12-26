@@ -143,7 +143,7 @@ inline constexpr std::string_view k_qwen4_default_template = R"jinja({%- macro r
         {%- set content = message.get('content') -%}
         {%- if content is iterable and content is not string and content is not mapping -%}
             {%- for part in content -%}
-                {%- if part is not string and (part is not mapping or part.get('type') != 'text') -%}
+                {%- if part is not string and (part is not mapping or part.get('type') not in ('text', 'image', 'image_url', 'video', 'video_url', 'audio', 'audio_url')) -%}
                     {%- set order.unresolved = true -%}
                 {%- endif -%}
             {%- endfor -%}
@@ -217,7 +217,7 @@ const text::ChatDialect& chat_dialect() noexcept {
     static constexpr text::ChatDialect k_dialect{
         .name = "chatml",
         .framing = text::ChatFraming::inline_tags,
-        .effort_policy = text::EffortPolicy::quantized_four_tier,
+        .effort_policy = text::EffortMode::quantized_four_tier,
         .strip_generation_tags = true,
         .require_template = true,
         .add_generation_prompt = true,

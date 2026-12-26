@@ -472,14 +472,17 @@ bool test_w4a8_mlp_parity(const GpuContext& ctx, Rng& rng) {
     double dot = 0.0;
     double n1 = 0.0;
     double n2 = 0.0;
+    double err_bf16 = 0.0;
     for (std::size_t i = 0; i < y_bf16.size(); ++i) {
         const double a = y_bf16[i];
         const double b = y_w4a8[i];
         dot += a * b;
         n1 += a * a;
         n2 += b * b;
+        err_bf16 += (a - b) * (a - b);
     }
     const double cos = dot / (std::sqrt(n1) * std::sqrt(n2));
+    const double rel_l2_bf16 = std::sqrt(err_bf16 / std::max(n1, 1e-12));
     vk::BlasScratch blas_nofp8 = blas;
     blas_nofp8.has_fp8 = false;
     DeviceArray<float> d_h_i4bf16(h_init);
@@ -487,16 +490,22 @@ bool test_w4a8_mlp_parity(const GpuContext& ctx, Rng& rng) {
                   ctx.stream.get());
     ctx.sync();
     const auto y_i4bf16 = d_h_i4bf16.download();
-    double d_fp8 = 0.0, na = 0.0, nb = 0.0;
+    double d_fp8 = 0.0, na = 0.0, nb = 0.0, err_fp8 = 0.0;
     for (std::size_t i = 0; i < y_w4a8.size(); ++i) {
-        d_fp8 += static_cast<double>(y_w4a8[i]) * static_cast<double>(y_i4bf16[i]);
-        na += static_cast<double>(y_w4a8[i]) * static_cast<double>(y_w4a8[i]);
-        nb += static_cast<double>(y_i4bf16[i]) * static_cast<double>(y_i4bf16[i]);
+        const double a = static_cast<double>(y_w4a8[i]);
+        const double b = static_cast<double>(y_i4bf16[i]);
+        d_fp8 += a * b;
+        na += a * a;
+        nb += b * b;
+        err_fp8 += (a - b) * (a - b);
     }
     const double cos_w4a8_vs_i4bf16 = d_fp8 / (std::sqrt(na) * std::sqrt(nb));
-    const bool ok = cos > 0.990 && cos_w4a8_vs_i4bf16 > 0.999;
-    std::printf("%s mlp_block bf16 vs w4a8(fp8=%d): cos=%.6f (w4a8_vs_i4bf16=%.6f)\n",
-                ok ? "PASS" : "FAIL", ctx.facts.has_fp8 ? 1 : 0, cos, cos_w4a8_vs_i4bf16);
+    const double rel_l2_w4a8_vs_i4bf16 = std::sqrt(err_fp8 / std::max(nb, 1e-12));
+    const bool ok = cos > 0.990 && rel_l2_bf16 < 0.16 &&
+                    cos_w4a8_vs_i4bf16 > 0.999 && rel_l2_w4a8_vs_i4bf16 < 0.06;
+    std::printf("%s mlp_block bf16 vs w4a8(fp8=%d): cos=%.6f rel_l2=%.4f (w4a8_vs_i4bf16 cos=%.6f rel_l2=%.4f)\n",
+                ok ? "PASS" : "FAIL", ctx.facts.has_fp8 ? 1 : 0, cos, rel_l2_bf16,
+                cos_w4a8_vs_i4bf16, rel_l2_w4a8_vs_i4bf16);
     return ok;
 }
 
@@ -815,11 +824,19 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
     }
 
     DeviceArray<uint8_t> d_table(table);
+    auto make_uva_view = [&](const void* ptr) {
+        q4k::PleUvaView view{};
+        view.slice_ptrs[0] = ptr;
+        view.slice_count = 1;
+        view.total_rows = dp.total_rows;
+        return view;
+    };
+    const q4k::PleUvaView table_view = make_uva_view(d_table.get());
     DeviceArray<int32_t> d_tok(tok_h);
     DeviceArray<int32_t> d_prev(prev_h);
     DeviceArray<uint16_t> d_out(out_elems);
     CUDA_CHECK(cudaMemsetAsync(d_out.get(), 0xFF, d_out.bytes(), ctx.stream.get()));
-    q4k::ple_uva_gather_dequant(storage, d_table.get(), dp, d_tok.get(), d_prev.get(), nullptr,
+    q4k::ple_uva_gather_dequant(storage, table_view, dp, d_tok.get(), d_prev.get(), nullptr,
                                 tokens, reinterpret_cast<__nv_bfloat16*>(d_out.get()),
                                 ctx.stream.get());
     ctx.sync();
@@ -848,7 +865,7 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
         DeviceArray<uint16_t> d_slots_out(out_elems);
         CUDA_CHECK(cudaMemsetAsync(d_slots_out.get(), 0xFF, d_slots_out.bytes(), ctx.stream.get()));
         q4k::ple_uva_gather_dequant_slots(
-            storage, d_table.get(), dp, d_tok.get(), d_slot_prev.get(), n_prev, d_slots.get(), 2,
+            storage, table_view, dp, d_tok.get(), d_slot_prev.get(), n_prev, d_slots.get(), 2,
             tokens, reinterpret_cast<__nv_bfloat16*>(d_slots_out.get()), ctx.stream.get());
         ctx.sync();
         ok &= OracleCheck{"ple_uva_gather_dequant_slots", rel_bar, abs_bar, 0.0}(
@@ -874,8 +891,9 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
                 DeviceArray<uint16_t> d_uva_out(out_elems);
                 CUDA_CHECK(
                     cudaMemsetAsync(d_uva_out.get(), 0xFF, d_uva_out.bytes(), ctx.stream.get()));
-                q4k::ple_uva_gather_dequant(storage, uva_dev, dp, d_tok.get(), d_prev.get(), nullptr,
-                                            tokens, reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()),
+                q4k::ple_uva_gather_dequant(storage, make_uva_view(uva_dev), dp, d_tok.get(),
+                                            d_prev.get(), nullptr, tokens,
+                                            reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()),
                                             ctx.stream.get());
                 ctx.sync();
                 ok &= OracleCheck{"ple_uva_pinned", rel_bar, abs_bar, 0.0}(bf16_download(d_uva_out),
@@ -884,10 +902,10 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
                 std::memcpy(uva_pin->data() + 2, table.data(), table.size());
                 CUDA_CHECK(
                     cudaMemsetAsync(d_uva_out.get(), 0xFF, d_uva_out.bytes(), ctx.stream.get()));
-                q4k::ple_uva_gather_dequant(storage, static_cast<const uint8_t*>(uva_dev) + 2, dp,
-                                            d_tok.get(), d_prev.get(), nullptr, tokens,
-                                            reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()),
-                                            ctx.stream.get());
+                q4k::ple_uva_gather_dequant(
+                    storage, make_uva_view(static_cast<const uint8_t*>(uva_dev) + 2), dp,
+                    d_tok.get(), d_prev.get(), nullptr, tokens,
+                    reinterpret_cast<__nv_bfloat16*>(d_uva_out.get()), ctx.stream.get());
                 ctx.sync();
                 ok &= OracleCheck{"ple_uva_pinned_unaligned", rel_bar, abs_bar, 0.0}(
                     bf16_download(d_uva_out), ref);
@@ -937,7 +955,7 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
         DeviceArray<int8_t> d_parent(tree_parent);
         DeviceArray<uint16_t> d_tree_out(out_elems);
         CUDA_CHECK(cudaMemsetAsync(d_tree_out.get(), 0xFF, d_tree_out.bytes(), ctx.stream.get()));
-        q4k::ple_uva_gather_dequant(storage, d_table.get(), dp, d_tok.get(), d_prev.get(),
+        q4k::ple_uva_gather_dequant(storage, table_view, dp, d_tok.get(), d_prev.get(),
                                     d_parent.get(), tokens,
                                     reinterpret_cast<__nv_bfloat16*>(d_tree_out.get()),
                                     ctx.stream.get());
@@ -951,8 +969,8 @@ bool test_ple_uva_gather_dequant(const GpuContext& ctx, Rng& rng, weights::Stora
             bad_dp.fp8_scale = bad;
             bool threw = false;
             try {
-                q4k::ple_uva_gather_dequant(storage, d_table.get(), bad_dp, d_tok.get(),
-                                            d_prev.get(), nullptr, tokens,
+                q4k::ple_uva_gather_dequant(storage, table_view, bad_dp, d_tok.get(), d_prev.get(),
+                                            nullptr, tokens,
                                             reinterpret_cast<__nv_bfloat16*>(d_out.get()),
                                             ctx.stream.get());
             } catch (const std::exception&) {
@@ -1331,12 +1349,12 @@ bool test_gdn_deferred_fold_and_l2_persist_lifecycle(const GpuContext& ctx, Rng&
             st_ba[p].emplace_back(std::size_t(k_max_rows) * ba_dim);
         }
     }
-    std::array<DeviceArray<kernels::gdn::CommitLayerDesc>, 2> d_descs = {
-        DeviceArray<kernels::gdn::CommitLayerDesc>(k_layers),
-        DeviceArray<kernels::gdn::CommitLayerDesc>(k_layers),
+    std::array<DeviceArray<kernels::gdn::CommitLayerArgs>, 2> d_descs = {
+        DeviceArray<kernels::gdn::CommitLayerArgs>(k_layers),
+        DeviceArray<kernels::gdn::CommitLayerArgs>(k_layers),
     };
     for (int p = 0; p < 2; ++p) {
-        std::vector<kernels::gdn::CommitLayerDesc> hd(k_layers);
+        std::vector<kernels::gdn::CommitLayerArgs> hd(k_layers);
         for (int l = 0; l < k_layers; ++l) {
             hd[l].qkv_conv = reinterpret_cast<const __nv_bfloat16*>(st_qkv[p][l].get());
             hd[l].conv_in = reinterpret_cast<const __nv_bfloat16*>(st_cin[p][l].get());
@@ -1352,7 +1370,7 @@ bool test_gdn_deferred_fold_and_l2_persist_lifecycle(const GpuContext& ctx, Rng&
             hd[l].rec_slot_stride_elems = rec_slot_stride;
         }
         CUDA_CHECK(cudaMemcpyAsync(d_descs[p].get(), hd.data(),
-                                   hd.size() * sizeof(kernels::gdn::CommitLayerDesc),
+                                   hd.size() * sizeof(kernels::gdn::CommitLayerArgs),
                                    cudaMemcpyHostToDevice, ctx.stream.get()));
     }
 
@@ -1472,7 +1490,7 @@ bool test_gdn_deferred_fold_and_l2_persist_lifecycle(const GpuContext& ctx, Rng&
                 rec_slot_stride, reinterpret_cast<const __nv_bfloat16*>(d_z.get()), val_dim,
                 d_nw[l].get(), reinterpret_cast<__nv_bfloat16*>(d_out_ref.get()), nullptr, nullptr,
                 d_cnt.get(), d_slots.get(), k_slots, total_rows, ctx.stream.get(), ba_dim);
-            kernels::gdn::CommitLayerDesc rd{};
+            kernels::gdn::CommitLayerArgs rd{};
             rd.qkv_conv = ref_qkv_ptr;
             rd.conv_in = reinterpret_cast<const __nv_bfloat16*>(d_cin_ref.get());
             rd.b = ref_ba_ptr;
@@ -1485,8 +1503,8 @@ bool test_gdn_deferred_fold_and_l2_persist_lifecycle(const GpuContext& ctx, Rng&
             rd.ba_stride = ba_dim;
             rd.conv_slot_stride_elems = conv_stride;
             rd.rec_slot_stride_elems = rec_slot_stride;
-            DeviceArray<kernels::gdn::CommitLayerDesc> d_rd(
-                std::vector<kernels::gdn::CommitLayerDesc>{rd});
+            DeviceArray<kernels::gdn::CommitLayerArgs> d_rd(
+                std::vector<kernels::gdn::CommitLayerArgs>{rd});
             kernels::gdn::commit_all_layers_slots(gshape, d_rd.get(), 1, d_slots.get(), d_acc.get(),
                                                   k_slots, ctx.stream.get());
             ctx.sync();
@@ -1592,19 +1610,29 @@ int main(int argc, char** argv) {
                 const double after_mib =
                     free0 > free2 ? static_cast<double>(free0 - free2) / (1024.0 * 1024.0) : 0.0;
                 double cos = 1.0;
+                double rel_l2 = 0.0;
                 if (is_ref) {
                     ref_bf16 = out;
                 } else {
                     cos = cosine_bf16(ref_bf16, out);
+                    double err2 = 0.0, ref2 = 0.0;
+                    for (std::size_t i = 0; i < ref_bf16.size(); ++i) {
+                        const double r = static_cast<double>(bf16_to_f32(ref_bf16[i]));
+                        const double g = static_cast<double>(bf16_to_f32(out[i]));
+                        err2 += (g - r) * (g - r);
+                        ref2 += r * r;
+                    }
+                    rel_l2 = std::sqrt(err2 / std::max(ref2, 1e-12));
                 }
                 std::printf("  [mmproj %s] host=%.1f MiB idle_vram=%.1f MiB after_vram=%.1f MiB "
-                            "cold=%.2f ms warm=%.2f ms cos_vs_bf16=%.6f\n",
+                            "cold=%.2f ms warm=%.2f ms cos_vs_bf16=%.6f rel_l2=%.4f\n",
                             label, static_cast<double>(enc.host_bytes()) / (1024.0 * 1024.0),
-                            idle_mib, after_mib, cold_ms, warm_ms, cos);
+                            idle_mib, after_mib, cold_ms, warm_ms, cos, rel_l2);
                 const bool is_4bit =
                     (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::nvfp4);
                 const double min_cos = is_4bit ? 0.93 : 0.96;
-                return after_mib <= 4.0 && (is_ref ? true : (cos > min_cos));
+                const double max_rel = is_4bit ? 0.40 : 0.30;
+                return after_mib <= 4.0 && (is_ref ? true : (cos > min_cos && rel_l2 < max_rel));
             };
             ok &= run_fmt(gpu::VisionFormat::bf16, "bf16", true);
             ok &= run_fmt(gpu::VisionFormat::int8, "int8", false);

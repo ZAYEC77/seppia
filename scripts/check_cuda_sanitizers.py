@@ -18,6 +18,11 @@ VALID_TOOLS = ("memcheck", "synccheck", "racecheck", "initcheck")
 DEFAULT_PR_TOOLS = ("memcheck", "synccheck", "racecheck")
 FULL_TOOLS = ("memcheck", "synccheck", "racecheck", "initcheck")
 SUMMARY_RE = re.compile(r"(?:ERROR SUMMARY|RACECHECK SUMMARY|SYNCCHECK SUMMARY|INITCHECK SUMMARY):.*")
+ZERO_ERRORS_RE = re.compile(r"(?:ERROR|RACECHECK|SYNCCHECK|INITCHECK)\s+SUMMARY:\s*0\s+(?:errors?|hazards?)\b", re.IGNORECASE)
+WRAPPER_EXES = frozenset({
+    "python", "python3", "python.exe", "python3.exe", "py", "py.exe",
+    "sh", "bash", "dash", "zsh", "env", "cmd", "cmd.exe", "pwsh", "powershell", "powershell.exe",
+})
 FAST_LABEL = "sanitizer_fast"
 
 
@@ -138,6 +143,23 @@ def extract_summary(output: str) -> str:
     return matches[-1].strip() if matches else ""
 
 
+WRAPPER_SUFFIXES = (".py", ".sh", ".ps1", ".bat", ".cmd")
+
+
+def is_wrapper_command(command: tuple[str, ...]) -> bool:
+    if not command:
+        return False
+    exe_name = Path(command[0]).name.lower()
+    exe_stem = exe_name[:-4] if exe_name.endswith(".exe") else exe_name
+    if exe_name in WRAPPER_EXES or exe_stem in WRAPPER_EXES or re.fullmatch(r"python3(?:\.\d+)?(?:\.exe)?", exe_name):
+        return True
+    if any(exe_name.endswith(suf) for suf in WRAPPER_SUFFIXES):
+        return True
+    if len(command) >= 2 and any(Path(command[1]).name.lower().endswith(suf) for suf in WRAPPER_SUFFIXES):
+        return True
+    return False
+
+
 def build_sanitizer_cmd(
     sanitizer: str,
     test: DiscoveredTest,
@@ -146,6 +168,8 @@ def build_sanitizer_cmd(
     full: bool,
 ) -> list[str]:
     cmd = [sanitizer, "--tool", tool, "--error-exitcode", "1"]
+    if is_wrapper_command(test.command):
+        cmd += ["--target-processes", "all"]
     if tool == "memcheck":
         cmd += ["--leak-check", "full" if full else "no"]
     elif tool == "initcheck":
@@ -182,6 +206,17 @@ def run_one(
         out = proc.stdout or ""
         summary = extract_summary(out)
         if proc.returncode == 0:
+            if not summary or not ZERO_ERRORS_RE.search(summary):
+                return RunResult(
+                    test.name,
+                    bin_name,
+                    tool,
+                    "FAIL",
+                    0,
+                    dt,
+                    summary or "missing compute-sanitizer 0-error summary",
+                    out,
+                )
             return RunResult(test.name, bin_name, tool, "PASS", 0, dt, summary)
         if proc.returncode == test.skip_return_code:
             return RunResult(test.name, bin_name, tool, "SKIP", proc.returncode, dt, summary)
@@ -319,7 +354,12 @@ def main(argv: list[str] | None = None) -> int:
             ),
             encoding="utf-8",
         )
-    return 0 if failed == 0 else 1
+    if passed == 0 and failed == 0:
+        print(
+            f"error: 0 sanitizer runs passed ({skipped} skipped) — failing closed",
+            file=sys.stderr,
+        )
+    return 0 if (failed == 0 and passed > 0) else 1
 
 
 if __name__ == "__main__":

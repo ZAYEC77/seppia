@@ -56,36 +56,46 @@ void WeightStorage::promote_resident(Stream stream) {
     host_fallback.shrink_to_fit();
 }
 
-LayerStreamer::Lease::Lease(LayerStreamer* owner, const std::byte* ptr, Kind kind,
-                            Stream stream) noexcept
-    : owner_(owner), ptr_(ptr), compute_stream_(stream), kind_(kind) {}
+LayerStreamer::Pin::Pin(LayerStreamer* owner, const std::byte* ptr, Kind kind,
+                        Stream stream) noexcept
+    : owner_(owner),
+      ptr_(ptr),
+      compute_stream_(stream),
+      kind_(kind),
+      uncaught_on_create_(std::uncaught_exceptions()) {}
 
-LayerStreamer::Lease::~Lease() noexcept { release(); }
+LayerStreamer::Pin::~Pin() noexcept { release(); }
 
-LayerStreamer::Lease::Lease(Lease&& other) noexcept
+LayerStreamer::Pin::Pin(Pin&& other) noexcept
     : owner_(std::exchange(other.owner_, nullptr)),
       ptr_(std::exchange(other.ptr_, nullptr)),
       compute_stream_(std::exchange(other.compute_stream_, nullptr)),
-      kind_(std::exchange(other.kind_, Kind::none)) {}
+      kind_(std::exchange(other.kind_, Kind::none)),
+      uncaught_on_create_(std::exchange(other.uncaught_on_create_, 0)) {}
 
-LayerStreamer::Lease& LayerStreamer::Lease::operator=(Lease&& other) noexcept {
+LayerStreamer::Pin& LayerStreamer::Pin::operator=(Pin&& other) noexcept {
     if (this != &other) {
         release();
         owner_ = std::exchange(other.owner_, nullptr);
         ptr_ = std::exchange(other.ptr_, nullptr);
         compute_stream_ = std::exchange(other.compute_stream_, nullptr);
         kind_ = std::exchange(other.kind_, Kind::none);
+        uncaught_on_create_ = std::exchange(other.uncaught_on_create_, 0);
     }
     return *this;
 }
 
-void LayerStreamer::Lease::release() noexcept {
+void LayerStreamer::Pin::release() noexcept {
     if (owner_ != nullptr) {
         LayerStreamer* owner = std::exchange(owner_, nullptr);
         const Kind kind = std::exchange(kind_, Kind::none);
         Stream stream = std::exchange(compute_stream_, nullptr);
+        const int uncaught = std::exchange(uncaught_on_create_, 0);
         ptr_ = nullptr;
-        owner->release_lease(kind, stream);
+        owner->release_pin(kind, stream);
+        if (std::uncaught_exceptions() > uncaught) {
+            owner->drain();
+        }
     }
 }
 
@@ -95,13 +105,23 @@ LayerStreamer::LayerStreamer()
       compute_done_{cuda::Event::create(), cuda::Event::create()},
       epilogue_done_(cuda::Event::create()) {}
 
-void LayerStreamer::release_lease(Lease::Kind kind, Stream compute_stream) noexcept {
+LayerStreamer::~LayerStreamer() noexcept { drain(); }
+
+void LayerStreamer::drain() noexcept {
+    if (copy_stream_.get() != nullptr) cuda::drain_teardown(copy_stream_.get());
+    if (epilogue_recorded_ && epilogue_done_) {
+        cuda::drain_teardown(epilogue_done_);
+        epilogue_recorded_ = false;
+    }
+}
+
+void LayerStreamer::release_pin(Pin::Kind kind, Stream compute_stream) noexcept {
     cudaError_t err = cudaSuccess;
-    if (kind == Lease::Kind::slot0) {
+    if (kind == Pin::Kind::slot0) {
         err = cudaEventRecord(compute_done_[0].get(), compute_stream);
-    } else if (kind == Lease::Kind::slot1) {
+    } else if (kind == Pin::Kind::slot1) {
         err = cudaEventRecord(compute_done_[1].get(), compute_stream);
-    } else if (kind == Lease::Kind::epilogue) {
+    } else if (kind == Pin::Kind::epilogue) {
         err = cudaEventRecord(epilogue_done_.get(), compute_stream);
         if (err == cudaSuccess) epilogue_recorded_ = true;
     }
@@ -109,7 +129,7 @@ void LayerStreamer::release_lease(Lease::Kind kind, Stream compute_stream) noexc
         (void)cudaGetLastError();
         if (pending_release_error_ == cudaSuccess) pending_release_error_ = err;
     }
-    has_active_lease_ = false;
+    has_active_pin_ = false;
 }
 
 void LayerStreamer::wait_epilogue_if_recorded() {
@@ -125,12 +145,12 @@ void LayerStreamer::check_pending_error() {
     }
 }
 
-LayerStreamer::Lease LayerStreamer::begin_prologue_and_layer0(
+LayerStreamer::Pin LayerStreamer::begin_prologue_and_layer0(
     const WeightStorage& st, const StageBuffer& stage, std::size_t pro_off, std::size_t pro_bytes,
     std::size_t layers_off, std::size_t layer_stride_bytes, int num_layers, Stream compute_stream) {
     check_pending_error();
-    SEPPIA_CHECK(!has_active_lease_,
-                 "LayerStreamer::begin_prologue_and_layer0: previous lease still active");
+    SEPPIA_CHECK(!has_active_pin_,
+                 "LayerStreamer::begin_prologue_and_layer0: previous pin still active");
     SEPPIA_CHECK(num_layers >= 0, "LayerStreamer::begin_prologue_and_layer0: negative num_layers");
     SEPPIA_CHECK(pro_off <= st.total_bytes && pro_bytes <= st.total_bytes - pro_off,
                  "LayerStreamer::begin_prologue_and_layer0: prologue range out of bounds");
@@ -140,8 +160,8 @@ LayerStreamer::Lease LayerStreamer::begin_prologue_and_layer0(
                      "LayerStreamer::begin_prologue_and_layer0: layer range out of bounds");
     }
     if (st.is_resident()) {
-        has_active_lease_ = true;
-        return Lease(this, st.resident_base() + pro_off, Lease::Kind::resident, nullptr);
+        has_active_pin_ = true;
+        return Pin(this, st.resident_base() + pro_off, Pin::Kind::resident, nullptr);
     }
     SEPPIA_CHECK(stage.base != nullptr,
                  "LayerStreamer::begin_prologue_and_layer0: null staging buffer");
@@ -169,24 +189,24 @@ LayerStreamer::Lease LayerStreamer::begin_prologue_and_layer0(
         h2d_done_[0].record(copy_stream_.get());
     }
     h2d_done_[1].wait(compute_stream);
-    has_active_lease_ = true;
-    return Lease(this, stage.slot(1), Lease::Kind::slot1, compute_stream);
+    has_active_pin_ = true;
+    return Pin(this, stage.slot(1), Pin::Kind::slot1, compute_stream);
 }
 
-LayerStreamer::Lease LayerStreamer::acquire_layer(const WeightStorage& st, int i, int num_layers,
-                                                  const StageBuffer& stage, std::size_t layers_off,
-                                                  std::size_t layer_stride_bytes,
-                                                  Stream compute_stream) {
+LayerStreamer::Pin LayerStreamer::acquire_layer(const WeightStorage& st, int i, int num_layers,
+                                                const StageBuffer& stage, std::size_t layers_off,
+                                                std::size_t layer_stride_bytes,
+                                                Stream compute_stream) {
     check_pending_error();
-    SEPPIA_CHECK(!has_active_lease_, "LayerStreamer::acquire_layer: previous lease still active");
+    SEPPIA_CHECK(!has_active_pin_, "LayerStreamer::acquire_layer: previous pin still active");
     SEPPIA_CHECK(i >= 0 && i < num_layers, "LayerStreamer::acquire_layer: layer index out of range");
     SEPPIA_CHECK(layers_off <= st.total_bytes &&
                      layer_stride_bytes <= (st.total_bytes - layers_off) / num_layers,
                  "LayerStreamer::acquire_layer: layer range out of bounds");
     if (st.is_resident()) {
         const std::size_t cur_off = layers_off + static_cast<std::size_t>(i) * layer_stride_bytes;
-        has_active_lease_ = true;
-        return Lease(this, st.resident_base() + cur_off, Lease::Kind::resident, nullptr);
+        has_active_pin_ = true;
+        return Pin(this, st.resident_base() + cur_off, Pin::Kind::resident, nullptr);
     }
     SEPPIA_CHECK(stage.base != nullptr && layer_stride_bytes <= stage.slot_stride_bytes &&
                      stage.slot_stride_bytes <= stage.total_bytes / 2u,
@@ -205,22 +225,22 @@ LayerStreamer::Lease LayerStreamer::acquire_layer(const WeightStorage& st, int i
         h2d_done_[nxt].record(copy_stream_.get());
     }
     h2d_done_[cur].wait(compute_stream);
-    has_active_lease_ = true;
-    return Lease(this, stage.slot(cur), cur == 0 ? Lease::Kind::slot0 : Lease::Kind::slot1,
-                 compute_stream);
+    has_active_pin_ = true;
+    return Pin(this, stage.slot(cur), cur == 0 ? Pin::Kind::slot0 : Pin::Kind::slot1,
+               compute_stream);
 }
 
-LayerStreamer::Lease LayerStreamer::acquire_epilogue(const WeightStorage& st,
-                                                     const StageBuffer& stage, std::size_t ep_off,
-                                                     std::size_t ep_bytes, Stream compute_stream) {
+LayerStreamer::Pin LayerStreamer::acquire_epilogue(const WeightStorage& st,
+                                                   const StageBuffer& stage, std::size_t ep_off,
+                                                   std::size_t ep_bytes, Stream compute_stream) {
     check_pending_error();
-    SEPPIA_CHECK(!has_active_lease_,
-                 "LayerStreamer::acquire_epilogue: previous lease still active");
+    SEPPIA_CHECK(!has_active_pin_,
+                 "LayerStreamer::acquire_epilogue: previous pin still active");
     SEPPIA_CHECK(ep_off <= st.total_bytes && ep_bytes <= st.total_bytes - ep_off,
                  "LayerStreamer::acquire_epilogue: epilogue range out of bounds");
     if (st.is_resident()) {
-        has_active_lease_ = true;
-        return Lease(this, st.resident_base() + ep_off, Lease::Kind::resident, nullptr);
+        has_active_pin_ = true;
+        return Pin(this, st.resident_base() + ep_off, Pin::Kind::resident, nullptr);
     }
     SEPPIA_CHECK(stage.base != nullptr && ep_bytes <= stage.total_bytes,
                  "LayerStreamer::acquire_epilogue: epilogue exceeds staging buffer");
@@ -233,8 +253,8 @@ LayerStreamer::Lease LayerStreamer::acquire_epilogue(const WeightStorage& st,
     }
     h2d_done_[0].record(copy_stream_.get());
     h2d_done_[0].wait(compute_stream);
-    has_active_lease_ = true;
-    return Lease(this, stage.base, Lease::Kind::epilogue, compute_stream);
+    has_active_pin_ = true;
+    return Pin(this, stage.base, Pin::Kind::epilogue, compute_stream);
 }
 
 const checkpoint::TensorInfo& require_first(const checkpoint::Bundle& b,
@@ -272,22 +292,27 @@ void copy_f32_padded(std::byte* base, std::size_t off, const std::vector<float>&
 void quantize_row_8bit(const float* src, std::size_t cols, gpu::VisionFormat fmt, uint8_t* dst,
                        float* out_scales) noexcept {
     constexpr std::size_t k_g = k_weight_group_8bit;
+    constexpr float k_min_amax = 1e-30f;
     const std::size_t groups = cols / k_g;
     for (std::size_t g = 0; g < groups; ++g) {
         const float* x = src + g * k_g;
         float amax = 0.0f;
         for (std::size_t c = 0; c < k_g; ++c) amax = std::max(amax, std::fabs(x[c]));
+        const bool valid = std::isfinite(amax) && amax >= k_min_amax;
         if (fmt == gpu::VisionFormat::fp8) {
-            out_scales[g] = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
-            const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
+            out_scales[g] = valid ? (amax / k_fp8_max) : 1.0f;
+            const float inv = valid ? (k_fp8_max / amax) : 0.0f;
             uint8_t* d = dst + g * k_g;
-            for (std::size_t c = 0; c < k_g; ++c) d[c] = f32_to_fp8_e4m3(x[c] * inv);
+            for (std::size_t c = 0; c < k_g; ++c) {
+                d[c] = valid ? f32_to_fp8_e4m3(x[c] * inv) : 0u;
+            }
         } else {
-            out_scales[g] = amax > 0.0f ? (amax / k_int8_max) : 1.0f;
-            const float inv = amax > 0.0f ? (k_int8_max / amax) : 0.0f;
+            out_scales[g] = valid ? (amax / k_int8_max) : 1.0f;
+            const float inv = valid ? (k_int8_max / amax) : 0.0f;
             auto* d = reinterpret_cast<int8_t*>(dst + g * k_g);
             for (std::size_t c = 0; c < k_g; ++c) {
-                d[c] = static_cast<int8_t>(std::clamp(std::lrintf(x[c] * inv), -127L, 127L));
+                d[c] = valid ? static_cast<int8_t>(std::clamp(std::lrintf(x[c] * inv), -127L, 127L))
+                             : int8_t{0};
             }
         }
     }
@@ -295,11 +320,13 @@ void quantize_row_8bit(const float* src, std::size_t cols, gpu::VisionFormat fmt
 
 void quantize_row_fp8_per_row(const float* src, std::size_t cols, uint8_t* dst,
                               float& out_row_scale) noexcept {
+    constexpr float k_min_amax = 1e-30f;
     float amax = 0.0f;
     for (std::size_t c = 0; c < cols; ++c) amax = std::max(amax, std::fabs(src[c]));
-    out_row_scale = amax > 0.0f ? (amax / k_fp8_max) : 1.0f;
-    const float inv = amax > 0.0f ? (k_fp8_max / amax) : 0.0f;
-    for (std::size_t c = 0; c < cols; ++c) dst[c] = f32_to_fp8_e4m3(src[c] * inv);
+    const bool valid = std::isfinite(amax) && amax >= k_min_amax;
+    out_row_scale = valid ? (amax / k_fp8_max) : 1.0f;
+    const float inv = valid ? (k_fp8_max / amax) : 0.0f;
+    for (std::size_t c = 0; c < cols; ++c) dst[c] = valid ? f32_to_fp8_e4m3(src[c] * inv) : 0u;
 }
 
 void quantize_row_mxfp8(const float* src, std::size_t cols, uint8_t* dst, uint8_t* out_ue8m0,
@@ -327,8 +354,10 @@ void quantize_row_mxfp8(const float* src, std::size_t cols, uint8_t* dst, uint8_
         uint8_t* d = dst + g * k_g;
         for (std::size_t c = 0; c < k_g; ++c) d[c] = f32_to_fp8_e4m3(x[c] * inv);
     }
-    out_row_scale = row_amax > 0.0f ? (row_amax / k_fp8_max) : 1.0f;
-    out_inv_row_scale = row_amax > 0.0f ? (k_fp8_max / row_amax) : 0.0f;
+    constexpr float k_min_amax = 1e-30f;
+    const bool valid_row = std::isfinite(row_amax) && row_amax >= k_min_amax;
+    out_row_scale = valid_row ? (row_amax / k_fp8_max) : 1.0f;
+    out_inv_row_scale = valid_row ? (k_fp8_max / row_amax) : 0.0f;
 }
 
 void quantize_row_nvfp4(const float* src, std::size_t cols, uint8_t* dst, uint8_t* out_e4m3_scales,
@@ -337,8 +366,10 @@ void quantize_row_nvfp4(const float* src, std::size_t cols, uint8_t* dst, uint8_
     const std::size_t groups = cols / k_g;
     float row_amax = 0.0f;
     for (std::size_t c = 0; c < cols; ++c) row_amax = std::max(row_amax, std::fabs(src[c]));
-    out_row_scale = row_amax > 0.0f ? (row_amax / k_fp8_max) : 1.0f;
-    out_inv_row_scale = row_amax > 0.0f ? (k_fp8_max / row_amax) : 0.0f;
+    constexpr float k_min_amax = 1e-30f;
+    const bool valid_row = std::isfinite(row_amax) && row_amax >= k_min_amax;
+    out_row_scale = valid_row ? (row_amax / k_fp8_max) : 1.0f;
+    out_inv_row_scale = valid_row ? (k_fp8_max / row_amax) : 0.0f;
 
     auto encode_e2m1 = [](float v) noexcept -> uint8_t {
         const uint8_t sign = v < 0.0f ? 8u : 0u;
@@ -402,8 +433,10 @@ void quantize_row_int4(const float* src, std::size_t cols, uint8_t* dst, float* 
             d[c / 2] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
         }
     }
-    out_row_scale = row_amax > 0.0f ? (row_amax / k_fp8_max) : 1.0f;
-    out_inv_row_scale = row_amax > 0.0f ? (k_fp8_max / row_amax) : 0.0f;
+    constexpr float k_min_amax = 1e-30f;
+    const bool valid_row = std::isfinite(row_amax) && row_amax >= k_min_amax;
+    out_row_scale = valid_row ? (row_amax / k_fp8_max) : 1.0f;
+    out_inv_row_scale = valid_row ? (k_fp8_max / row_amax) : 0.0f;
 }
 
 void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_view> names,

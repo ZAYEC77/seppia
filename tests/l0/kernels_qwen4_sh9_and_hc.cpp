@@ -1,3 +1,4 @@
+#include "l0_q8.h"
 #include "l0_quant_helpers.h"
 
 #include "core/convert.h"
@@ -110,7 +111,8 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
     auto pol_off = nn::moe_policy(ctx.facts, ctx.paths);
     pol_off.pdl = false;
     auto pol_on = pol_off;
-    pol_on.pdl = ctx.facts.has_pdl;
+    pol_on.pdl = true;
+    const auto& pol_graph = ctx.facts.has_pdl ? pol_on : pol_off;
 
     for (int m : {1, 2, 4, 8}) {
         for (bool all_inactive : {false, true}) {
@@ -145,7 +147,7 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
                 }
                 const auto q8 = x_q8_ready ? dense::q8_1_scratch(0) : dense::Q8Scratch{};
 
-                auto run_chain = [&](const moe::LaunchPolicy& pol,
+                auto run_chain = [&](const moe::LaunchConfig& pol,
                                      DeviceArray<uint16_t>& hc_st,
                                      DeviceArray<uint16_t>& hc_n) {
                     d_ws.poison(0xFF, stream);
@@ -164,12 +166,17 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
                 };
 
                 DeviceArray<uint16_t> hc_off(to_bf16(hc0)), hn_off(sz(m, k_hc * k_hidden));
-                DeviceArray<uint16_t> hc_on(to_bf16(hc0)), hn_on(sz(m, k_hc * k_hidden));
                 run_chain(pol_off, hc_off, hn_off);
-                run_chain(pol_on, hc_on, hn_on);
                 ctx.sync();
-                SEPPIA_TEST_CHECK(hc_off.download() == hc_on.download());
-                SEPPIA_TEST_CHECK(hn_off.download() == hn_on.download());
+                const auto ref_hc = hc_off.download();
+                const auto ref_hn = hn_off.download();
+                if (ctx.facts.has_pdl) {
+                    DeviceArray<uint16_t> hc_on(to_bf16(hc0)), hn_on(sz(m, k_hc * k_hidden));
+                    run_chain(pol_on, hc_on, hn_on);
+                    ctx.sync();
+                    SEPPIA_TEST_CHECK(ref_hc == hc_on.download());
+                    SEPPIA_TEST_CHECK(ref_hn == hn_on.download());
+                }
 
                 DeviceArray<uint16_t> hc_gr(to_bf16(hc0)), hn_gr(sz(m, k_hc * k_hidden));
                 cuda::Graph gr;
@@ -177,8 +184,9 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
                     moe::SharedExpert shared{
                         .gate = wg, .up = wu, .down = wd, .out_bf16 = d_sh_out.get()};
                     const float* slots = moe::up_down_s8tc_slots(
-                        dx.get(), m, d_idx.get(), d_wts.get(), ex, ws, pol_on, stream, sh, nullptr,
-                        x_q8_ready ? q8.qs : nullptr, x_q8_ready ? q8.ds : nullptr, &shared);
+                        dx.get(), m, d_idx.get(), d_wts.get(), ex, ws, pol_graph, stream, sh,
+                        nullptr, x_q8_ready ? q8.qs : nullptr, x_q8_ready ? q8.ds : nullptr,
+                        &shared);
                     q4k::hc_post_combine_moe_slots(
                         reinterpret_cast<__nv_bfloat16*>(hc_gr.get()), slots, d_idx.get(), k_top_k,
                         k_experts, reinterpret_cast<const __nv_bfloat16*>(d_sh_out.get()),
@@ -189,12 +197,13 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
                 gr.instantiate(stream);
                 gr.launch(stream);
                 ctx.sync();
-                SEPPIA_TEST_CHECK(hc_gr.download() == hc_on.download());
-                SEPPIA_TEST_CHECK(hn_gr.download() == hn_on.download());
+                SEPPIA_TEST_CHECK(hc_gr.download() == ref_hc);
+                SEPPIA_TEST_CHECK(hn_gr.download() == ref_hn);
             }
         }
     }
-    std::printf("PASS test_sh9_hc_post_combine_pdl_and_graph_parity\n");
+    std::printf("PASS test_sh9_hc_post_combine_graph_parity (pdl=%s)\n",
+                ctx.facts.has_pdl ? "tested" : "skipped_cc<90");
     return true;
 }
 
@@ -732,6 +741,7 @@ int main(int argc, char** argv) {
     }
     return seppia::test::run("kernels_qwen4_sh9_and_hc", [fast] {
         GpuContext ctx;
+        TestQ8Workspace q8_ws(ctx.stream.get());
         Rng rng(202612183ULL);
         bool ok = true;
         ok &= test_sh9_hc_post_combine_pdl_and_graph_parity(ctx, rng);

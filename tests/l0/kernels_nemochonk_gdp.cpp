@@ -8,6 +8,7 @@
 #include "kernels/head/head.h"
 #include "kernels/norm/norm.h"
 #include "l0_common.h"
+#include "l0_q8.h"
 #include "models/nemochonk/kernels.h"
 
 #include <cuda_bf16.h>
@@ -240,7 +241,7 @@ void test_gdp_decode_prefill_and_commit(bool fast_mode, Stream stream) {
     tc.count = accept_n;
     for (int i = 0; i < accept_n; ++i) tc.path[i] = static_cast<int16_t>(i);
     auto d_tc = upload(std::vector<kernels::TreeCommit>{tc});
-    knc::GdpCommitLayerDesc desc{
+    knc::GdpCommitLayerArgs desc{
         .a_stash = d_a.data(),
         .b_stash = d_b.data(),
         .conv_in_stash = d_qkv.data(),
@@ -252,8 +253,8 @@ void test_gdp_decode_prefill_and_commit(bool fast_mode, Stream stream) {
         .a_stride = sh.heads,
         .b_stride = sh.num_updates * sh.heads,
     };
-    auto d_desc = upload(std::vector<knc::GdpCommitLayerDesc>{desc});
-    knc::gdp_commit_all_layers(static_cast<const knc::GdpCommitLayerDesc*>(d_desc.data()), 1,
+    auto d_desc = upload(std::vector<knc::GdpCommitLayerArgs>{desc});
+    knc::gdp_commit_all_layers(static_cast<const knc::GdpCommitLayerArgs*>(d_desc.data()), 1,
                                static_cast<const kernels::TreeCommit*>(d_tc.data()), sh, stream);
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
     const auto st_ref = download<float>(d_st_ref, init_state.size());
@@ -284,7 +285,7 @@ void test_gdp_decode_prefill_and_commit(bool fast_mode, Stream stream) {
                     static_cast<const float*>(d_dt.data()),
                     static_cast<float*>(d_st_conv_ref.data()), d_out_wy.data(), accept_n, sh, true,
                     nullptr, stream);
-    knc::GdpCommitLayerDesc desc_conv{
+    knc::GdpCommitLayerArgs desc_conv{
         .a_stash = d_a.data(),
         .b_stash = d_b.data(),
         .conv_in_stash = d_qkv.data(),
@@ -296,8 +297,8 @@ void test_gdp_decode_prefill_and_commit(bool fast_mode, Stream stream) {
         .a_stride = sh.heads,
         .b_stride = sh.num_updates * sh.heads,
     };
-    auto d_desc_conv = upload(std::vector<knc::GdpCommitLayerDesc>{desc_conv});
-    knc::gdp_commit_all_layers(static_cast<const knc::GdpCommitLayerDesc*>(d_desc_conv.data()), 1,
+    auto d_desc_conv = upload(std::vector<knc::GdpCommitLayerArgs>{desc_conv});
+    knc::gdp_commit_all_layers(static_cast<const knc::GdpCommitLayerArgs*>(d_desc_conv.data()), 1,
                                static_cast<const kernels::TreeCommit*>(d_tc.data()), sh, stream);
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
     const auto st_conv_ref = download<float>(d_st_conv_ref, init_state.size());
@@ -1583,10 +1584,10 @@ void test_gdp_commit_fused_all_704_channels(Stream stream) {
         bad.conv_k = 3;
         kernels::TreeCommit dummy_tc{};
         auto d_tc = upload(std::vector<kernels::TreeCommit>{dummy_tc});
-        knc::GdpCommitLayerDesc dummy_d{};
-        auto d_desc = upload(std::vector<knc::GdpCommitLayerDesc>{dummy_d});
+        knc::GdpCommitLayerArgs dummy_d{};
+        auto d_desc = upload(std::vector<knc::GdpCommitLayerArgs>{dummy_d});
         SEPPIA_TEST_THROWS(
-            knc::gdp_commit_all_layers(static_cast<const knc::GdpCommitLayerDesc*>(d_desc.data()),
+            knc::gdp_commit_all_layers(static_cast<const knc::GdpCommitLayerArgs*>(d_desc.data()),
                                        1, static_cast<const kernels::TreeCommit*>(d_tc.data()), bad,
                                        stream),
             std::runtime_error);
@@ -1594,7 +1595,7 @@ void test_gdp_commit_fused_all_704_channels(Stream stream) {
         auto d_slot = upload(std::vector<kernels::SlotInput>{dummy_slot});
         SEPPIA_TEST_THROWS(
             knc::gdp_commit_slots_all_layers(
-                static_cast<const knc::GdpCommitLayerDesc*>(d_desc.data()), 1,
+                static_cast<const knc::GdpCommitLayerArgs*>(d_desc.data()), 1,
                 static_cast<const kernels::SlotInput*>(d_slot.data()), nullptr, nullptr, 1, bad,
                 stream),
             std::runtime_error);
@@ -1619,7 +1620,7 @@ void test_gdp_commit_fused_all_704_channels(Stream stream) {
         std::vector<std::vector<float>> rs_init(num_layers);
 
         std::vector<cuda::DeviceBuffer> d_cin, d_a, d_b, d_na, d_dt, d_cw, d_cs, d_rs;
-        std::vector<knc::GdpCommitLayerDesc> descs(num_layers);
+        std::vector<knc::GdpCommitLayerArgs> descs(num_layers);
 
         for (int l = 0; l < num_layers; ++l) {
             std::vector<float> cf(static_cast<std::size_t>(stash_rows) * ch);
@@ -1654,7 +1655,7 @@ void test_gdp_commit_fused_all_704_channels(Stream stream) {
             const bool use_cs = (l != 2);
             const bool use_cw = (l == 0);
             const bool use_rs = (l != 3);
-            descs[l] = knc::GdpCommitLayerDesc{
+            descs[l] = knc::GdpCommitLayerArgs{
                 .a_stash = use_rs ? d_a[l].data() : nullptr,
                 .b_stash = use_rs ? d_b[l].data() : nullptr,
                 .conv_in_stash = d_cin[l].data(),
@@ -1674,7 +1675,7 @@ void test_gdp_commit_fused_all_704_channels(Stream stream) {
         auto d_tc = upload(std::vector<kernels::TreeCommit>{tc});
         auto d_descs = upload(descs);
 
-        knc::gdp_commit_all_layers(static_cast<const knc::GdpCommitLayerDesc*>(d_descs.data()),
+        knc::gdp_commit_all_layers(static_cast<const knc::GdpCommitLayerArgs*>(d_descs.data()),
                                    num_layers, static_cast<const kernels::TreeCommit*>(d_tc.data()),
                                    sh, stream);
         CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
@@ -1792,6 +1793,7 @@ int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_nemochonk_gdp", [&] {
         GpuContext gpu;
+        TestQ8Workspace q8_ws(gpu.stream.get());
         if (bench_mode) {
             bench_gdp_prefill_and_decode(gpu.stream.get());
             return;

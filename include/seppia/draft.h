@@ -204,6 +204,8 @@ struct SharedWeights {
     int valid_vocab_size = 0;
     int32_t image_placeholder_token_id = 0;
     bool embed_on_host = false;
+    void* q8_workspace_dev = nullptr;
+    std::size_t q8_workspace_bytes = 0;
 };
 
 inline constexpr int k_max_round_widths = 4;
@@ -378,10 +380,12 @@ class Drafter {
 constexpr std::string_view name_of(Kind kind) noexcept { return lookup_name(k_kind_names, kind); }
 constexpr std::optional<Kind> parse(std::string_view s) noexcept { return lookup_value(k_kind_names, s); }
 
+#if defined(SEPPIA_HAS_CUDA)
 std::unique_ptr<Drafter> make(Kind kind, const Settings& settings,
                               const gpu::Facts& facts, bool use_cuda_graphs,
                               const std::filesystem::path& model_path,
                               const SharedWeights* shared_weights,
                               int max_ctx_tokens, Stream stream);
+#endif
 
 }  // namespace seppia::draft

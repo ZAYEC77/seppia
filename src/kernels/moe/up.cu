@@ -47,21 +47,33 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
             on ? reinterpret_cast<const uint8_t*>(x + static_cast<std::size_t>(g) * k_k + 32 * chunk)
                : nullptr;
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        if constexpr (k_fmt == ExpertFormat::q3_k) {
+        if constexpr (k_fmt == ExpertFormat::q3_k || k_fmt == ExpertFormat::q6_k) {
+            constexpr std::size_t k_blk_bytes =
+                (k_fmt == ExpertFormat::q3_k) ? sizeof(BlockQ3_K) : sizeof(BlockQ6_K);
             const int sb = chunk >> 3;
             const int sub = chunk & 7;
-            const uint8_t* blk0 = w + row0 * k_rb + static_cast<std::size_t>(sb) * sizeof(BlockQ3_K);
-            const uint8_t* blk1 = w + row1 * k_rb + static_cast<std::size_t>(sb) * sizeof(BlockQ3_K);
+            const uint8_t* blk0 = w + row0 * k_rb + static_cast<std::size_t>(sb) * k_blk_bytes;
+            const uint8_t* blk1 = w + row1 * k_rb + static_cast<std::size_t>(sb) * k_blk_bytes;
             float ds0_0 = 0.0f, ds0_1 = 0.0f;
             float ds1_0 = 0.0f, ds1_1 = 0.0f;
-            decode_q3_k_scales(blk0, sub, ds0_0, ds0_1);
-            decode_q3_k_scales(blk1, sub, ds1_0, ds1_1);
+            if constexpr (k_fmt == ExpertFormat::q3_k) {
+                decode_q3_k_scales(blk0, sub, ds0_0, ds0_1);
+                decode_q3_k_scales(blk1, sub, ds1_0, ds1_1);
+            } else {
+                decode_q6_k_scales(blk0, sub, ds0_0, ds0_1);
+                decode_q6_k_scales(blk1, sub, ds1_0, ds1_1);
+            }
 #pragma unroll 1
             for (int v = 0; v < 4; ++v) {
                 uint32_t a0[4];
                 uint32_t a1[4];
-                decode_q3_k_quarter8(blk0, sub, v, (v < 2) ? ds0_0 : ds0_1, a0);
-                decode_q3_k_quarter8(blk1, sub, v, (v < 2) ? ds1_0 : ds1_1, a1);
+                if constexpr (k_fmt == ExpertFormat::q3_k) {
+                    decode_q3_k_quarter8(blk0, sub, v, (v < 2) ? ds0_0 : ds0_1, a0);
+                    decode_q3_k_quarter8(blk1, sub, v, (v < 2) ? ds1_0 : ds1_1, a1);
+                } else {
+                    decode_q6_k_quarter8(blk0, sub, v, (v < 2) ? ds0_0 : ds0_1, a0);
+                    decode_q6_k_quarter8(blk1, sub, v, (v < 2) ? ds1_0 : ds1_1, a1);
+                }
                 const uint4 qx = xp != nullptr ? pdl_load_gpu_relaxed_u4(xp + 16 * v)
                                                : make_uint4(0u, 0u, 0u, 0u);
                 const uint32_t am0[4] = {a0[0], a1[0], a0[1], a1[1]};
@@ -150,7 +162,7 @@ void validate_up_args(const uint16_t* x_bf16, int m, const int32_t* idx, const E
 
 template <int kH, int kI, int kExperts, bool k_softcap>
 void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-             uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+             uint16_t* out_bf16, const LaunchConfig& policy, cudaStream_t stream,
              const float2* delta_gu, float swiglu_limit) {
     using D = MoeDims<kH, kI, kExperts>;
     const ExpertFormat fmt = expert.w13_format;
@@ -253,7 +265,7 @@ __global__ void dequant_mxfp8_kernel(const __nv_fp8_e4m3* __restrict__ codes,
     const int64_t within = b % blocks_per_expert;
     const int64_t e = experts[slot];
     const int64_t src = e * blocks_per_expert + within;
-    const float s = seppia::ue8m0_to_f32(scales[src]) * (factor != nullptr ? factor[e] : 1.0f);
+    const float s = ue8m0_scale_f32(scales[src]) * (factor != nullptr ? factor[e] : 1.0f);
     const auto* c = reinterpret_cast<const uint4*>(codes + src * 32);
     auto* dst = reinterpret_cast<uint4*>(out + (slot * blocks_per_expert + within) * 32);
 #pragma unroll
@@ -290,7 +302,7 @@ __global__ void dequant_mxfp4_col_g32_kernel(const uint8_t* __restrict__ codes,
         codes + (static_cast<std::size_t>(e) * static_cast<std::size_t>(n_groups) +
                  static_cast<std::size_t>(g)) *
                     group_bytes;
-    const float sc = seppia::ue8m0_to_f32_half(g_ptr[row]);
+    const float sc = ue8m0_scale_half_f32(g_ptr[row]);
     const uint8_t* const col_base = g_ptr + rows + j;
 
     alignas(16) uint16_t v[32];
@@ -453,7 +465,7 @@ void launch_up_runtime_s8tc(dim3 grid, const uint16_t* x_bf16, const int32_t* id
 }
 
 void up_runtime(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-                uint16_t* out_bf16, const LaunchPolicy& policy, const Shape& shape,
+                uint16_t* out_bf16, const LaunchConfig& policy, const Shape& shape,
                 cudaStream_t stream, const float2* delta_gu) {
     const ExpertFormat fmt = expert.w13_format;
     const auto* w = static_cast<const uint8_t*>(expert.w13);
@@ -488,7 +500,18 @@ UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float
     const bool gated_swiglu =
         (expert.gate_up != GateUpLayout::nongated && shape.act == MoeAct::swiglu);
     if (expert.w13_layout == ExpertLayout::s8tc_16x256) {
-        return (valid_act && shape.top_k <= 64) ? UpPath::s8tc : UpPath::runtime;
+        if (!valid_act || shape.top_k <= 0 || shape.top_k > 64 ||
+            !supports_moe_s8tc_gate_up(expert.w13_format, expert.gate_up, shape.inter,
+                                       shape.hidden)) {
+            return UpPath::runtime;
+        }
+        const int max_m_chunk = std::max(1, 64 / shape.top_k);
+        const int mc = std::min(m, max_m_chunk);
+        if (mc > 1 && (ws == nullptr || ws->scratch == nullptr ||
+                       ws->scratch_bytes < s8tc_decode_scratch_bytes(mc, shape))) {
+            return UpPath::runtime;
+        }
+        return UpPath::s8tc;
     }
     if (valid_act && expert.w13_format == ExpertFormat::nvfp4 &&
         static_cast<std::size_t>(m) * static_cast<std::size_t>(shape.top_k) <=
@@ -511,7 +534,7 @@ UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float
 }
 
 void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-        uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+        uint16_t* out_bf16, const LaunchConfig& policy, cudaStream_t stream,
         const Shape& shape, const float2* delta_gu, const Workspace* ws) {
     validate_up_args(x_bf16, m, idx, expert, out_bf16, shape, delta_gu);
     switch (pick_up_path(expert, m, shape, delta_gu, ws)) {

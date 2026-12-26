@@ -59,7 +59,16 @@ MtpDrafter::~MtpDrafter() noexcept {
         cuda::drain_teardown(tok_stage_done_);
         tok_stage_in_flight_ = false;
     }
-    draft_graphs_.clear();
+    draft_graphs_.clear(rt_.stream());
+}
+
+void MtpDrafter::clear_caches() {
+    batch_staging_.drain_in_flight();
+    if (tok_stage_in_flight_) {
+        cuda::sync_stage(tok_stage_done_);
+        tok_stage_in_flight_ = false;
+    }
+    draft_graphs_.clear(rt_.stream());
 }
 
 int32_t MtpDrafter::image_token_id() const noexcept {
@@ -135,7 +144,7 @@ void MtpDrafter::allocate_fixed_buffers() {
     const std::size_t o_sparse_probs = model::bump_offset(b, sparse_elems * sizeof(float));
     const std::size_t o_stage = model::bump_offset(b, sizeof(MtpStepStage));
 
-    fixed_arena_.resize(b.used_bytes(k_align_bytes));
+    fixed_arena_.resize(b.used_bytes(k_align_bytes), rt_.stream());
     dev_h_cur_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_h_cur));
     dev_ckpt_h_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_ckpt));
     dev_embed_stage_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_emb));
@@ -183,7 +192,7 @@ void MtpDrafter::allocate_scratch() {
     }
     if (slots_n > 1) {
         const int obs_slots = std::min(slots_n, k_mtp_max_batch_slots);
-        for (int obs_m : {8, 9, 16, 17, 32, 48, 49, 64, 96, 128}) {
+        for (int obs_m : mtp_kv_scratch_probe_tokens(k_mtp_max_batch_observe_rows)) {
             nn::Ctx m_obs = nn::Ctx::measure();
             auto sc = m_obs.scope();
             auto h_in = m_obs.alloc<__nv_bfloat16>(obs_m, hidden);
@@ -196,7 +205,7 @@ void MtpDrafter::allocate_scratch() {
         emit_kv_only_slot(m_kv, 0, kv_m, nullptr, {}, {nullptr, kv_m, hidden}, 0, 0, nullptr);
         bytes = std::max(bytes, m_kv.total_bytes());
     }
-    scratch_arena_.resize(bytes);
+    scratch_arena_.resize(bytes, rt_.stream());
 }
 
 void MtpDrafter::allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream) {
@@ -235,9 +244,12 @@ void MtpDrafter::ensure_allocated(int ctx_tokens) {
     allocate_kv_pool(ctx_tokens, std::max(1, slot_pool_.slot_count()), rt_.stream());
 }
 
-void MtpDrafter::reset(Stream) {
+void MtpDrafter::reset(Stream stream) {
     slot0_window().reset();
     slot0_pending_h_pos() = -1;
+    if (slot_pool_.initialized() && stream != nullptr) {
+        slot_pool_.zero_slot_kv(0, stream);
+    }
     obs_total_ = 0;
     obs_gt_t0_ = 0;
     obs_gt_t1_ = 0;

@@ -86,7 +86,16 @@ MtpDrafter::~MtpDrafter() noexcept {
         cuda::drain_teardown(tok_stage_done_);
         tok_stage_in_flight_ = false;
     }
-    draft_graphs_.clear();
+    draft_graphs_.clear(rt_.stream());
+}
+
+void MtpDrafter::clear_caches() {
+    batch_staging_.drain_in_flight();
+    if (tok_stage_in_flight_) {
+        cuda::sync_stage(tok_stage_done_);
+        tok_stage_in_flight_ = false;
+    }
+    draft_graphs_.clear(rt_.stream());
 }
 
 MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx, std::size_t usable_vram_bytes,
@@ -166,7 +175,7 @@ void MtpDrafter::allocate_fixed_buffers() {
     const std::size_t o_sparse_probs = model::bump_offset(b, sparse_elems * sizeof(float));
     const std::size_t o_stage = model::bump_offset(b, k_stage_conf_off + 128);
 
-    fixed_arena_.resize(b.used_bytes(k_align_bytes));
+    fixed_arena_.resize(b.used_bytes(k_align_bytes), rt_.stream());
     dev_hc_cur_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_hc_cur));
     dev_ckpt_hc_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_ckpt));
     dev_embed_stage_ = reinterpret_cast<__nv_bfloat16*>(fixed_arena_.at(o_emb));
@@ -227,7 +236,7 @@ void MtpDrafter::allocate_scratch() {
     }
     if (slots_n > 1) {
         const int obs_slots = std::min(slots_n, k_mtp_max_batch_slots);
-        for (int obs_m : {8, 9, 16, 17, 32, 48, 49, 64, 96, 128}) {
+        for (int obs_m : mtp_kv_scratch_probe_tokens(k_mtp_max_batch_observe_rows)) {
             nn::Ctx m_obs = nn::Ctx::measure();
             auto sc = m_obs.scope();
             auto hc_in = m_obs.alloc<__nv_bfloat16>(obs_m, hc_dim);
@@ -240,7 +249,7 @@ void MtpDrafter::allocate_scratch() {
         emit_kv_only_slot(m_kv, 0, kv_m, nullptr, {}, {nullptr, kv_m, hc_dim}, 0, 0, nullptr);
         bytes = std::max(bytes, m_kv.total_bytes());
     }
-    scratch_arena_.resize(bytes);
+    scratch_arena_.resize(bytes, rt_.stream());
 }
 
 void MtpDrafter::allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream) {
@@ -295,9 +304,12 @@ draft::Proposal MtpDrafter::proposal_buffers() const noexcept {
     return make_greedy_proposal(dev_draft_tokens_, max_steps_);
 }
 
-void MtpDrafter::reset(Stream) {
+void MtpDrafter::reset(Stream stream) {
     slot0_window().reset();
     slot0_pending_hc_pos() = -1;
+    if (slot_pool_.initialized() && stream != nullptr) {
+        slot_pool_.zero_slot_kv(0, stream);
+    }
     obs_total_ = 0;
     obs_gt_t0_ = 0;
     obs_gt_t1_ = 0;

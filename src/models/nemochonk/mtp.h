@@ -21,6 +21,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -113,8 +114,9 @@ class MtpDrafter final : public draft::Drafter {
     std::span<const int32_t> context_tokens() const noexcept override { return ctx_tokens_; }
     bool can_adopt_checkpoint(std::span<const int32_t> ctx_tokens) const noexcept override;
     bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override;
+    void clear_caches() override;
 
-    void bind_policy(draft::DraftPolicy* policy) noexcept { policy_ = policy; }
+    void bind_policy(draft::DraftCostModel* policy) noexcept { policy_ = policy; }
     void set_deterministic_policy(bool deterministic) noexcept {
         deterministic_policy_ = deterministic;
     }
@@ -263,7 +265,7 @@ class MtpDrafter final : public draft::Drafter {
     int64_t* dev_step_pos_ = nullptr;
     float* dev_logits_ = nullptr;
 
-    draft::DraftPolicy* policy_ = nullptr;
+    draft::DraftCostModel* policy_ = nullptr;
     bool deterministic_policy_ = false;
     std::array<int32_t, k_max_decode_m> host_prop_tokens_{};
     std::array<float, k_max_decode_m> last_step_probs_{};
@@ -278,6 +280,8 @@ class MtpDrafter final : public draft::Drafter {
     int last_propose_kv_pos_ = -1;
     int32_t last_propose_anchor_ = -1;
 };
+
+static_assert(std::is_same_v<decltype(&MtpDrafter::clear_caches), void (MtpDrafter::*)()>);
 
 class MtpHybridDrafter final : public SuffixHybridMixin<MtpDrafter> {
   public:

@@ -371,7 +371,7 @@ template <int kH, int kI, int kExperts>
 void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state,
                float* out_f32, float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
-               const LaunchPolicy& policy, cudaStream_t stream) {
+               const LaunchConfig& policy, cudaStream_t stream) {
     const ExpertFormat fmt = expert.w2_format;
 
     bool use_split = false;
@@ -442,7 +442,32 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     });
 }
 
-template <ExpertFormat k_fmt, bool Tree, bool k_s8tc = false>
+__device__ __forceinline__ void decode_mxfp4_col_g32_row_chunk32(
+    const uint8_t* __restrict__ codes, int e, int row, int rows, int cols, int chunk32,
+    uint32_t (&wv)[16]) {
+    const int n_groups = cols >> 5;
+    const int half_d = rows >> 1;
+    const int j = row >> 1;
+    const bool is_odd = (row & 1) != 0;
+    const std::size_t group_bytes = static_cast<std::size_t>(rows) * sizeof(BlockMXFP4);
+    const uint8_t* const g_ptr =
+        codes + (static_cast<std::size_t>(e) * static_cast<std::size_t>(n_groups) +
+                 static_cast<std::size_t>(chunk32)) *
+                    group_bytes;
+    const float sc = seppia::ue8m0_to_f32_half(g_ptr[row]);
+    const uint8_t* const col_base = g_ptr + rows + j;
+#pragma unroll
+    for (int p = 0; p < 16; ++p) {
+        const uint8_t p0 = col_base[static_cast<std::size_t>(2 * p) * half_d];
+        const uint8_t p1 = col_base[static_cast<std::size_t>(2 * p + 1) * half_d];
+        const uint8_t n0 = is_odd ? static_cast<uint8_t>(p0 >> 4) : static_cast<uint8_t>(p0 & 0x0Fu);
+        const uint8_t n1 = is_odd ? static_cast<uint8_t>(p1 >> 4) : static_cast<uint8_t>(p1 & 0x0Fu);
+        wv[p] = pack_bf16x2(static_cast<float>(mxfp4_value(n0)) * sc,
+                            static_cast<float>(mxfp4_value(n1)) * sc);
+    }
+}
+
+template <ExpertFormat k_fmt, bool Tree, bool k_s8tc = false, bool k_col_g32 = false>
 __global__ void __launch_bounds__(256, 1)
 moe_down_runtime_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
                         const float* __restrict__ wts, const uint8_t* __restrict__ w,
@@ -476,6 +501,8 @@ moe_down_runtime_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
                     uint32_t xv[16];
                     if constexpr (k_s8tc) {
                         decode_s8tc_row_chunk32<k_fmt>(w, e, ch, hidden, inter, chunk, wv);
+                    } else if constexpr (k_col_g32) {
+                        decode_mxfp4_col_g32_row_chunk32(w, e, ch, hidden, inter, chunk, wv);
                     } else {
                         decode_row_chunk32<k_fmt>(w + row * rb, ws, wfactor, e, row, inter, chunk,
                                                   wv);
@@ -484,7 +511,7 @@ moe_down_runtime_kernel(const uint16_t* __restrict__ act, const int32_t* __restr
                     partial += dot_bf16x2_16(wv, xv);
                 }
                 float dot = warp_reduce_sum(partial);
-                if constexpr (k_fmt != ExpertFormat::nvfp4) {
+                if constexpr (k_fmt != ExpertFormat::nvfp4 && !k_col_g32) {
                     if (lane == 0) dot *= expert_factor(wfactor, e);
                 }
                 if (lane == 0) acc = __fadd_rn(acc, __fmul_rn(wk, round_bf16(dot)));
@@ -515,7 +542,7 @@ void launch_down_runtime_s8tc(dim3 grid, const uint16_t* act_bf16, int m, const 
 
 void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                   const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-                  float* conv_hist_f32, const uint64_t* tree_mask, const LaunchPolicy& policy,
+                  float* conv_hist_f32, const uint64_t* tree_mask, const LaunchConfig& policy,
                   const Shape& shape, cudaStream_t stream) {
     SEPPIA_CHECK(conv_w == nullptr || m <= k_max_m, "moe::down: conv_w requires m <= 8");
     const ExpertFormat fmt = expert.w2_format;
@@ -538,6 +565,20 @@ void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
             });
             continue;
         }
+        if (expert.w2_layout == ExpertLayout::mxfp4_col_g32) {
+            SEPPIA_CHECK(fmt == ExpertFormat::mxfp4 && expert.w2_factor == nullptr &&
+                             (shape.hidden % 2) == 0,
+                         "moe::down: invalid mxfp4_col_g32 expert");
+            dispatch_bool(use_tree, [&](auto tree_c) {
+                CUDA_CHECK(pdl_launch(
+                    moe_down_runtime_kernel<ExpertFormat::mxfp4,
+                                            std::decay_t<decltype(tree_c)>::value, false, true>,
+                    grid, dim3(256), 0, stream, policy.pdl, act_c, idx_c, wts_c, w, nullptr,
+                    nullptr, mc, shape.hidden, shape.inter, shape.top_k, conv_w, conv_state, out_c,
+                    conv_hist_f32, active_tree_mask));
+            });
+            continue;
+        }
         dispatch_expert_format(fmt, [&](auto fmt_tag) {
             dispatch_bool(use_tree, [&](auto tree_c) {
                 CUDA_CHECK(pdl_launch(
@@ -554,7 +595,7 @@ void down_runtime(const uint16_t* act_bf16, int m, const int32_t* idx, const flo
 void down_dispatch(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                    const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                    float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
-                   const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape,
+                   const LaunchConfig& policy, cudaStream_t stream, const Shape& shape,
                    const char* err) {
     validate_down_args(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                        shape);
@@ -602,8 +643,22 @@ void down_dispatch(const uint16_t* act_bf16, int m, const int32_t* idx, const fl
 DownPath pick_down_path(const Expert& expert, int m, const Shape& shape, const float* conv_w,
                         const Workspace& ws) noexcept {
     if (expert.w2_layout == ExpertLayout::s8tc_16x256) {
-        return (shape.top_k <= 64 && (conv_w == nullptr || m * shape.top_k <= 64))
-                   ? DownPath::s8tc
+        if (shape.top_k <= 0 || shape.top_k > 64 ||
+            (conv_w != nullptr && m * shape.top_k > 64) ||
+            !supports_moe_s8tc(expert.w2_format, shape.hidden, shape.inter)) {
+            return DownPath::runtime;
+        }
+        const int max_m_chunk = std::max(1, 64 / shape.top_k);
+        const int mc = std::min(m, max_m_chunk);
+        if (mc > 1 && (ws.scratch == nullptr ||
+                       ws.scratch_bytes < s8tc_decode_scratch_bytes(mc, shape))) {
+            return DownPath::runtime;
+        }
+        return DownPath::s8tc;
+    }
+    if (expert.w2_layout == ExpertLayout::mxfp4_col_g32) {
+        return detail::supports_mxfp4_down_decode(expert, m, shape, conv_w)
+                   ? DownPath::mxfp4_decode
                    : DownPath::runtime;
     }
     if (expert.w2_format == ExpertFormat::nvfp4 &&
@@ -633,7 +688,7 @@ DownPath pick_down_path(const Expert& expert, int m, const Shape& shape, const f
 
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
-          float* conv_hist_f32, const Workspace& ws, const LaunchPolicy& policy,
+          float* conv_hist_f32, const Workspace& ws, const LaunchConfig& policy,
           cudaStream_t stream, const Shape& shape) {
     down_dispatch(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                   nullptr, ws, policy, stream, shape, "moe::down: unsupported MoE shape");
@@ -642,7 +697,7 @@ void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
 void down_tree(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
-               const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
+               const LaunchConfig& policy, cudaStream_t stream, const Shape& shape) {
     down_dispatch(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
                   tree_mask, ws, policy, stream, shape, "moe::down_tree: unsupported MoE shape");
 }

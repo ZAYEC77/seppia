@@ -118,7 +118,7 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                     solo(rows, StepKind::solo_verify_only, head);
                 }
             }
-            for (int rows : {draft::DraftPolicy::k_cascade_bucket_rows, 32}) {
+            for (int rows : {draft::DraftCostModel::k_cascade_bucket_rows, 32}) {
                 solo(rows, StepKind::solo_verify_only, head);
             }
         }
@@ -846,9 +846,9 @@ SpecStats Qwen35Runtime::run_spec_decode(
         constexpr int k_min_wide_draft_tokens = 15;
         const int budget_nodes = drafter.max_verify_nodes();
         const int cascade_cap = (budget_nodes > k_max_decode_m)
-                                    ? std::min(budget_nodes, draft::DraftPolicy::k_cascade_bucket_rows)
+                                    ? std::min(budget_nodes, draft::DraftCostModel::k_cascade_bucket_rows)
                                     : 0;
-        constexpr int k_cascade_bucket = draft::DraftPolicy::k_cascade_bucket_rows;
+        constexpr int k_cascade_bucket = draft::DraftCostModel::k_cascade_bucket_rows;
         const bool greedy_det = (sp.temperature <= 0.0f);
         int tree_m = k_max_decode_m;
         if (supports_tree_verify && prop.tree_spec_evict_dev != nullptr && have_prev_tree_meta) {
@@ -970,7 +970,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
                 continue;
             }
         }
-        const WideVerifyPolicy wide_policy{
+        const WideVerifyConfig wide_policy{
             .max_decode_m = k_max_decode_m,
             .min_wide_draft_tokens = k_min_wide_draft_tokens,
             .max_wide_draft_tokens = std::min(max_wide_rows - 1, k_max_step_rows - 1),
@@ -1077,6 +1077,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
         int raw_acc = 1;
         int round_draft_tokens = 0;
         bool used_solo_deferred = false;
+        bool used_mega_topk_rng = false;
         bool tree_ctx_preproj = false;
         int ctx_preproj_rows = tree_m;
         kernels::TreeCommit round_gdn_commit{};
@@ -1124,7 +1125,9 @@ SpecStats Qwen35Runtime::run_spec_decode(
                 supports_fast_greedy ? StepHeadKind::pruned_argmax
                                      : (supports_fast_topk ? StepHeadKind::pruned_topk
                                                            : StepHeadKind::dense_logits);
-            const bool run_mega_graph = (tree_head != StepHeadKind::dense_logits);
+            const bool run_mega_graph = (tree_head != StepHeadKind::dense_logits) &&
+                                        remaining_gen_tokens >= tree_m &&
+                                        remaining_ctx_tokens >= tree_m;
             tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(tree_m);
             ctx_preproj_rows = tree_m;
             const uint8_t tree_flags = static_cast<uint8_t>(
@@ -1179,7 +1182,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
             cuda::sync_download(stream);
             const auto sync_now = std::chrono::steady_clock::now();
             harvest_tree_meta_after_sync();
-            if (replay.status != model::GraphReplay::captured) {
+            if (replay.status == model::GraphReplay::hit) {
                 const double verify_ms =
                     std::chrono::duration<double, std::milli>(sync_now - verify_t0).count();
                 double round_ms = verify_ms;
@@ -1207,6 +1210,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
             }
             if (tree_head == StepHeadKind::pruned_topk) {
                 rng_counter += static_cast<uint64_t>(raw_acc);
+                used_mega_topk_rng = true;
             }
             for (int i = 0; i < accepted; ++i) {
                 committed[static_cast<std::size_t>(i)] = out.solo_out.emitted[i];
@@ -1280,7 +1284,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
             cuda::sync_download(stream);
             const auto sync_now = std::chrono::steady_clock::now();
             harvest_tree_meta_after_sync();
-            if (replay.status != model::GraphReplay::captured) {
+            if (replay.status == model::GraphReplay::hit) {
                 const double verify_ms =
                     std::chrono::duration<double, std::milli>(sync_now - verify_t0).count();
                 double round_ms = verify_ms;
@@ -1477,11 +1481,6 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const int emit_n = rc.emit_tokens;
         const bool hit_stop = rc.hit_stop;
         const int round_len = rc.round_tokens;
-        if (rc.constraint_truncated && round_len < raw_acc && sp.temperature > 0.0f) {
-            if (!used_solo_deferred || supports_fast_topk) {
-                rng_counter -= static_cast<uint64_t>(raw_acc - round_len);
-            }
-        }
         const int keep_round_acc = std::max(0, round_len - 1);
         stats.rounds += 1;
         stats.draft_tokens += round_draft_tokens;
@@ -1494,7 +1493,15 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
         const bool pre_terminal = pre_cancel || hit_stop || hit_len || hit_ctx;
         const int keep_acc = pre_terminal ? std::max(0, emit_n - 1) : keep_round_acc;
+        const int kept_tokens = pre_terminal ? (keep_acc + 1) : round_len;
+        if (kept_tokens < raw_acc && sp.temperature > 0.0f) {
+            if (used_mega_topk_rng ||
+                (rc.constraint_truncated && (!used_solo_deferred || supports_fast_topk))) {
+                rng_counter -= static_cast<uint64_t>(raw_acc - kept_tokens);
+            }
+        }
         pos = round_pos + keep_acc + 1;
+        round_gdn_commit.count = keep_acc + 1;
         if (used_solo_deferred && state_->pending_gdn.solo_active) {
             state_->pending_gdn.solo_commit.count = keep_acc + 1;
         } else if (!used_solo_deferred && state_->pending_gdn.batch_active) {

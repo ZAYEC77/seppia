@@ -62,16 +62,27 @@ void test_device_budget() {
         }
         return std::size_t{0};
     };
+    const auto effective_used = [&] {
+        for (const auto& limit : ledger.snapshot().limits) {
+            if (limit.resource == device) {
+                return std::max(limit.account.owned_bytes, limit.account.observed_used_bytes);
+            }
+        }
+        return std::size_t{0};
+    };
+    const Ledger::Budget base_budget(ledger, {{device, 0, {}}});
+    ledger.refresh(cuda::observe_memory);
     const auto before = owned();
     {
-        const Ledger::Budget budget(ledger, {{device, 0, before + 4096}});
+        const auto base_used = effective_used();
+        const Ledger::Budget budget(ledger, {{device, 0, base_used + 4096}});
         ledger.refresh(cuda::observe_memory);
         cuda::Arena arena(4096);
         void* const pointer = arena.data();
         CUDA_CHECK(cudaMemset(pointer, 0x5a, arena.capacity_bytes()));
         SEPPIA_TEST_EQ(owned(), before + 4096);
         SEPPIA_TEST_THROWS((void)cuda::DeviceBuffer(1), Exhausted);
-        SEPPIA_TEST_THROWS(arena.resize(1), Exhausted);
+        SEPPIA_TEST_THROWS(arena.resize(1), std::runtime_error);
         SEPPIA_TEST_EQ(arena.data(), pointer);
         unsigned char sentinel = 0;
         CUDA_CHECK(cudaMemcpy(&sentinel, arena.at(4095), 1, cudaMemcpyDeviceToHost));
@@ -87,13 +98,16 @@ void test_device_budget() {
         });
         worker.join();
         SEPPIA_TEST_EQ(refused.load(), 1);
-        arena.release();
+        SEPPIA_TEST_THROWS(arena.resize(4097, nullptr), Exhausted);
+        SEPPIA_TEST_EQ(arena.capacity_bytes(), std::size_t{0});
+        SEPPIA_TEST_EQ(owned(), before);
         cuda::DeviceBuffer reuse(4096);
         SEPPIA_TEST_EQ(owned(), before + 4096);
     }
     SEPPIA_TEST_EQ(owned(), before);
     {
-        const Ledger::Budget budget(ledger, {{device, 0, before + 4096}});
+        const auto base_used = effective_used();
+        const Ledger::Budget budget(ledger, {{device, 0, base_used + 4096}});
         auto contiguous = cuda::Heap::make_fallback();
         contiguous.reserve(4096);
         SEPPIA_TEST_EQ(owned(), before + 4096);
@@ -103,7 +117,8 @@ void test_device_budget() {
     }
     SEPPIA_TEST_EQ(owned(), before);
     if (const auto granule = cuda::vmm_granularity_bytes(id)) {
-        const Ledger::Budget budget(ledger, {{device, 0, before + 2 * granule}});
+        const auto base_used = effective_used();
+        const Ledger::Budget budget(ledger, {{device, 0, base_used + 2 * granule}});
         cuda::Heap source, target;
         source.reserve(3 * granule);
         target.reserve(2 * granule);
@@ -338,6 +353,17 @@ void test_dma_batch_and_pinned_freshness() {
             SEPPIA_TEST_CHECK(std::memcmp(d2h_pinned->data() + k_interior_off,
                                           moved_assign.data() + k_interior_off,
                                           2 * k_chunk) == 0);
+
+            std::vector<uint8_t> pageable_src(k_chunk, 0x5Cu);
+            std::vector<uint8_t> pageable_dst(k_chunk, 0x00u);
+            d_dst.zero_async(ctx.stream.get());
+            const cuda::DmaCopy pageable_h2d{d_dst.data(), pageable_src.data(), k_chunk};
+            const cuda::DmaCopy pageable_d2h{pageable_dst.data(), d_dst.data(), k_chunk};
+            alias_batch.copy_async(std::span(&pageable_h2d, 1), ctx.stream.get());
+            alias_batch.copy_async(std::span(&pageable_d2h, 1), ctx.stream.get());
+            ctx.sync();
+            SEPPIA_TEST_CHECK(pageable_dst == pageable_src);
+            SEPPIA_TEST_CHECK(!alias_batch.is_batch_disabled());
         }
 
         {

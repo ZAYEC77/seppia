@@ -5,6 +5,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/numerics.cuh"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/common/quant_decode.cuh"
 #include "seppia/weights.h"
@@ -75,7 +76,7 @@ __device__ __forceinline__ const uint8_t* block_ptr(const weights::Dense& w, int
 }
 
 template <class Derived, int BlockK>
-struct BlockTileBase {
+struct BlockTileOps {
     static constexpr int k_block_k = BlockK;
     __device__ __forceinline__ static float load_row_scale(const weights::Dense&, int) {
         return 1.0f;
@@ -236,7 +237,7 @@ struct WeightTile<weights::DenseFormat::int8> {
 // GPTQ INT4 (group_elems == 128): byte-only loads for packed 4-bit zeros handle odd ceil_div(groups, 2) row strides.
 template <>
 struct WeightTile<weights::DenseFormat::int4>
-    : BlockTileBase<WeightTile<weights::DenseFormat::int4>, 128> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::int4>, 128> {
 
     struct BlockState {
         const uint32_t* words;
@@ -279,7 +280,7 @@ struct WeightTile<weights::DenseFormat::int4>
 
 template <>
 struct WeightTile<weights::DenseFormat::q4_0>
-    : BlockTileBase<WeightTile<weights::DenseFormat::q4_0>, k_qk_q4_0> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::q4_0>, k_qk_q4_0> {
 
     struct BlockState {
         const uint8_t* qs;
@@ -302,7 +303,7 @@ struct WeightTile<weights::DenseFormat::q4_0>
 
 template <>
 struct WeightTile<weights::DenseFormat::q5_0>
-    : BlockTileBase<WeightTile<weights::DenseFormat::q5_0>, k_qk_q5_0> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::q5_0>, k_qk_q5_0> {
 
     struct BlockState {
         const uint8_t* qs;
@@ -335,7 +336,7 @@ struct WeightTile<weights::DenseFormat::q5_0>
 
 template <>
 struct WeightTile<weights::DenseFormat::q8_0>
-    : BlockTileBase<WeightTile<weights::DenseFormat::q8_0>, k_qk_q8_0> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::q8_0>, k_qk_q8_0> {
 
     struct BlockState {
         const int8_t* qs;
@@ -366,7 +367,7 @@ struct WeightTile<weights::DenseFormat::q8_0>
 
 template <>
 struct WeightTile<weights::DenseFormat::q2_k>
-    : BlockTileBase<WeightTile<weights::DenseFormat::q2_k>, k_qk_q2_k> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::q2_k>, k_qk_q2_k> {
 
     struct BlockState {
         const uint8_t* blk;
@@ -406,7 +407,7 @@ struct WeightTile<weights::DenseFormat::q2_k>
 
 template <>
 struct WeightTile<weights::DenseFormat::q3_k>
-    : BlockTileBase<WeightTile<weights::DenseFormat::q3_k>, k_qk_q3_k> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::q3_k>, k_qk_q3_k> {
 
     struct BlockState {
         const uint8_t* blk;
@@ -440,7 +441,7 @@ struct WeightTile<weights::DenseFormat::q3_k>
 
 template <>
 struct WeightTile<weights::DenseFormat::q4_k>
-    : BlockTileBase<WeightTile<weights::DenseFormat::q4_k>, k_qk_q4_k> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::q4_k>, k_qk_q4_k> {
 
     struct BlockState {
         const uint8_t* qs;
@@ -478,12 +479,10 @@ struct WeightTile<weights::DenseFormat::q4_k>
 
 template <>
 struct WeightTile<weights::DenseFormat::q5_k>
-    : BlockTileBase<WeightTile<weights::DenseFormat::q5_k>, k_qk_q5_k> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::q5_k>, k_qk_q5_k> {
 
     struct BlockState {
-        const uint8_t* qh;
-        const uint8_t* qs;
-        const uint8_t* scales;
+        const uint8_t* blk;
         float d;
         float dmin;
     };
@@ -491,7 +490,7 @@ struct WeightTile<weights::DenseFormat::q5_k>
     __device__ __forceinline__ static BlockState load_block(const weights::Dense& w, int phys_row,
                                                             int block_idx) {
         const uint8_t* ptr = block_ptr<BlockQ5_K>(w, phys_row, block_idx, k_block_k);
-        return BlockState{ptr + 16, ptr + 48, ptr + 4, quant_f16_to_f32(load_u16_unaligned(ptr)),
+        return BlockState{ptr, quant_f16_to_f32(load_u16_unaligned(ptr)),
                           quant_f16_to_f32(load_u16_unaligned(ptr + 2))};
     }
 
@@ -502,25 +501,33 @@ struct WeightTile<weights::DenseFormat::q5_k>
         const int off32 = sub_k & 31;
         uint8_t sc = 0;
         uint8_t m = 0;
-        decode_k4_scale_min(chunk64 * 2 + half32, st.scales, sc, m);
+        decode_k4_scale_min(chunk64 * 2 + half32, st.blk + 4, sc, m);
         const float ds = st.d * static_cast<float>(sc);
         const float ms = st.dmin * static_cast<float>(m);
-        const uint8_t ubit = static_cast<uint8_t>(1u << (chunk64 * 2 + half32));
-        const uint8_t* ql = st.qs + chunk64 * 32 + off32;
-        const uint8_t* qh = st.qh + off32;
+        const uint32_t ubit = 1u << (chunk64 * 2 + half32);
+        const uint8_t* ql = st.blk + 48 + chunk64 * 32 + off32;
+        const uint8_t* qh = st.blk + 16 + off32;
+        const bool aligned4 = (reinterpret_cast<std::uintptr_t>(st.blk) & 3u) == 0u;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint8_t b = __ldg(ql + i);
-            const int lo = half32 ? static_cast<int>(b >> 4) : static_cast<int>(b & 0x0Fu);
-            const int hi = (__ldg(qh + i) & ubit) ? 16 : 0;
-            out[i] = ds * static_cast<float>(lo + hi) - ms;
+        for (int g = 0; g < 2; ++g) {
+            const uint32_t wl = aligned4 ? __ldg(reinterpret_cast<const uint32_t*>(ql + 4 * g))
+                                         : load_u32_unaligned(ql + 4 * g);
+            const uint32_t wh = aligned4 ? __ldg(reinterpret_cast<const uint32_t*>(qh + 4 * g))
+                                         : load_u32_unaligned(qh + 4 * g);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t b = (wl >> (8 * j)) & 0xFFu;
+                const int lo = half32 ? static_cast<int>(b >> 4) : static_cast<int>(b & 0x0Fu);
+                const int hi = (((wh >> (8 * j)) & ubit) != 0u) ? 16 : 0;
+                out[4 * g + j] = ds * static_cast<float>(lo + hi) - ms;
+            }
         }
     }
 };
 
 template <>
 struct WeightTile<weights::DenseFormat::q6_k>
-    : BlockTileBase<WeightTile<weights::DenseFormat::q6_k>, k_qk_q6_k> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::q6_k>, k_qk_q6_k> {
 
     struct BlockState {
         const uint8_t* blk;
@@ -558,7 +565,7 @@ struct WeightTile<weights::DenseFormat::q6_k>
 
 template <>
 struct WeightTile<weights::DenseFormat::iq4_nl>
-    : BlockTileBase<WeightTile<weights::DenseFormat::iq4_nl>, k_qk_iq4_nl> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::iq4_nl>, k_qk_iq4_nl> {
 
     struct BlockState {
         const uint8_t* qs;
@@ -580,7 +587,7 @@ struct WeightTile<weights::DenseFormat::iq4_nl>
 
 template <>
 struct WeightTile<weights::DenseFormat::iq4_xs>
-    : BlockTileBase<WeightTile<weights::DenseFormat::iq4_xs>, k_qk_iq4_xs> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::iq4_xs>, k_qk_iq4_xs> {
 
     struct BlockState {
         const uint8_t* qs;
@@ -610,7 +617,7 @@ struct WeightTile<weights::DenseFormat::iq4_xs>
 
 template <>
 struct WeightTile<weights::DenseFormat::mxfp4>
-    : BlockTileBase<WeightTile<weights::DenseFormat::mxfp4>, k_qk_mxfp4> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::mxfp4>, k_qk_mxfp4> {
 
     struct BlockState {
         const uint8_t* blk;
@@ -634,7 +641,7 @@ struct WeightTile<weights::DenseFormat::mxfp4>
 };
 
 template <class Block, int BlockK, void (*DecodeFn)(const uint8_t*, int, float (&)[8])>
-struct QdecWeightTile : BlockTileBase<QdecWeightTile<Block, BlockK, DecodeFn>, BlockK> {
+struct QdecWeightTile : BlockTileOps<QdecWeightTile<Block, BlockK, DecodeFn>, BlockK> {
     struct BlockState {
         const uint8_t* blk;
     };
@@ -682,7 +689,7 @@ struct WeightTile<weights::DenseFormat::iq3_s>
     : QdecWeightTile<BlockIQ3_S, k_qk_iq3_s, qdec::decode8_iq3_s> {};
 
 template <bool k_block32>
-struct Mxfp8WeightTile : BlockTileBase<Mxfp8WeightTile<k_block32>, 8> {
+struct Mxfp8WeightTile : BlockTileOps<Mxfp8WeightTile<k_block32>, 8> {
     struct BlockState {
         uint2 raw;
         float scale;
@@ -699,7 +706,7 @@ struct Mxfp8WeightTile : BlockTileBase<Mxfp8WeightTile<k_block32>, 8> {
             k_block32 ? static_cast<std::size_t>(phys_row >> 5) : static_cast<std::size_t>(phys_row);
         const uint8_t sc_byte =
             __ldg(static_cast<const uint8_t*>(w.scales) + sc_row * sc_cols + (col >> 5));
-        return BlockState{raw, seppia::ue8m0_to_f32(sc_byte)};
+        return BlockState{raw, ue8m0_scale_f32(sc_byte)};
     }
 
     __device__ __forceinline__ static void decode8_f32(const BlockState& st, int,
@@ -719,7 +726,7 @@ struct WeightTile<weights::DenseFormat::mxfp8_block32> : Mxfp8WeightTile<true> {
 
 template <>
 struct WeightTile<weights::DenseFormat::fp8_block>
-    : BlockTileBase<WeightTile<weights::DenseFormat::fp8_block>, 8> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::fp8_block>, 8> {
     struct BlockState {
         uint2 raw;
         float scale;
@@ -748,7 +755,7 @@ struct WeightTile<weights::DenseFormat::fp8_block>
 
 template <>
 struct WeightTile<weights::DenseFormat::nvfp4>
-    : BlockTileBase<WeightTile<weights::DenseFormat::nvfp4>, 16> {
+    : BlockTileOps<WeightTile<weights::DenseFormat::nvfp4>, 16> {
     struct BlockState {
         uint2 raw;
         float scale;
@@ -765,7 +772,7 @@ struct WeightTile<weights::DenseFormat::nvfp4>
             static_cast<const uint8_t*>(w.scales) +
             static_cast<std::size_t>(phys_row) * static_cast<std::size_t>(w.cols >> 4) +
             static_cast<std::size_t>(block_idx));
-        return BlockState{raw, fp8x::e4m3_pos_to_f32(sc_byte & 0x7Fu) * w.global_scale * 0.5f};
+        return BlockState{raw, e4m3_scale_f32(sc_byte) * w.global_scale * 0.5f};
     }
 
     __device__ __forceinline__ static void decode8_f32(const BlockState& st, int sub_k,

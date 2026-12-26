@@ -486,7 +486,7 @@ std::vector<MoeFactors> pack_experts(const Stack& stack, Apply apply, std::strin
 
 }  // namespace
 
-Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy) {
+Stack open(std::span<const File> files, std::span<const Linear> linears, KeyOps policy) {
     Stack stack;
     stack.files.assign(files.begin(), files.end());
     stack.stats.resize(files.size());
@@ -534,7 +534,7 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
     return stack;
 }
 
-Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears, KeyPolicy policy) {
+Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears, KeyOps policy) {
     std::vector<File> files;
     files.reserve(adapters.size());
     for (const auto& [path, scale] : adapters) files.push_back({path, scale, Apply::fold});
@@ -588,7 +588,15 @@ std::vector<std::string> matched_targets(const Stack& stack, Apply apply) {
             break;
         }
     }
+    for (const auto& [target, entries] : stack.impl->bias_by_target) {
+        for (const BiasEntry& b : entries) {
+            if (stack.files[b.file_idx].apply != apply || b.strength == 0.0f) continue;
+            out.push_back(target);
+            break;
+        }
+    }
     std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
     return out;
 }
 

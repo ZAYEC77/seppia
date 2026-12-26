@@ -78,18 +78,19 @@ tier::TenantKey derive_tenant_key(
     std::string_view cache_ns_header, std::string_view presented_api_key,
     tier::CacheIsolation isolation = tier::CacheIsolation::tenant) noexcept;
 std::string compute_prefix_hash_hex(std::string_view model_id, uint64_t tenant_ns,
-                                    std::span<const int32_t> prompt_ids);
+                                    std::span<const int32_t> prompt_ids, uint64_t model_hash = 0,
+                                    uint64_t edit_hash = 0);
 std::string resolve_request_id(std::string_view incoming, bool& invalid_crlf);
 
-class ChatService {
+class ChatDispatcher {
   public:
-    ChatService(ModelRouter& router, Metrics& metrics, ServerOptions options = {},
+    ChatDispatcher(ModelRouter& router, Metrics& metrics, ServerOptions options = {},
                 StatsHistory* stats_history = nullptr, RateLimiter* rate_limiter = nullptr,
                 std::function<void()> on_idle = {});
-    ~ChatService();
+    ~ChatDispatcher();
 
-    ChatService(const ChatService&) = delete;
-    ChatService& operator=(const ChatService&) = delete;
+    ChatDispatcher(const ChatDispatcher&) = delete;
+    ChatDispatcher& operator=(const ChatDispatcher&) = delete;
 
     const std::string& model_id() const noexcept { return default_model_id_; }
     int max_model_len() const noexcept;
@@ -102,13 +103,17 @@ class ChatService {
     Json live_stats_json() const;
 
     std::string protocol_for_job(std::string_view job_id) const;
+    std::vector<JobSnapshot> pending_in_flight_requests() const;
+    bool cancel_pending_request(std::string_view id,
+                                CancelReason reason = CancelReason::admin_cancel);
 
     void handle_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
                          std::string req_id, TraceContext trace,
                          std::vector<std::pair<std::string, std::string>> base_headers,
                          std::string_view presented_api_key);
     void handle_count_tokens(HttpRequest req, AsyncResponseHandle handle,
-                             std::vector<std::pair<std::string, std::string>> base_headers);
+                             std::vector<std::pair<std::string, std::string>> base_headers,
+                             std::string_view presented_api_key = {});
 
     void wait_drained(double timeout_s) noexcept;
     int active_requests() const noexcept { return active_requests_.load(std::memory_order_acquire); }
@@ -118,11 +123,21 @@ class ChatService {
   private:
     struct ActiveGuard;
     struct JobKeepalive;
-    struct SwapPool;
+    struct PendingSwapEntry;
+    struct WorkPool;
     struct JobSession;
+
+    void enqueue_protocol_work(WorkPool& pool, std::string_view busy_msg, bool prefetch_media,
+                               HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
+                               std::string req_id, TraceContext trace,
+                               std::vector<std::pair<std::string, std::string>> base_headers,
+                               std::string_view presented_api_key, Json body,
+                               std::string target_model, std::shared_ptr<ActiveGuard> active_guard);
 
     void register_job_protocol(const std::string& job_id, ApiProtocol protocol);
     void unregister_job_protocol(const std::string& job_id);
+    void register_pending_swap(const std::shared_ptr<PendingSwapEntry>& entry);
+    void unregister_pending_swap(const std::shared_ptr<PendingSwapEntry>& entry) noexcept;
     void record_completed(const Job& job, std::string_view model_id, ApiProtocol protocol,
                           const GenerateStats& stats, int output_tokens,
                           const std::optional<Clock::time_point>& first_token_at,
@@ -131,16 +146,18 @@ class ChatService {
     bool validate_protocol_cheap(ApiProtocol protocol, const Json& body,
                                  AsyncResponseHandle& handle,
                                  std::vector<std::pair<std::string, std::string>>& base_headers);
-    bool parse_protocol_request(const ModelLease& lease, ApiProtocol protocol, const Json& body,
-                                CancelToken cancel, AsyncResponseHandle& handle,
+    bool parse_protocol_request(const ModelPin& lease, ApiProtocol protocol, const Json& body,
+                                CancelToken cancel, uint64_t tenant_ns, AsyncResponseHandle& handle,
                                 std::vector<std::pair<std::string, std::string>>& base_headers,
                                 ChatRequest& out);
     void execute_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
                           std::string req_id, TraceContext trace,
                           std::vector<std::pair<std::string, std::string>> base_headers,
                           std::string_view presented_api_key, Json body, std::string target_model,
-                          std::shared_ptr<ActiveGuard> active_guard);
-    void launch_session(ModelLease lease, ChatRequest request, ApiProtocol protocol,
+                          std::shared_ptr<ActiveGuard> active_guard,
+                          ModelPin pre_acquired_lease = {},
+                          std::shared_ptr<std::atomic<uint8_t>> existing_cancel = {});
+    void launch_session(ModelPin lease, ChatRequest request, ApiProtocol protocol,
                         AsyncResponseHandle handle, std::string req_id, TraceContext trace,
                         std::string prefix_hash, tier::TenantKey tenant,
                         std::vector<std::pair<std::string, std::string>> base_headers,
@@ -170,8 +187,12 @@ class ChatService {
     std::condition_variable drain_cv_;
     mutable std::mutex job_proto_mu_;
     std::unordered_map<std::string, std::string> job_protocols_;
+    mutable std::mutex pending_mu_;
+    std::vector<std::shared_ptr<PendingSwapEntry>> pending_swaps_;
     ImageCache image_cache_;
-    std::unique_ptr<SwapPool> swap_pool_;
+    std::unique_ptr<WorkPool> swap_pool_;
+    std::unique_ptr<WorkPool> sync_drain_pool_;
+    std::unique_ptr<WorkPool> media_pool_;
 };
 
 HttpResponse make_json_response(int status, const Json& body,

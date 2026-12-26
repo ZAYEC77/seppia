@@ -62,9 +62,17 @@ struct HttpResponse {
     void set_header(std::string name, std::string value);
 };
 
-struct SseStreamHandler {
+enum class SsePumpStatus : uint8_t {
+    more = 0,
+    eof_clean = 1,
+    abort_close = 2,
+};
+
+struct SseStreamOps {
     std::vector<std::pair<std::string, std::string>> headers;
     std::function<bool(std::string& out)> pump;
+    std::function<SsePumpStatus(std::string& out)> pump_ex;
+    std::function<bool()> abort_if_stalled;
     std::function<void()> on_disconnect;
 };
 
@@ -75,6 +83,7 @@ struct ConnState {
         waiting_dispatch,
         writing_response,
         streaming_sse,
+        lingering_close,
     };
 
     uint64_t id = 0;
@@ -86,16 +95,19 @@ struct ConnState {
     bool sse_finished = false;
     bool sse_end_framed = false;
     bool want_write = false;
+    bool peer_read_eof = false;
+    bool in_reactor = false;
     std::size_t expected_body_bytes = 0;
     std::size_t chunk_wire_bytes = 0;
     std::size_t write_offset = 0;
+    std::size_t linger_drained_bytes = 0;
     std::chrono::steady_clock::time_point phase_started_at{};
     std::chrono::steady_clock::time_point last_write_at{};
     std::string read_buf;
     std::string decoded_body;
     std::string write_buf;
     HttpRequest pending_req;
-    SseStreamHandler sse;
+    SseStreamOps sse;
     std::function<void()> disconnect_cb;
     std::shared_ptr<std::atomic<bool>> closed_flag;
 };
@@ -130,7 +142,7 @@ class AsyncResponseHandle {
                         std::shared_ptr<std::atomic<bool>> closed) noexcept;
 
     void send(HttpResponse response) const;
-    void start_sse(SseStreamHandler handler) const;
+    void start_sse(SseStreamOps handler) const;
     void wake_sse() const noexcept;
     bool post_work(std::function<void()> fn) const;
     bool is_closed() const noexcept;
@@ -143,13 +155,13 @@ class AsyncResponseHandle {
 };
 
 using FastRoutePredicate = std::function<bool(const HttpRequest&)>;
-using FastRequestHandler = std::function<HttpResponse(const HttpRequest&)>;
-using AsyncRequestHandler = std::function<void(HttpRequest, AsyncResponseHandle)>;
+using FastRouteFn = std::function<HttpResponse(const HttpRequest&)>;
+using AsyncRouteFn = std::function<void(HttpRequest, AsyncResponseHandle)>;
 
 class AsyncServer {
   public:
     AsyncServer(AsyncServerOptions options, FastRoutePredicate is_fast,
-                FastRequestHandler fast_handler, AsyncRequestHandler async_handler);
+                FastRouteFn fast_handler, AsyncRouteFn async_handler);
     ~AsyncServer() noexcept;
 
     AsyncServer(const AsyncServer&) = delete;

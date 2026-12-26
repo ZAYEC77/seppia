@@ -104,7 +104,7 @@ double rel_l2_f32(std::span<const float> got, std::span<const float> ref) noexce
 }
 
 void test_lru_in_flight_evict_before_land_and_accepted_only() {
-    LruPolicyConfig cfg{};
+    LruConfig cfg{};
     cfg.admit_uses = 2;
     cfg.admit_margin = 2;
     cfg.use_half_life_tokens = 128;
@@ -163,7 +163,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     SEPPIA_TEST_EQ(lru.slot_stamp(1), stamp1_before);
     SEPPIA_TEST_EQ(lru.slot_looks(1), looks1_before);
 
-    LayerLruState cap_lru(16, 4, LruPolicyConfig{.admit_uses = 1, .admit_margin = 0, .max_claims_per_row = 1});
+    LayerLruState cap_lru(16, 4, LruConfig{.admit_uses = 1, .admit_margin = 0, .max_claims_per_row = 1});
     std::vector<PromoClaim> cap_claims;
     const std::array<int32_t, 4> four_misses{4, 5, 6, 7};
     cap_lru.observe_window(1, 4, four_misses, 0, cap_claims);
@@ -172,7 +172,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     cap_lru.observe_window(0, 4, {}, 0, cap_claims);
     SEPPIA_TEST_EQ(cap_claims.size(), std::size_t{1});
 
-    LayerLruState decay_lru(8, 2, LruPolicyConfig{.use_half_life_tokens = 4, .victim_half_life_tokens = 8});
+    LayerLruState decay_lru(8, 2, LruConfig{.use_half_life_tokens = 4, .victim_half_life_tokens = 8});
     decay_lru.seed_initial(2);
     const std::array<int32_t, 1> hit0{0};
     for (int i = 0; i < 3; ++i) decay_lru.observe_window(1, 1, hit0, 0, cap_claims);
@@ -182,7 +182,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     decay_lru.observe_window(1, 1, hit1, 0, cap_claims);
     SEPPIA_TEST_CHECK(decay_lru.use_count(0) < use_before);
 
-    LayerLruState seed_lru(16, 4, LruPolicyConfig{.admit_uses = 2, .admit_margin = 0});
+    LayerLruState seed_lru(16, 4, LruConfig{.admit_uses = 2, .admit_margin = 0});
     const std::array<int32_t, 5> ranked{12, 13, 12, 14, 15};
     seed_lru.seed_experts(ranked);
     SEPPIA_TEST_EQ(seed_lru.slot_to_expert(0), 12);
@@ -227,6 +227,21 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[0], -1);
     SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[12], 0);
     SEPPIA_TEST_EQ(warm_lru.slot_looks(0), 1);
+
+    warm_lru.begin_spec_window();
+    warm_lru.warm_slot(3, 14);
+    const uint64_t stamp_after_warm = warm_lru.slot_stamp(3);
+    SEPPIA_TEST_CHECK(stamp_after_warm > 0);
+    warm_lru.settle_accepted(0, 1, {}, 0, nullptr);
+    SEPPIA_TEST_EQ(warm_lru.slot_stamp(3), stamp_after_warm);
+    SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), 14);
+
+    warm_lru.begin_spec_window();
+    warm_lru.resize_live_slots(2);
+    warm_lru.settle_accepted(0, 1, {}, 0, nullptr);
+    SEPPIA_TEST_EQ(warm_lru.slot_to_expert(2), -1);
+    SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), -1);
+    warm_lru.resize_live_slots(4);
     warm_lru.warm_slot(3, 10);
     SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), -1);
     SEPPIA_TEST_EQ(warm_lru.expert_to_slot()[10], 1);
@@ -234,7 +249,7 @@ void test_lru_in_flight_evict_before_land_and_accepted_only() {
     warm_lru.warm_slot(3, 99);
     SEPPIA_TEST_EQ(warm_lru.slot_to_expert(3), -1);
 
-    LayerLruState flight_lru(16, 2, LruPolicyConfig{.admit_uses = 1, .admit_margin = 0});
+    LayerLruState flight_lru(16, 2, LruConfig{.admit_uses = 1, .admit_margin = 0});
     flight_lru.seed_initial(1);
     flight_lru.resize_live_slots(2);
     std::vector<PromoClaim> flight_claims;

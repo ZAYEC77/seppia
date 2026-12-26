@@ -31,11 +31,11 @@
 #include <vector>
 
 namespace seppia::model {
-struct MoeCacheBank;
+struct MoeCache;
 }
 
 namespace seppia::draft {
-class SpecPolicy;
+class SpecGate;
 }
 
 namespace seppia::models {
@@ -125,7 +125,7 @@ struct PrefillRequest {
 struct SpecRoundHook {
     std::function<bool(int pos_tokens, int max_verify_tokens)> before_round;
     std::function<bool(int new_pos_tokens, std::span<const int32_t> committed_tokens)> after_round;
-    draft::SpecPolicy* spec_policy = nullptr;
+    draft::SpecGate* spec_policy = nullptr;
     std::function<std::chrono::steady_clock::time_point()> clock;
 };
 
@@ -190,7 +190,11 @@ inline void init_perf_gates(const gpu::Facts& facts, const gpu::Paths& paths, bo
     auto& ps = perf::state();
     ps.decode_graph.hit(graphs_enabled, "disabled by config", false);
     const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
-    ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(facts), false);
+    const std::string_view l2_mode =
+        l2_on ? (facts.has_l2_hints_compiled ? std::string_view("cache_hint")
+                                             : std::string_view("cs"))
+              : std::string_view{};
+    ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(facts), false, l2_mode);
     if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
         ps.prefill_gemm_pin.hit(true);
     } else if (gpu::prefers_pinned_prefill_gemm(facts)) {
@@ -227,6 +231,7 @@ class ModelRuntime {
     virtual int vocab_size() const noexcept = 0;
     virtual int logits_row_stride() const noexcept { return vocab_size(); }
     virtual int max_ctx_tokens() const noexcept = 0;
+    virtual void clamp_max_ctx_tokens(int new_max_ctx_tokens) = 0;
     virtual kv::Format kv_format() const noexcept = 0;
     virtual std::size_t kv_bytes_for(int ctx_tokens) const noexcept {
         return kv::total_bytes(kv_format(), ctx_tokens, config());
@@ -261,12 +266,14 @@ class ModelRuntime {
     virtual void warm_batch_graphs(std::span<const int> slot_buckets,
                                    std::span<const int> verify_row_buckets,
                                    std::size_t vram_floor_bytes = 0) = 0;
-    virtual int grow_kv_pages(int target_pages) {
+    virtual int grow_kv_pages(int target_pages, int min_target_pages = 0) {
         (void)target_pages;
+        (void)min_target_pages;
         return batch_spec().mapped_kv_pages;
     }
-    virtual int shrink_kv_pages(int target_pages) {
+    virtual int shrink_kv_pages(int target_pages, bool release_to_driver = false) {
         (void)target_pages;
+        (void)release_to_driver;
         return batch_spec().mapped_kv_pages;
     }
     virtual void reset_state() = 0;
@@ -344,7 +351,7 @@ class ModelRuntime {
     virtual void clear_caches() = 0;
     virtual KvMemoryStats kv_memory_stats() const noexcept = 0;
     virtual SpillStats spill_stats() const noexcept { return {}; }
-    virtual model::MoeCacheBank* expert_cache() noexcept { return nullptr; }
+    virtual model::MoeCache* expert_cache() noexcept { return nullptr; }
     virtual void bind_expert_dispatch(bool) { throw std::logic_error("no expert cache"); }
     virtual ElasticCacheState elastic_cache_state() const noexcept { return {}; }
     virtual int effective_prefill_chunk_tokens() const noexcept { return 0; }

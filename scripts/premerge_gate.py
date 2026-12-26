@@ -100,6 +100,16 @@ def _ctest_zero_skip(
     if repeat > 1:
         cmd += ["--repeat", f"until-fail:{repeat}"]
     env = os.environ.copy()
+    if "LSAN_OPTIONS" in env:
+        parts = []
+        for token in env["LSAN_OPTIONS"].split(":"):
+            if token.startswith("suppressions="):
+                raw_path = token[len("suppressions="):]
+                p = Path(raw_path)
+                if not p.is_absolute() and (ROOT / p).is_file():
+                    token = f"suppressions={(ROOT / p).resolve()}"
+            parts.append(token)
+        env["LSAN_OPTIONS"] = ":".join(parts)
     if hide_gpu:
         env["CUDA_VISIBLE_DEVICES"] = ""
         print(f"\n==> CUDA_VISIBLE_DEVICES=\"\" {_fmt_cmd(cmd)}", flush=True)
@@ -252,11 +262,7 @@ def step_gpu(build_dir: Path, filt: str | None, baseline: str | None) -> None:
     _run(_spills_cmd(build_dir, baseline))
     if sys.platform.startswith("linux") and (build_dir / "CMakeFiles" / "seppia.dir").is_dir():
         _run([py, "scripts/check_dead_kernels.py", "--build", str(build_dir)])
-    cfg = _ctest_cfg_flags(build_dir)
-    l0_cmd = ["ctest", "--test-dir", str(build_dir), *cfg, "-L", "l0", "--no-tests=error", "--output-on-failure"]
-    if filt:
-        l0_cmd += ["-R", filt]
-    _run(l0_cmd)
+    _ctest_zero_skip(build_dir, "l0", filt, repeat=1, hide_gpu=False, jobs=1)
     san_cmd = [py, "scripts/check_cuda_sanitizers.py", "--build", str(build_dir)]
     if filt:
         san_cmd += ["--filter", filt]
@@ -347,11 +353,7 @@ def main(argv: list[str] | None = None) -> int:
         _run([sys.executable, "scripts/check_dead_kernels.py", "--build", str(build_dir)])
         return 0
     if args.step == "ctest-l0":
-        cfg = _ctest_cfg_flags(build_dir)
-        cmd = ["ctest", "--test-dir", str(build_dir), *cfg, "-L", "l0", "--no-tests=error", "--output-on-failure"]
-        if args.filter:
-            cmd += ["-R", args.filter]
-        _run(cmd)
+        _ctest_zero_skip(build_dir, "l0", args.filter, repeat=1, hide_gpu=False, jobs=1)
         return 0
     if args.step == "gpu":
         step_gpu(build_dir, args.filter, args.baseline)

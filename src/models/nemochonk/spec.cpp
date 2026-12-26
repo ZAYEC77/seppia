@@ -191,8 +191,8 @@ SpecStats NemochonkRuntime::run_spec_decode(
         mtp_drafter_->bind_policy(&solo_draft_policy_);
         mtp_drafter_->set_deterministic_policy(sampling.seed.has_value());
     }
-    draft::SpecPolicy* const spec_policy = hook != nullptr ? hook->spec_policy : nullptr;
-    draft::MleDepthController mle_depth{};
+    draft::SpecGate* const spec_policy = hook != nullptr ? hook->spec_policy : nullptr;
+    draft::MleDepthEstimator mle_depth{};
     if (mtp_drafter_ != nullptr) {
         mle_depth.set_initial_depth(mtp_drafter_->initial_steps());
     }
@@ -702,7 +702,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
             st.pending_gdp.solo_commit = round_gdp_commit;
             flush_pending_gdp_if_needed(s);
         }
-        if (is_tree && kv::is_sealed(st.kv_fmt) && st.num_dsa > 0) {
+        if ((defer_gdp || is_tree) && kv::is_sealed(st.kv_fmt) && st.num_dsa > 0) {
             kernels::attn::GqaSealStep st_seal{
                 .format = st.kv_fmt,
                 .pos = st.step_in_dev->pos,

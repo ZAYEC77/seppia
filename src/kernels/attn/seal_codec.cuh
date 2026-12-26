@@ -404,12 +404,12 @@ __device__ __forceinline__ void attend_bf16_block(const uint16_t* k_blk, const u
         const int off_b = off_a + 8;
         uint32_t a[4] = {0u, 0u, 0u, 0u};
         if (v0) {
-            a[0] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(k_blk + gid * k_d + off_a));
-            a[2] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(k_blk + gid * k_d + off_b));
+            a[0] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(k_blk + gid * k_d + off_a));
+            a[2] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(k_blk + gid * k_d + off_b));
         }
         if (v1) {
-            a[1] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(k_blk + (gid + 8) * k_d + off_a));
-            a[3] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(k_blk + (gid + 8) * k_d + off_b));
+            a[1] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(k_blk + (gid + 8) * k_d + off_a));
+            a[3] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(k_blk + (gid + 8) * k_d + off_b));
         }
 #pragma unroll
         for (int nn = 0; nn < Ntn; ++nn) {
@@ -448,12 +448,12 @@ __device__ __forceinline__ void attend_bf16_block(const uint16_t* k_blk, const u
         const int off_b = off_a + 8;
         uint32_t raw[4] = {0u, 0u, 0u, 0u};
         if (v0) {
-            raw[0] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(v_blk + gid * k_d + off_a));
-            raw[2] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(v_blk + gid * k_d + off_b));
+            raw[0] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(v_blk + gid * k_d + off_a));
+            raw[2] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(v_blk + gid * k_d + off_b));
         }
         if (v1) {
-            raw[1] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(v_blk + (gid + 8) * k_d + off_a));
-            raw[3] = bf16x2_to_f16x2(*reinterpret_cast<const uint32_t*>(v_blk + (gid + 8) * k_d + off_b));
+            raw[1] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(v_blk + (gid + 8) * k_d + off_a));
+            raw[3] = bf16x2_to_f16x2_clamped(*reinterpret_cast<const uint32_t*>(v_blk + (gid + 8) * k_d + off_b));
         }
         uint32_t av[4];
         av[0] = movmatrix_x1(raw[0]);
@@ -957,21 +957,20 @@ __device__ __forceinline__ void write_bms_aux(char* aux_blk, int kv, uint16_t u_
 __device__ __forceinline__ void prepare_residual(const float (&x)[4], const float (&mu_hat)[4],
                                                  float (&z_fp16)[4], uint16_t& a_bf16) {
     float r[4];
-#pragma unroll
-    for (int e = 0; e < 4; ++e) r[e] = x[e] - mu_hat[e];
-    const float e_bar = warp_reduce_sum(r[0] + r[1] + r[2] + r[3]) * (1.0f / 128.0f);
     float ss = 0.0f;
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
-        const float df = r[e] - e_bar;
-        ss = fmaf(df, df, ss);
+        r[e] = x[e] - mu_hat[e];
+        ss = fmaf(r[e], r[e], ss);
     }
     const float rho = fmaxf(sqrtf(warp_reduce_sum(ss) * (1.0f / 128.0f)), 1e-12f);
     a_bf16 = f32_to_bf16_bits(rho * (1.0f / k_seal_sigma_c));
-    const float inv_scale = k_seal_sigma_c / rho;
+    const float a_val = bf16_bits_to_f32(a_bf16);
+    const float inv_scale = (a_val > 0.0f) ? (1.0f / a_val) : 0.0f;
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
-        z_fp16[e] = __half2float(__float2half_rn(r[e] * inv_scale));
+        const float z = fminf(fmaxf(r[e] * inv_scale, -65504.0f), 65504.0f);
+        z_fp16[e] = __half2float(__float2half_rn(z));
     }
 }
 

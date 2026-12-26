@@ -148,7 +148,7 @@ __device__ __forceinline__ void decode_mxfp4_col_g32_chunk32_lane4(const uint8_t
         codes + (static_cast<std::size_t>(e) * static_cast<std::size_t>(n_groups) +
                  static_cast<std::size_t>(chunk32)) *
                     group_bytes;
-    const float sc = seppia::ue8m0_to_f32(__ldg(g_ptr + row));
+    const float sc = ue8m0_scale_f32(__ldg(g_ptr + row));
     const uint8_t* const col_base = g_ptr + rows + j;
     auto nib = [&](int k) -> uint32_t {
         const uint8_t p = __ldg(col_base + static_cast<std::size_t>(k) * half_d);
@@ -189,7 +189,7 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
 
     const int tile_idx = blockIdx.x / ntiles_n;
     if (tile_idx >= *g.w.tiles_n) return;
-    const TileDesc tile = g.w.tiles[tile_idx];
+    const TileArgs tile = g.w.tiles[tile_idx];
     const int e = tile.expert;
     const int pb = tile.pair_begin;
     const int n = tile.pairs;
@@ -425,6 +425,11 @@ __global__ void __launch_bounds__(k_nt, 1) wgemm_generic_nongated_kernel(const W
     wgemm_generic_body<0, 0, k_fmt, WgemmMode::up, false, 0, k_tm, false, false, false, true>(g);
 }
 
+template <ExpertFormat k_fmt, int k_tm>
+__global__ void __launch_bounds__(k_nt, 1) wgemm_generic_s8tc_nongated_kernel(const WgemmArgs g) {
+    wgemm_generic_body<0, 0, k_fmt, WgemmMode::up, false, 0, k_tm, false, false, true, true>(g);
+}
+
 template <ExpertFormat k_fmt, bool k_split, int k_tm, bool k_softcap>
 __global__ void __launch_bounds__(k_nt, 1)
 wgemm_generic_lora_kernel(const WgemmArgs g, const float2* __restrict__ delta_gu) {
@@ -555,7 +560,7 @@ wgemm_q6k_bf16_kernel(const WgemmArgs g) {
     const int blk = static_cast<int>(blockIdx.x);
     const int tile_idx = blk / ntiles_n;
     if (tile_idx >= *g.w.tiles_n) return;
-    const TileDesc tile = g.w.tiles[tile_idx];
+    const TileArgs tile = g.w.tiles[tile_idx];
     const int e = tile.expert;
     const int pb = tile.pair_begin;
     const int n = tile.pairs;
@@ -746,7 +751,10 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
     if constexpr (k_is_up) {
         SEPPIA_CHECK(is_supported_moe_act_layout(layout, work.shape.act), tag);
         if (layout == GateUpLayout::nongated) {
-            SEPPIA_CHECK(delta_gu == nullptr && exp_layout == ExpertLayout::row_major, tag);
+            SEPPIA_CHECK(delta_gu == nullptr &&
+                             (exp_layout == ExpertLayout::row_major ||
+                              exp_layout == ExpertLayout::s8tc_16x256),
+                         tag);
         }
     }
     if (exp_layout == ExpertLayout::s8tc_16x256) {
@@ -763,13 +771,13 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
         SEPPIA_CHECK(scales != nullptr, tag);
         SEPPIA_CHECK((work.shape.hidden % 32) == 0 && (work.shape.inter % 32) == 0, tag);
         if constexpr (k_is_up) {
-            SEPPIA_CHECK(layout == GateUpLayout::split, tag);
+            SEPPIA_CHECK(layout != GateUpLayout::interleaved, tag);
         }
     } else if (fmt == ExpertFormat::fp8_block) {
         SEPPIA_CHECK(scales != nullptr, tag);
         SEPPIA_CHECK((work.shape.hidden % 128) == 0 && (work.shape.inter % 128) == 0, tag);
         if constexpr (k_is_up) {
-            SEPPIA_CHECK(layout == GateUpLayout::split, tag);
+            SEPPIA_CHECK(layout != GateUpLayout::interleaved, tag);
         }
     }
     SEPPIA_CHECK(k_val > 0 && (k_val % k_bk) == 0 && (k_val % expert_block_qk(fmt)) == 0, tag);
@@ -790,6 +798,18 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
 
     if constexpr (k_is_up) {
         if (nongated) {
+            if (exp_layout == ExpertLayout::s8tc_16x256) {
+                dispatch_moe_s8tc_fmt(fmt, [&](auto fmt_tag) {
+                    dispatch_bool(tr == 32, [&](auto tr32_c) {
+                        constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
+                        wgemm_generic_s8tc_nongated_kernel<std::decay_t<decltype(fmt_tag)>::value,
+                                                           k_tm>
+                            <<<static_cast<unsigned>(grid), k_nt, 0, stream>>>(g);
+                        CUDA_CHECK(cudaGetLastError());
+                    });
+                });
+                return;
+            }
             dispatch_expert_format(fmt, [&](auto fmt_tag) {
                 dispatch_bool(tr == 32, [&](auto tr32_c) {
                     constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
@@ -870,7 +890,7 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
 }  // namespace
 
 void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens,
-                   const RouteWork& work, uint16_t* act_bf16, const LaunchPolicy&,
+                   const RouteWork& work, uint16_t* act_bf16, const LaunchConfig&,
                    cudaStream_t stream, const float2* delta_gu) {
     dispatch_wgemm_shape<WgemmMode::up>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_bf16<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
@@ -882,7 +902,7 @@ void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens,
 }
 
 void wgemm_down(const Expert& expert, const uint16_t* act_bf16, int tokens,
-                const RouteWork& work, uint16_t* down_bf16, const LaunchPolicy&, cudaStream_t stream) {
+                const RouteWork& work, uint16_t* down_bf16, const LaunchConfig&, cudaStream_t stream) {
     dispatch_wgemm_shape<WgemmMode::down>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_bf16<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                        WgemmMode::down, std::decay_t<decltype(soft_c)>::value>(
@@ -893,7 +913,7 @@ void wgemm_down(const Expert& expert, const uint16_t* act_bf16, int tokens,
 }
 
 #ifndef SEPPIA_HAS_SM120A
-bool wgemm_nvfp4_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
+bool wgemm_nvfp4_supported(ExpertFormat, GateUpLayout, bool, const LaunchConfig&,
                            const Shape&) noexcept {
     return false;
 }
@@ -903,16 +923,16 @@ void quantize_nvfp4(const uint16_t*, int, int, uint8_t*, uint8_t*, float*, cudaS
 }
 
 void wgemm_gate_up_nvfp4(const Expert&, const uint8_t*, const uint8_t*, const float*, int,
-                         const RouteWork&, uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                         const RouteWork&, uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_gate_up_nvfp4: requires sm_120a/sm_120f build");
 }
 
 void wgemm_down_nvfp4(const Expert&, const uint8_t*, const uint8_t*, const float*, int,
-                      const RouteWork&, uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                      const RouteWork&, uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_down_nvfp4: requires sm_120a/sm_120f build");
 }
 
-bool wgemm_mxfp4_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
+bool wgemm_mxfp4_supported(ExpertFormat, GateUpLayout, bool, const LaunchConfig&,
                            const Shape&) noexcept {
     return false;
 }
@@ -922,32 +942,32 @@ void quantize_mxfp4(const uint16_t*, int, int, uint8_t*, uint8_t*, cudaStream_t)
 }
 
 void wgemm_gate_up_mxfp4(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
-                         uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                         uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_gate_up_mxfp4: requires sm_120a/sm_120f build");
 }
 
 void wgemm_down_mxfp4(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
-                      uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                      uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_down_mxfp4: requires sm_120a/sm_120f build");
 }
 
-bool wgemm_mxfp4_w4a8_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
+bool wgemm_mxfp4_w4a8_supported(ExpertFormat, GateUpLayout, bool, const LaunchConfig&,
                                 const Shape&) noexcept {
     return false;
 }
 
 void wgemm_gate_up_mxfp4_w4a8_quant(const Expert&, const uint8_t*, const uint8_t*, int,
-                                    const RouteWork&, uint8_t*, uint8_t*, const LaunchPolicy&,
+                                    const RouteWork&, uint8_t*, uint8_t*, const LaunchConfig&,
                                     cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_gate_up_mxfp4_w4a8_quant: requires sm_120a/sm_120f build");
 }
 
 void wgemm_down_mxfp4_w4a8(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
-                           uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                           uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_down_mxfp4_w4a8: requires sm_120a/sm_120f build");
 }
 
-bool wgemm_mxfp8_120a_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
+bool wgemm_mxfp8_120a_supported(ExpertFormat, GateUpLayout, bool, const LaunchConfig&,
                                 const Shape&) noexcept {
     return false;
 }
@@ -957,12 +977,12 @@ void quantize_mxfp8(const uint16_t*, int, int, uint8_t*, uint8_t*, cudaStream_t)
 }
 
 void wgemm_gate_up_mxfp8_120a(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
-                              uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                              uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_gate_up_mxfp8_120a: requires sm_120a/sm_120f build");
 }
 
 void wgemm_down_mxfp8_120a(const Expert&, const uint8_t*, const uint8_t*, int, const RouteWork&,
-                           uint16_t*, const LaunchPolicy&, cudaStream_t) {
+                           uint16_t*, const LaunchConfig&, cudaStream_t) {
     SEPPIA_CHECK(false, "moe::wgemm_down_mxfp8_120a: requires sm_120a/sm_120f build");
 }
 #endif

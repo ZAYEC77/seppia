@@ -269,6 +269,8 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
 
     auto map_plane = [&](cuda::Heap& heap, void*& ptr, std::size_t bytes) {
         if (ptr != nullptr && heap.is_fallback() && bytes > heap.mapped_bytes()) {
+            SEPPIA_CHECK(max_ctx_tokens == 0,
+                         "inkling2::State::map_ctx: fallback heap cannot reallocate live KV");
             cuda::sync_setup(stream);
             heap.release();
             ptr = nullptr;
@@ -579,7 +581,7 @@ std::unique_ptr<ScratchArena> ScratchArena::create(const gpu::Facts& facts,
     slots[decode] = {dec_bytes, k_life_decode_start, k_life_decode_end, k_align_bytes};
 
     const layout::Placement placed = layout::pack_slots(slots, k_align_bytes);
-    sc->arena.resize(placed);
+    sc->arena.resize(placed, stream);
     CUDA_CHECK(cudaMemsetAsync(sc->arena.data(), 0, sc->arena.capacity_bytes(), stream));
 
     auto slot_ptr = [&](int id) -> void* { return sc->arena.at(placed.offsets[id]); };

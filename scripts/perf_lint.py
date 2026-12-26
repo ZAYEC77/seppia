@@ -61,17 +61,18 @@ RAW_SM_DISPATCH_ALLOWED_FILES = {
     "src/kernels/blas/blas.cpp",
 }
 RAW_HOST_PIN_ALLOWED_FILES = {"src/core/memory.cpp"}
+RAW_MEMCPY_BATCH_ALLOWED_FILES = {"src/core/dma_batch.cpp"}
 RAW_MEM_GET_INFO_ALLOWED_FILES = {"src/gpu/device.cpp"}
 RAW_MEM_GET_INFO_ALLOWED_PREFIXES = ("src/core/",)
+RAW_DEVICE_VRAM_INFO_DIRS = ("src/models/", "src/nn/", "src/tier/", "src/engine/", "src/lora/", "src/edit/")
+MODELS_HOST_STEMS = frozenset({"probe", "prompt", "names", "arch", "registry", "host_table", "suffix", "config"})
 PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
 MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "src/edit/edit.h": 1,
     "src/lora/stack_parse.cpp": 1,
     "src/models/common/spec/make.cpp": 1,
 }
-STATIC_GPU_BUFFER_LEGACY_ALLOWLIST: dict[str, int] = {
-    "src/kernels/dense/gemv_q8_quant.cu": 1,
-}
+STATIC_GPU_BUFFER_LEGACY_ALLOWLIST: dict[str, int] = {}
 
 PERF_SHADOW_FIELDS = (
     "decode_graph",
@@ -127,7 +128,13 @@ NULL_STREAM_ARG_RE = re.compile(
 HOT_EVENT_SYNC_RE = re.compile(r"\bcudaEventSynchronize\s*\(")
 HOT_DOT_SYNC_RE = re.compile(r"(?<!\.)\.\s*sync(?:_nothrow|_noexcept)?\s*\(")
 PDL_WAIT_RE = re.compile(r"\bpdl_wait(?:_fenced)?\s*\(|griddepcontrol\.wait\b")
-PDL_LAUNCH_RE = re.compile(r"\b(pdl_launch|launch_pdl)\s*\(")
+PDL_LAUNCH_RE = re.compile(r"\b(pdl_launch|launch_pdl|pdl_cluster_launch|launch_dense)\s*\(")
+PDL_LAUNCH_SPECS: dict[str, tuple[int, int]] = {
+    "launch_pdl": (5, 4),
+    "pdl_launch": (6, 5),
+    "pdl_cluster_launch": (7, 6),
+    "launch_dense": (8, 6),
+}
 PDL_NONCOHERENT_LDG_RE = re.compile(r"\b(__ldg|load_ro_(?:f32|i32|u32|u4))\s*\(")
 DSMEM_STORE_RE = re.compile(r"\bst\.(?:async\.)?shared::cluster\b")
 CLUSTER_ARRIVE_RELAXED_RE = re.compile(r"\bbarrier\.cluster\.arrive\.relaxed\b")
@@ -187,7 +194,80 @@ CUDA_SIG_SKIP = frozenset(
     }
 )
 RAW_HOST_PIN_RE = re.compile(r"\b(cudaHostAlloc|cudaMallocHost)\s*\(")
+RAW_MEMCPY_BATCH_RE = re.compile(r"\bcudaMemcpyBatchAsync\s*\(")
 RAW_MEM_GET_INFO_RE = re.compile(r"\b(cudaMemGetInfo|cuMemGetInfo)\s*\(")
+RAW_DEVICE_VRAM_INFO_RE = re.compile(r"\b((?:try_)?device_vram_info|cudaMemGetInfo|cuMemGetInfo)\s*\(")
+RAW_RAM_AVAIL_RE = re.compile(r"\bos::(ram_available_bytes|host_capacity)\s*\(")
+RAW_HOST_MEM_INFO_RE = re.compile(r"\bos::(host_mem_info)\s*\(")
+ARENA_ASSIGN_RE = re.compile(r"(?<![=!<>])=\s*(?:(?:seppia::)?cuda::)?Arena\s*([({])")
+STORAGE_DEVBUF_ASSIGN_RE = re.compile(
+    r"\bstorage_\s*=\s*(?:(?:seppia::)?cuda::)?DeviceBuffer\s*([({])"
+)
+VOID_DISCARD_GUARD_RE = re.compile(
+    r"(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>)\s*\(?\s*"
+    r"(?:(?:[A-Za-z_]\w*::)*(?:reclaim_vram|grow_arena|Ledger::Budget|PrefillGuard)\b"
+    r"|(?:[A-Za-z_]\w*(?:\.|->))+begin_prefill\b)"
+)
+BARE_DISCARD_GUARD_RE = re.compile(
+    r"(?:^|[;{}])\s*(?:"
+    r"(?:[A-Za-z_]\w*::)*(?:reclaim_vram|grow_arena)\s*\("
+    r"|(?:[A-Za-z_]\w*::)*Ledger::Budget\s*[({]"
+    r"|(?:[A-Za-z_]\w*::)*PrefillGuard\s*[({]"
+    r"|(?:[A-Za-z_]\w*(?:\.|->))*begin_prefill\s*\("
+    r")"
+)
+VRAM_LOAN_DEF_RE = re.compile(r"\b(?:class|struct)\s+(?:\[\[[^\]]*\]\]\s*)*VramLoan\b[^{;]*\{")
+IF_CONSTEXPR_WIN_RE = re.compile(r"\bif\s+constexpr\s*\([^;{}]*\bos::k_is_windows\b")
+WDDM_ASSIGN_WIN_RE = re.compile(
+    r"(?:\.|->|\b)(?:is_wddm|wddm|vmm_ram_parking|allow_vmm_parking|can_park_vmm|enable_vmm_parking)"
+    r"\s*=\s*(?:!?\s*)?os::k_is_windows\b"
+)
+VMM_STEP_WIN_RE = re.compile(r"\bchoose_vmm_grow_step_bytes\s*\([^;{}]*\bos::k_is_windows\b")
+SEPPIA_CHECK_CALL_RE = re.compile(r"\bSEPPIA_CHECK\s*\(")
+HOST_MEM_COND_RE = re.compile(
+    r"\b(?:try_pin|try_map|try_pin_sliced|has_ram_headroom|ram_available_bytes"
+    r"|available_ram_above_floor|HostTableUvaSlices::try_create)\s*\("
+)
+HOST_PIN_ALLOC_CALL_RE = re.compile(
+    r"\b(?:try_pin|try_map|try_pin_sliced|HostTableUvaSlices::try_create)\s*\("
+)
+HOST_MEM_MSG_RE = re.compile(
+    r"failed to (?:pin|allocate host pinned)|cannot pin|unable to pin"
+    r"|insufficient (?:host ram|pinned)|host (?:ram|pin) (?:exhausted|unavailable|budget)",
+    re.IGNORECASE,
+)
+CATCH_EXHAUSTED_RE = re.compile(r"\bcatch\s*\([^)]*\bExhausted\b[^)]*\)\s*\{")
+ON_EXHAUSTED_FN_RE = re.compile(
+    r"(?:\b(?:void|auto)\s+on_exhausted\s*\([^;{]*\{|\bon_exhausted\s*=\s*\[[^\]]*\][^{;]*\{)"
+)
+RETRY_ON_PRESSURE_RE = re.compile(r"\bretry_on_pressure\s*\(")
+ZERO_ARG_VERIFY_RE = re.compile(r"(?:\.|->)\s*verify\s*\(\s*\)")
+ZERO_SHORTFALL_COLLAPSE_RE = re.compile(
+    r"\bshortfall_bytes\s*\.\s*value_or\s*\(\s*(?:0(?:u|ul|ull|l|ll)?|std::size_t\s*[({]\s*0\s*[)}])\s*\)",
+    re.IGNORECASE,
+)
+AVAIL_VRAM_FLOOR_RE = re.compile(
+    r"\b(try_available_vram_above_floor|available_vram_above_floor)\s*\("
+)
+LITERAL_ZERO_RE = re.compile(
+    r"^(?:0(?:u|ul|ull|l|ll)?|std::size_t\s*[({]\s*0(?:u|ul|ull|l|ll)?\s*[)}])$",
+    re.IGNORECASE,
+)
+CLASS_INHERIT_RE = re.compile(
+    r"\b(?:class|struct)\s+(?:\[\[[^\]]*\]\]\s*)*([A-Za-z_]\w*)\s*(?:final\s*)?:\s*([^{;]+)\{"
+)
+CLEAR_CACHES_OVERRIDE_RE = re.compile(
+    r"\bclear_caches\s*\(\s*\)\s*(?:noexcept\s*)?(?:override|final)\b"
+)
+PURE_VIRTUAL_RE = re.compile(r"\)\s*(?:const\s*)?(?:noexcept\s*)?=\s*0\s*;")
+GRAPH_CACHE_DECL_RE = re.compile(r"\b(?:Basic)?GraphCache\s*<")
+STD_VECTOR_DECL_RE = re.compile(r"\bstd::vector\s*<")
+GRAPH_RESET_CALL_RE = re.compile(r"\b([A-Za-z_]\w*)\s*\.\s*reset\s*\(\s*\)")
+CANONICAL_GRAPH_CACHE_NAMES = frozenset(
+    {"step_graphs_", "batch_graphs_", "draft_graphs_", "batch_draft_graphs_", "batch_commit_graphs_"}
+)
+FATAL_CUDA_CODE_FN_RE = re.compile(r"\bbool\s+is_fatal_cuda_error_code\s*\([^)]*\)[^{;]*\{")
+FATAL_CUDA_ERR_FN_RE = re.compile(r"\bbool\s+is_fatal_error\s*\([^)]*\)[^{;]*\{")
 STICKY_CUDA_ERR_RE = re.compile(r"(?:!=\s*cudaSuccess\b|\bcudaSuccess\s*!=)")
 LT_HEURISTIC_RE = re.compile(r"\bcublasLtMatmulAlgoGetHeuristic\s*\(")
 HOT_GETENV_RE = re.compile(r"\b(?:std::)?getenv\s*\(")
@@ -404,8 +484,46 @@ def _skip_balanced(s: str, i: int, open_ch: str, close_ch: str) -> int:
     return i
 
 
+_PP_IF_RE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef)\b")
+_PP_ELIF_ELSE_RE = re.compile(r"^\s*#\s*(?:elif|else)\b")
+_PP_ENDIF_RE = re.compile(r"^\s*#\s*endif\b")
+
+
+def _mask_pp_imbalanced_alt_branches(masked: str) -> str:
+    """Mask #elif/#else branches only when the matching #if branch has unbalanced braces (e.g. duplicated function headers)."""
+    lines = masked.splitlines(keepends=True)
+    stack: list[list[list[int]]] = []
+    mask_lines: set[int] = set()
+    for idx, line in enumerate(lines):
+        if _PP_IF_RE.match(line):
+            stack.append([[idx]])
+        elif _PP_ELIF_ELSE_RE.match(line):
+            if stack:
+                stack[-1].append([idx])
+        elif _PP_ENDIF_RE.match(line):
+            if stack:
+                branches = stack.pop()
+                if len(branches) >= 2:
+                    first_txt = "".join(lines[i] for i in branches[0])
+                    if first_txt.count("{") != first_txt.count("}"):
+                        for alt in branches[1:]:
+                            mask_lines.update(alt)
+        elif stack:
+            stack[-1][-1].append(idx)
+    if not mask_lines:
+        return masked
+    out: list[str] = []
+    for idx, line in enumerate(lines):
+        if idx in mask_lines:
+            out.append("".join(ch if ch in "\r\n" else " " for ch in line))
+        else:
+            out.append(line)
+    return "".join(out)
+
+
 def index_cuda_functions(comment_free: str, masked: str) -> list[CudaFunc]:
     """Parse __global__ and __device__ function bodies for PDL wait & device-scope checks."""
+    masked = _mask_pp_imbalanced_alt_branches(masked)
     funcs: list[CudaFunc] = []
     n = len(masked)
     cursor = 0
@@ -467,7 +585,7 @@ def index_cuda_functions(comment_free: str, masked: str) -> list[CudaFunc]:
 
 
 def parse_pdl_launch_calls(masked: str) -> list[tuple[str, int, int, list[str]]]:
-    """Return (callee, start_line, end_line, args) for each pdl_launch/launch_pdl call."""
+    """Return (callee, start_line, end_line, args) for each PDL-capable launch call."""
     calls: list[tuple[str, int, int, list[str]]] = []
     n = len(masked)
     for m in PDL_LAUNCH_RE.finditer(masked):
@@ -475,7 +593,7 @@ def parse_pdl_launch_calls(masked: str) -> list[tuple[str, int, int, list[str]]]
         if prefix.endswith(("cudaError_t", "void", "auto")):
             continue
         callee = m.group(1)
-        min_args = 5 if callee == "launch_pdl" else 6
+        min_args, _ = PDL_LAUNCH_SPECS[callee]
         i = m.end()
         paren = 1
         brace = 0
@@ -1705,6 +1823,519 @@ def _count_static_gpu_buffer_hits(rel: str, masked: str, raw_lines: list[str]) -
             STATIC_GPU_BUFFER_LEGACY_ALLOWLIST[rel] = saved
 
 
+def _load_host_target_files(root: Path) -> frozenset[str]:
+    cmake = root / "CMakeLists.txt"
+    if not cmake.is_file():
+        return frozenset()
+    txt = re.sub(r"#[^\n]*", "", cmake.read_text(encoding="utf-8", errors="replace"))
+    out: set[str] = set()
+    for m in re.finditer(
+        r"\b(?:seppia_static_library|add_library)\s*\(\s*([A-Za-z0-9_]+_host)\b([^)]*)\)",
+        txt,
+        re.S,
+    ):
+        for tok in re.findall(r"[A-Za-z0-9_./-]+\.(?:cpp|cc|c|h|hpp)", m.group(2)):
+            out.add(tok.replace("\\", "/"))
+    return frozenset(out)
+
+
+def _is_models_host_file(rel: str, host_target_files: frozenset[str]) -> bool:
+    if rel in host_target_files:
+        return True
+    stem = PurePosixPath(rel).stem
+    return stem.endswith("_host") or stem in MODELS_HOST_STEMS
+
+
+def _extract_base_names(base_clause: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(base_clause):
+        if ch in "<(":
+            depth += 1
+        elif ch in ">)" and depth > 0:
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(base_clause[start:idx])
+            start = idx + 1
+    parts.append(base_clause[start:])
+    names: list[str] = []
+    for raw in parts:
+        cleaned = re.sub(r"\b(?:public|private|protected|virtual)\b", " ", raw).strip()
+        cleaned = cleaned.split("<", 1)[0].strip()
+        if cleaned:
+            names.append(cleaned.rsplit("::", 1)[-1].strip())
+    return names
+
+
+def find_memory_contract_hazards(
+    rel: str,
+    comment_free: str,
+    masked: str,
+    raw_lines: list[str],
+) -> list[Finding]:
+    """Enforce S3, S4, S6, S8, S10, S12 per-file memory/admission contracts."""
+    if not rel.startswith("src/"):
+        return []
+    findings: list[Finding] = []
+    mk_lines = masked.split("\n")
+    host_funcs = index_host_functions(masked)
+
+    # S3: arena-double-peak-assign (= cuda::Arena(non_empty) and unreset storage_ = DeviceBuffer(...))
+    for m in ARENA_ASSIGN_RE.finditer(masked):
+        open_pos = m.end() - 1
+        open_ch = m.group(1)
+        close_pos = _skip_balanced(masked, open_pos, open_ch, ")" if open_ch == "(" else "}")
+        inner = masked[open_pos + 1 : max(open_pos + 1, close_pos - 1)].strip()
+        if not inner:
+            continue
+        stmt_start = max(
+            masked.rfind(";", 0, m.start()),
+            masked.rfind("{", 0, m.start()),
+            masked.rfind("}", 0, m.start()),
+        ) + 1
+        prefix = masked[stmt_start : m.start()]
+        if re.search(r"\b(?:auto|Arena|return|using)\b", prefix):
+            continue
+        ln = masked.count("\n", 0, m.start()) + 1
+        if not is_allowed(raw_lines, ln - 1):
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "arena-double-peak-assign",
+                    "reassigning Arena via `= cuda::Arena(non_empty)` causes 2x VRAM double-peak; "
+                    "use `arena.resize(bytes, stream)` instead",
+                )
+            )
+
+    for m in STORAGE_DEVBUF_ASSIGN_RE.finditer(masked):
+        open_pos = m.end() - 1
+        open_ch = m.group(1)
+        close_pos = _skip_balanced(masked, open_pos, open_ch, ")" if open_ch == "(" else "}")
+        inner = masked[open_pos + 1 : max(open_pos + 1, close_pos - 1)].strip()
+        if not inner:
+            continue
+        ln = masked.count("\n", 0, m.start()) + 1
+        if is_allowed(raw_lines, ln - 1):
+            continue
+        fn = _enclosing_host_func(host_funcs, m.start())
+        lo = max((fn.start_line - 1) if fn else 0, ln - 1 - 8)
+        prior = "\n".join(mk_lines[lo : ln - 1])
+        if not re.search(r"\bstorage_\s*\.\s*reset\s*\(\s*\)|!\s*storage_\b", prior):
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "arena-double-peak-assign",
+                    "`storage_ = DeviceBuffer(...)` without prior `storage_.reset()` causes 2x VRAM double-peak",
+                )
+            )
+
+    # S4: discarded-raii-guard
+    for m in VOID_DISCARD_GUARD_RE.finditer(masked):
+        ln = masked.count("\n", 0, m.start()) + 1
+        if not is_allowed(raw_lines, ln - 1):
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "discarded-raii-guard",
+                    "explicitly discarding RAII guard (reclaim_vram/Ledger::Budget/PrefillGuard) "
+                    "immediately destroys the scope; bind to a named local",
+                )
+            )
+
+    for m in BARE_DISCARD_GUARD_RE.finditer(masked):
+        open_pos = m.end() - 1
+        open_ch = masked[open_pos]
+        close_pos = _skip_balanced(masked, open_pos, open_ch, ")" if open_ch == "(" else "}")
+        tail = masked[close_pos:].lstrip()
+        if not tail.startswith(";"):
+            continue
+        if _enclosing_host_func(host_funcs, m.start()) is None:
+            continue
+        ln = masked.count("\n", 0, open_pos) + 1
+        if not is_allowed(raw_lines, ln - 1):
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "discarded-raii-guard",
+                    "bare discarded RAII guard call/temporary destroys scope immediately; bind to a named local",
+                )
+            )
+
+    for m in VRAM_LOAN_DEF_RE.finditer(comment_free):
+        prefix = comment_free[max(0, m.start() - 32) : m.end()]
+        if not re.search(r"\[\[\s*nodiscard\b", prefix):
+            ln = comment_free.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "discarded-raii-guard",
+                        "VramLoan must be declared `[[nodiscard]]` so callers cannot silently discard reclaimed VRAM loans",
+                    )
+                )
+
+    # S6: wddm-compile-time-windows (outside src/core/os*)
+    if rel != "src/core/os.h" and not rel.startswith("src/core/os/"):
+        for pat, desc in (
+            (IF_CONSTEXPR_WIN_RE, "`if constexpr (os::k_is_windows)`"),
+            (WDDM_ASSIGN_WIN_RE, "assigning compile-time `os::k_is_windows` to WDDM/VMM-parking policy"),
+            (VMM_STEP_WIN_RE, "passing `os::k_is_windows` to `choose_vmm_grow_step_bytes()`"),
+        ):
+            for m in pat.finditer(masked):
+                ln = masked.count("\n", 0, m.start()) + 1
+                if not is_allowed(raw_lines, ln - 1):
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "wddm-compile-time-windows",
+                            f"{desc} breaks WSL2/TCC; use runtime `facts.is_wddm` / `is_wddm_device()` / `os::is_wddm_host()`",
+                        )
+                    )
+
+    # S8: seppia-check-host-memory (src/{models,tier,engine}/)
+    if rel.startswith(("src/models/", "src/tier/", "src/engine/")):
+        for m in SEPPIA_CHECK_CALL_RE.finditer(comment_free):
+            open_pos = m.end() - 1
+            args, _ = _split_call_args(comment_free, open_pos)
+            if not args:
+                continue
+            cond = args[0]
+            msg = " ".join(args[1:])
+            ln = comment_free.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            hit_reason: str | None = None
+            if HOST_MEM_COND_RE.search(cond):
+                hit_reason = "direct host RAM/pin query in SEPPIA_CHECK"
+            elif HOST_MEM_MSG_RE.search(msg):
+                hit_reason = "host RAM/pin failure message in SEPPIA_CHECK"
+            else:
+                fn = _enclosing_host_func(host_funcs, m.start())
+                lo = max((fn.start_line - 1) if fn else 0, ln - 1 - 8)
+                prior = "\n".join(mk_lines[lo : ln - 1])
+                if HOST_PIN_ALLOC_CALL_RE.search(prior):
+                    cond_ids = set(re.findall(r"\b([A-Za-z_]\w*)\b", cond)) - {
+                        "has_value",
+                        "data",
+                        "nullptr",
+                        "true",
+                        "false",
+                        "static_cast",
+                        "bool",
+                    }
+                    for var in cond_ids:
+                        if re.search(
+                            rf"\b{re.escape(var)}\s*=\s*[^;{{}}]*{HOST_PIN_ALLOC_CALL_RE.pattern}",
+                            prior,
+                        ):
+                            hit_reason = f"SEPPIA_CHECK on host pin/map result '{var}'"
+                            break
+            if hit_reason is not None:
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "seppia-check-host-memory",
+                        f"{hit_reason}; throw admission::Exhausted or degrade to pageable host memory",
+                    )
+                )
+
+    # S10: verify-inside-exhausted-catch
+    exhausted_spans: list[tuple[int, int]] = []
+    for pat in (CATCH_EXHAUSTED_RE, ON_EXHAUSTED_FN_RE):
+        for m in pat.finditer(masked):
+            brace_pos = m.end() - 1
+            end_pos = _skip_balanced(masked, brace_pos, "{", "}")
+            exhausted_spans.append((brace_pos, end_pos))
+    for m in RETRY_ON_PRESSURE_RE.finditer(masked):
+        args, close_pos = _split_call_args(masked, m.end() - 1)
+        if len(args) >= 3 and args[2]:
+            arg2_pos = masked.find(args[2], m.end(), close_pos)
+            if arg2_pos >= 0:
+                exhausted_spans.append((arg2_pos, arg2_pos + len(args[2])))
+    seen_verify_lines: set[int] = set()
+    for lo_pos, hi_pos in exhausted_spans:
+        for vm in ZERO_ARG_VERIFY_RE.finditer(masked, lo_pos, hi_pos):
+            ln = masked.count("\n", 0, vm.start()) + 1
+            if ln in seen_verify_lines or is_allowed(raw_lines, ln - 1):
+                continue
+            seen_verify_lines.add(ln)
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "verify-inside-exhausted-catch",
+                    "global zero-arg `.verify()` inside Exhausted recovery/on_exhausted poisons unrelated resources; "
+                    "pass scoped resource span `.verify({&target, 1})` or defer verification",
+                )
+            )
+
+    # S12: zero-floor-vram-query (src/models/)
+    if rel.startswith("src/models/"):
+        for m in AVAIL_VRAM_FLOOR_RE.finditer(masked):
+            callee = m.group(1)
+            args, _ = _split_call_args(masked, m.end() - 1)
+            is_zero = (len(args) >= 2 and bool(LITERAL_ZERO_RE.fullmatch(args[1].strip()))) or (
+                callee == "try_available_vram_above_floor" and (len(args) < 2 or not args[1].strip())
+            )
+            if not is_zero:
+                continue
+            ln = masked.count("\n", 0, m.start()) + 1
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "zero-floor-vram-query",
+                        f"{callee}() called with 0 floor in src/models/; pass cfg_.vram_floor_bytes",
+                    )
+                )
+
+    return findings
+
+
+def find_drafter_clear_caches_hazards(
+    masked_by_file: dict[str, str],
+    raw_lines_by_file: dict[str, list[str]],
+) -> list[Finding]:
+    """S5: cross-file check requiring every concrete GPU Drafter + SuffixHybridMixin to override clear_caches()."""
+    classes: list[tuple[str, int, str, list[str], str]] = []
+    for rel, mk in sorted(masked_by_file.items()):
+        if not rel.startswith("src/"):
+            continue
+        for m in CLASS_INHERIT_RE.finditer(mk):
+            cls_name = m.group(1)
+            bases = _extract_base_names(m.group(2))
+            body_start = m.end() - 1
+            body_end = _skip_balanced(mk, body_start, "{", "}")
+            body = mk[body_start:body_end]
+            ln = mk.count("\n", 0, m.start()) + 1
+            classes.append((rel, ln, cls_name, bases, body))
+
+    findings: list[Finding] = []
+    drafter_bases: set[str] = {"Drafter"}
+    changed = True
+    while changed:
+        changed = False
+        for _, _, cls_name, bases, body in classes:
+            if cls_name in drafter_bases or cls_name == "SuffixHybridMixin":
+                continue
+            if any(b in drafter_bases for b in bases) and PURE_VIRTUAL_RE.search(body):
+                drafter_bases.add(cls_name)
+                changed = True
+
+    for rel, ln, cls_name, bases, body in classes:
+        raw = raw_lines_by_file[rel]
+        if is_allowed(raw, ln - 1):
+            continue
+        if cls_name == "SuffixHybridMixin":
+            if not CLEAR_CACHES_OVERRIDE_RE.search(body):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "drafter-missing-clear-caches",
+                        "SuffixHybridMixin must override clear_caches() and forward to inner drafter",
+                    )
+                )
+            continue
+        if "SuffixHybridMixin" in bases:
+            continue
+        if not any(b in drafter_bases for b in bases):
+            continue
+        if PURE_VIRTUAL_RE.search(body):
+            continue
+        is_cpu_suffix = bool(re.search(r"\breturn\s+(?:[\w:]+::)?Kind::suffix\s*;", body)) and not bool(
+            re.search(r"\b(?:GraphCache|(?:cuda::)?(?:Graph|Arena|Heap))\b", body)
+        )
+        if is_cpu_suffix:
+            continue
+        if not CLEAR_CACHES_OVERRIDE_RE.search(body):
+            findings.append(
+                Finding(
+                    rel,
+                    ln,
+                    "drafter-missing-clear-caches",
+                    f"concrete GPU Drafter '{cls_name}' must override clear_caches()",
+                )
+            )
+    return findings
+
+
+def find_graph_clear_hazards(
+    masked_by_file: dict[str, str],
+    raw_lines_by_file: dict[str, list[str]],
+) -> list[Finding]:
+    """S7: ban 0-arg/null GraphCache::clear() and bare cuda::Graph::reset() without trim_device_mem_pools()."""
+    graph_cache_vars: set[str] = set(CANONICAL_GRAPH_CACHE_NAMES)
+    vector_vars: set[str] = set()
+    for rel, mk in masked_by_file.items():
+        if not rel.startswith("src/models/"):
+            continue
+        for m in GRAPH_CACHE_DECL_RE.finditer(mk):
+            end_angle = _skip_balanced(mk, m.end() - 1, "<", ">")
+            nm = re.match(r"\s*([A-Za-z_]\w*)\b", mk[end_angle:])
+            if nm:
+                graph_cache_vars.add(nm.group(1))
+        for m in STD_VECTOR_DECL_RE.finditer(mk):
+            end_angle = _skip_balanced(mk, m.end() - 1, "<", ">")
+            nm = re.match(r"\s*([A-Za-z_]\w*)\b", mk[end_angle:])
+            if nm:
+                vector_vars.add(nm.group(1))
+
+    cache_vars = sorted(graph_cache_vars - vector_vars)
+    cache_clear_re = (
+        re.compile(r"\b(" + "|".join(re.escape(v) for v in cache_vars) + r")\s*\.\s*clear\s*\(")
+        if cache_vars
+        else None
+    )
+    trim_or_clear_re = re.compile(
+        r"\b(?:trim_device_mem_pools|release_graphs_and_trim)\s*\("
+        + (
+            r"|\b(?:" + "|".join(re.escape(v) for v in cache_vars) + r")\s*\.\s*clear\s*\(\s*[^)\s]"
+            if cache_vars
+            else ""
+        )
+    )
+
+    findings: list[Finding] = []
+    for rel, mk in sorted(masked_by_file.items()):
+        if not rel.startswith("src/models/") or rel == "src/models/common/graph_host.h":
+            continue
+        raw = raw_lines_by_file[rel]
+        if cache_clear_re is not None:
+            for m in cache_clear_re.finditer(mk):
+                args, _ = _split_call_args(mk, m.end() - 1)
+                arg0 = args[0].strip() if args else ""
+                if not arg0 or NULL_STREAM_ARG_RE.fullmatch(arg0):
+                    ln = mk.count("\n", 0, m.start()) + 1
+                    if not is_allowed(raw, ln - 1):
+                        findings.append(
+                            Finding(
+                                rel,
+                                ln,
+                                "graph-clear-missing-stream",
+                                f"GraphCache '{m.group(1)}.clear({arg0})' missing non-null stream; "
+                                "pass explicit Stream so device graph mem pools are trimmed",
+                            )
+                        )
+
+        host_funcs = index_host_functions(mk)
+        catch_spans: list[tuple[int, int]] = []
+        for cm in re.finditer(r"\bcatch\s*\([^)]*\)\s*\{", mk):
+            bpos = cm.end() - 1
+            catch_spans.append((bpos, _skip_balanced(mk, bpos, "{", "}")))
+
+        for m in GRAPH_RESET_CALL_RE.finditer(mk):
+            var = m.group(1)
+            fn = _enclosing_host_func(host_funcs, m.start())
+            if fn is not None and fn.short_name.startswith("~"):
+                continue
+            fn_body = mk[fn.body_start : fn.body_end] if fn else ""
+            fn_params = fn.params if fn else ""
+            is_graph = bool(
+                re.search(r"graph", var, re.IGNORECASE)
+                or re.search(rf"\b(?:cuda::)?Graph\s*[&*]?\s*\b{re.escape(var)}\b", fn_params + "\n" + fn_body)
+                or re.search(rf"\b{re.escape(var)}\s*=\s*[^;\n]*graph", fn_body, re.IGNORECASE)
+            )
+            if not is_graph:
+                continue
+            after = mk[m.end() : m.end() + 180]
+            if re.match(
+                rf"\s*;\s*(?:[A-Za-z_]\w*(?:\.|->))*{re.escape(var)}\s*(?:=\s*(?:(?:seppia::)?cuda::)?Graph::capture|\.\s*capture\s*\()",
+                after,
+            ):
+                continue
+            ln = mk.count("\n", 0, m.start()) + 1
+            if is_allowed(raw, ln - 1):
+                continue
+            enclosing_catch = next(((lo, hi) for lo, hi in catch_spans if lo <= m.start() < hi), None)
+            if enclosing_catch is not None:
+                if not trim_or_clear_re.search(mk[enclosing_catch[0] : enclosing_catch[1]]):
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "graph-clear-missing-stream",
+                            f"bare `{var}.reset()` inside catch without `cuda::trim_device_mem_pools(stream)`",
+                        )
+                    )
+                continue
+            if fn is None:
+                continue
+            has_stream_ctx = fn.short_name == "clear_caches" or bool(
+                re.search(
+                    r"\b(?:Stream|cudaStream_t|stream_|last_stream_|main_stream_|capture_stream_)\b|\.\s*stream\s*\(",
+                    fn_params + "\n" + fn_body,
+                )
+            )
+            if has_stream_ctx and not trim_or_clear_re.search(fn_body):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "graph-clear-missing-stream",
+                        f"bare `{var}.reset()` in {fn.short_name}() without `cuda::trim_device_mem_pools(stream)` "
+                        "or `release_graphs_and_trim()`",
+                    )
+                )
+    return findings
+
+
+def find_fatal_cuda_error_completeness(
+    masked_by_file: dict[str, str],
+    raw_lines_by_file: dict[str, list[str]],
+) -> list[Finding]:
+    """S9: assert is_fatal_cuda_error_code() / cuda_check.h includes cudaErrorLaunchTimeout (702)."""
+    findings: list[Finding] = []
+    for rel in ("src/core/capacity_host.h", "src/core/capacity_host.cpp", "src/core/cuda_check.h"):
+        mk = masked_by_file.get(rel)
+        if mk is None:
+            continue
+        raw = raw_lines_by_file[rel]
+        for m in FATAL_CUDA_CODE_FN_RE.finditer(mk):
+            body_start = m.end() - 1
+            body_end = _skip_balanced(mk, body_start, "{", "}")
+            body = mk[body_start:body_end]
+            if not re.search(r"\bcase\s+702\s*:|\bcudaErrorLaunchTimeout\b", body):
+                ln = mk.count("\n", 0, m.start()) + 1
+                if not is_allowed(raw, ln - 1):
+                    findings.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "fatal-cuda-error-completeness",
+                            "is_fatal_cuda_error_code() must include cudaErrorLaunchTimeout (702)",
+                        )
+                    )
+        if rel == "src/core/cuda_check.h":
+            for m in FATAL_CUDA_ERR_FN_RE.finditer(mk):
+                body_start = m.end() - 1
+                body_end = _skip_balanced(mk, body_start, "{", "}")
+                body = mk[body_start:body_end]
+                delegates = "is_fatal_cuda_error_code(" in body
+                has_702 = bool(re.search(r"\bcudaErrorLaunchTimeout\b|\bcase\s+702\s*:", mk if delegates else body))
+                if not has_702:
+                    ln = mk.count("\n", 0, m.start()) + 1
+                    if not is_allowed(raw, ln - 1):
+                        findings.append(
+                            Finding(
+                                rel,
+                                ln,
+                                "fatal-cuda-error-completeness",
+                                "src/core/cuda_check.h is_fatal_error() must cover cudaErrorLaunchTimeout (702)",
+                            )
+                        )
+    return findings
+
+
 def scan_file(
     path: Path,
     root: Path = ROOT,
@@ -1712,6 +2343,7 @@ def scan_file(
     lines: list[str] | None = None,
     comment_free: str | None = None,
     masked: str | None = None,
+    host_target_files: frozenset[str] | None = None,
 ) -> list[Finding]:
     rel = path.relative_to(root).as_posix()
     if lines is None or comment_free is None or masked is None:
@@ -1720,6 +2352,8 @@ def scan_file(
             lines = text.splitlines()
         if comment_free is None or masked is None:
             comment_free, masked = strip_comments_and_mask(text)
+    if host_target_files is None:
+        host_target_files = _load_host_target_files(root)
     cf_lines = comment_free.split("\n")
     mk_lines = masked.split("\n")
     out: list[Finding] = []
@@ -1727,6 +2361,9 @@ def scan_file(
     is_pin = rel.startswith(PIN_DIRS)
     is_getenv_forbidden = not rel.startswith(GETENV_ALLOWED_PREFIXES)
     is_kernel = rel.startswith("src/kernels/") or "/kernels/" in rel or path.suffix in {".cu", ".cuh"}
+    in_models_cuda = rel.startswith("src/models/") and not _is_models_host_file(rel, host_target_files)
+    in_raw_ram_banned = in_models_cuda or rel.startswith(("src/kernels/", "src/tier/")) or rel == "src/engine/live.cpp"
+    in_host_mem_info_banned = in_models_cuda or rel.startswith("src/kernels/")
     is_text = rel.startswith(TEXT_DIRS)
     is_model_leak_checked = is_model_leak_checked_file(rel)
     model_leak_hits: list[Finding] = []
@@ -1773,6 +2410,15 @@ def scan_file(
             out.append(Finding(rel, ln, "device-sync", "cudaDeviceSynchronize() stalls all GPU streams"))
         if rel not in RAW_HOST_PIN_ALLOWED_FILES and (m := RAW_HOST_PIN_RE.search(code)):
             out.append(Finding(rel, ln, "raw-host-pin", f"{m.group(1)}() bypasses cuda::PinnedHost/MappedHost budget/headroom"))
+        if rel not in RAW_MEMCPY_BATCH_ALLOWED_FILES and RAW_MEMCPY_BATCH_RE.search(code):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-memcpy-batch",
+                    "cudaMemcpyBatchAsync() bypasses cuda::DmaBatch WDDM host-alias resolution",
+                )
+            )
         if (
             rel not in RAW_MEM_GET_INFO_ALLOWED_FILES
             and not rel.startswith(RAW_MEM_GET_INFO_ALLOWED_PREFIXES)
@@ -1784,6 +2430,43 @@ def scan_file(
                     ln,
                     "raw-mem-get-info",
                     f"{m.group(1)}() bypasses core::capacity / Ledger / gpu::device VRAM observation",
+                )
+            )
+        if rel.startswith(RAW_DEVICE_VRAM_INFO_DIRS) and (m := RAW_DEVICE_VRAM_INFO_RE.search(code)):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-device-vram-info",
+                    f"{m.group(1)}() bypasses Ledger/vram_floor; use cuda::available_vram_above_floor() or cuda::telemetry_vram_info()",
+                )
+            )
+        if in_raw_ram_banned and (m := RAW_RAM_AVAIL_RE.search(code)):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-ram-available-bytes",
+                    f"os::{m.group(1)}() bypasses host-budget admission; use cuda::available_ram_above_floor() or injected HostSnapshot",
+                )
+            )
+        if in_host_mem_info_banned and (m := RAW_HOST_MEM_INFO_RE.search(code)):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-ram-available-bytes",
+                    "os::host_mem_info() in CUDA TU bypasses authoritative host-budget entrypoints; "
+                    "use cuda::available_ram_above_floor() or os::ram_total_bytes()",
+                )
+            )
+        if rel.startswith("src/") and ZERO_SHORTFALL_COLLAPSE_RE.search(code):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "zero-shortfall-collapse",
+                    "shortfall_bytes.value_or(0) collapses unknown shortfall to 0; use value_or(1) or check optional explicitly",
                 )
             )
         if STICKY_CUDA_ERR_RE.search(code) and not has_sticky_clear(lines, idx):
@@ -1802,7 +2485,7 @@ def scan_file(
         if is_kernel and STATIC_DEV_MAILBOX_RE.search(code):
             out.append(Finding(rel, ln, "static-device-mailbox", "mutable __device__ global mailbox (use caller Arena workspace)"))
         if is_pin and UNBOUNDED_PIN_RE.search(code):
-            if not has_nearby(lines, idx, ("ram_available_bytes", "ram_total_bytes", "host_mem_info", "budget", "try_pin", "try_map"), 25):
+            if not has_nearby(lines, idx, ("ram_available_bytes", "ram_total_bytes", "available_ram_above_floor", "host_mem_info", "budget", "try_pin", "try_map"), 25):
                 out.append(Finding(rel, ln, "unbounded-pin", "Pinned/mapped host alloc without host-RAM budget check or cuda::try_pin()"))
         if is_pin and has_zero_headroom_pin(code):
             out.append(Finding(rel, ln, "zero-headroom-pin", "PinnedHost/try_pin/try_map with 0 headroom (use os::host_pin_headroom_bytes())"))
@@ -1899,6 +2582,7 @@ def scan_file(
     out.extend(find_static_gpu_buffers(rel, masked, lines))
     out.extend(find_model_fastpath_hazards(rel, comment_free, masked, lines))
     out.extend(find_dispatch_monotonicity_hazards(rel, masked, lines, device_ranges=dev_spans))
+    out.extend(find_memory_contract_hazards(rel, comment_free, masked, lines))
     return out
 
 
@@ -2047,6 +2731,7 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                 globals_by_name.setdefault(fn.name, []).append(rel_f)
     pdl_globals: set[tuple[str, str]] = set()
 
+    host_target_files = _load_host_target_files(root)
     findings: list[Finding] = []
     for path, rel in files:
         if rel.startswith("src/kernels/"):
@@ -2074,6 +2759,7 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                 lines=raw_lines_by_file.get(rel),
                 comment_free=cf_by_file.get(rel),
                 masked=masked_by_file.get(rel),
+                host_target_files=host_target_files,
             )
         )
 
@@ -2095,15 +2781,20 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
 
         if (
             path.suffix in {".cu", ".cuh"}
-            and rel not in {"src/kernels/common/pdl.cuh", "src/models/inkling2/kernels/draft/device.cuh"}
-            and ("pdl_launch" in masked_by_file[rel] or "launch_pdl" in masked_by_file[rel])
+            and rel
+            not in {
+                "src/kernels/common/pdl.cuh",
+                "src/kernels/dense/reduce.cuh",
+                "src/models/inkling2/kernels/draft/device.cuh",
+            }
+            and PDL_LAUNCH_RE.search(masked_by_file[rel])
         ):
             raw_lines = raw_lines_by_file[rel]
             masked_lines = masked_by_file[rel].splitlines()
             for callee, start_ln, end_ln, args in parse_pdl_launch_calls(masked_by_file[rel]):
                 if any(is_allowed(raw_lines, ln - 1) for ln in range(start_ln, end_ln + 1)):
                     continue
-                enable_idx = 4 if callee == "launch_pdl" else 5
+                _, enable_idx = PDL_LAUNCH_SPECS[callee]
                 if re.fullmatch(r"(?:false|0)", args[enable_idx].strip()):
                     continue
                 kname = extract_kernel_name(args[0])
@@ -2173,6 +2864,9 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                         )
                     )
     findings.extend(find_family_tree_hazards(masked_by_file, raw_lines_by_file))
+    findings.extend(find_drafter_clear_caches_hazards(masked_by_file, raw_lines_by_file))
+    findings.extend(find_graph_clear_hazards(masked_by_file, raw_lines_by_file))
+    findings.extend(find_fatal_cuda_error_completeness(masked_by_file, raw_lines_by_file))
     tests_root = root / "tests"
     if tests_root.is_dir():
         for path in sorted(tests_root.rglob("*")):

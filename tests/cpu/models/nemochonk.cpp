@@ -488,7 +488,7 @@ void test_names_and_probe() {
 
     const text::ChatDialect& dial = nc::chat_dialect();
     SEPPIA_TEST_EQ(dial.tool_framing, text::ToolFraming::control_token_json);
-    SEPPIA_TEST_EQ(dial.effort_policy, text::EffortPolicy::three_tier_lhm);
+    SEPPIA_TEST_EQ(dial.effort_policy, text::EffortMode::three_tier_lhm);
     SEPPIA_TEST_EQ(dial.think_open, std::string_view("[THINK]"));
     SEPPIA_TEST_EQ(dial.think_close, std::string_view("[/THINK]"));
     SEPPIA_TEST_EQ(dial.tool_open, std::string_view("[TOOL_CALLS]"));
@@ -607,7 +607,8 @@ void test_tekken_chat_template_and_tool_fallback() {
     const text::RenderedPrompt rendered = fmt.render(msgs, tools, opts);
     SEPPIA_TEST_CHECK(rendered.text.find("[AVAILABLE_TOOLS]") != std::string::npos);
     SEPPIA_TEST_CHECK(rendered.text.find("get_weather") != std::string::npos);
-    SEPPIA_TEST_CHECK(rendered.text.find("[TOOL_CALLS]get_weather[ARGS]") != std::string::npos);
+    SEPPIA_TEST_CHECK(rendered.text.find("[TOOL_CALLS]get_weather[CALL_ID]call_1[ARGS]") !=
+                      std::string::npos);
     SEPPIA_TEST_CHECK(rendered.text.find("[TOOL_RESULTS]20C sunny[/TOOL_RESULTS]") != std::string::npos);
     SEPPIA_TEST_CHECK(rendered.text.find("Checking   ") == std::string::npos);
     SEPPIA_TEST_CHECK(rendered.text.find("Checking") != std::string::npos);
@@ -1223,8 +1224,10 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     SEPPIA_TEST_EQ(fp_sm89_mtp.moe_layers.back().layer, 40);
     SEPPIA_TEST_NEAR(fp_sm89_mtp.moe_layers.back().slot_weight, nc::k_mtp_moe_slot_weight, 1e-6f);
     const std::size_t fp8_idx = static_cast<std::size_t>(kv::Format::fp8);
-    SEPPIA_TEST_EQ(fp_sm89_mtp.kv_by_format[fp8_idx].bytes_per_page() * 8u,
-                   fp_sm89_none.kv_by_format[fp8_idx].bytes_per_page() * 9u);
+    SEPPIA_TEST_EQ(fp_sm89_mtp.kv_by_format[fp8_idx].bytes_per_page(),
+                   fp_sm89_none.kv_by_format[fp8_idx].bytes_per_page());
+    SEPPIA_TEST_CHECK(fp_sm89_mtp.drafter.max_neural_slots > 0);
+    SEPPIA_TEST_CHECK(fp_sm89_mtp.drafter.neural_slot_bytes > 0);
 
     gpu::Facts sm120 = sm89;
     sm120.cc_major = 12;

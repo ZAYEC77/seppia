@@ -78,6 +78,11 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
     if (cfg.max_position_embeddings > 0 && fp.max_position_embeddings == 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
     }
+    const std::size_t layers = static_cast<std::size_t>(cfg.effective_full_visits());
+    const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);
+    const std::size_t base_verify_row =
+        sampler_per_verify_row_bytes(cfg.vocab_size) +
+        static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_fmt;
@@ -90,9 +95,20 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
         const auto heads = static_cast<std::size_t>(cfg.kv_heads);
         auto& layout = fp.kv_by_format[i];
         layout = gpu::KvFormatFootprint::layered(
-            page_tokens, static_cast<std::size_t>(cfg.effective_full_visits()),
-            heads * sp.k_block_bytes, heads * sp.v_block_bytes, heads * sp.aux_block_bytes);
+            page_tokens, layers, heads * sp.k_block_bytes, heads * sp.v_block_bytes,
+            heads * sp.aux_block_bytes);
         layout.index = {extra_bytes_per_token * static_cast<std::size_t>(page_tokens), 1};
+        const bool sealed = kv::is_sealed(fmt);
+        const std::size_t seal_ckpt =
+            sealed ? layers * 2u *
+                         (math::align_up(kv::seal_sink_visit_bytes(cfg), std::size_t{256}) +
+                          math::align_up(kv::seal_win_visit_bytes(cfg), std::size_t{256}))
+                   : std::size_t{0};
+        layout.has_slot_checkpoints = sealed;
+        layout.bytes_per_checkpoint = seal_ckpt;
+        layout.bytes_per_slot_state = sampler_slot + seal_ckpt;
+        layout.bytes_per_verify_row = base_verify_row;
+        layout.vmm_grow_chunk_bytes = std::size_t{2} << 20;
     }
 }
 
@@ -103,6 +119,10 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
     if (cfg.max_position_embeddings > 0 && fp.max_position_embeddings == 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
     }
+    const std::size_t sampler_slot = sampler_per_slot_state_bytes(cfg.vocab_size);
+    const std::size_t base_verify_row =
+        sampler_per_verify_row_bytes(cfg.vocab_size) +
+        static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_fmt;
@@ -113,10 +133,16 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
         }
         const kv::MlaSpec mla = kv::mla_spec(fmt, cfg);
         const auto page = static_cast<std::size_t>(mla.page_tokens);
-        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+        auto& layout = fp.kv_by_format[i];
+        layout = gpu::KvFormatFootprint::layered(
             mla.page_tokens, static_cast<std::size_t>(cfg.effective_full_visits()),
             page * mla.latent_pos_bytes, page * mla.compressed_pos_bytes,
             page * mla.indexer_pos_bytes);
+        layout.has_slot_checkpoints = false;
+        layout.bytes_per_checkpoint = 0;
+        layout.bytes_per_slot_state = sampler_slot;
+        layout.bytes_per_verify_row = base_verify_row;
+        layout.vmm_grow_chunk_bytes = std::size_t{2} << 20;
     }
 }
 
@@ -389,7 +415,7 @@ inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
            bf16_projection(name);
 }
 
-struct ProjectionPolicy {
+struct ProjectionConfig {
     bool native_fp8 = false;
     bool retain_quantized_folds = false;
     std::size_t fold_scratch = 0;
@@ -408,7 +434,7 @@ struct ProjectionPolicy {
 
 inline model::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear& target,
                                          const FootprintProbeInput& in,
-                                         const checkpoint::Bundle& bundle, ProjectionPolicy policy) {
+                                         const checkpoint::Bundle& bundle, ProjectionConfig policy) {
     using F = weights::DenseFormat;
     if (!is_weight_payload_tensor_name(tensor.src.name)) return {};
     const int rows = target.rows, cols = target.cols;
@@ -439,7 +465,7 @@ inline model::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear&
 
 inline std::optional<model::DensePlanes> scaled_projection_layout(
     DenseTensor& tensor, const FootprintProbeInput& in, const checkpoint::Bundle& bundle,
-    ProjectionPolicy policy) {
+    ProjectionConfig policy) {
     using F = weights::DenseFormat;
     using S = weights::Storage;
     const auto& src = tensor.src;
@@ -570,7 +596,7 @@ inline bool has_merged_projection(const checkpoint::Bundle& bundle, std::string_
 inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
                                                      const FootprintProbeInput& in,
                                                      const checkpoint::Bundle& bundle,
-                                                     ProjectionPolicy policy,
+                                                     ProjectionConfig policy,
                                                      bool allow_tiles = true) {
     if (const auto* target = tensor.folded_linear()) {
         return folded_layout(tensor, *target, in, bundle, policy);
@@ -812,7 +838,7 @@ inline std::optional<weights::ExpertFormat> infer_moe_expert_format(
     return model::storage_to_expert(ti.storage);
 }
 
-struct WordTablePolicy {
+struct WordTableConfig {
     bool reload_tied_head = false;
     bool native_host_only = false;
     void (*host_table)(const checkpoint::Bundle&, const ModelConfig&, gpu::ModelFootprint&) = nullptr;
@@ -822,7 +848,7 @@ template <class SelectLayout = StackedLayout, class OpenAdapters = std::nullptr_
 inline gpu::ModelFootprint probe_standard_footprint(
     const FootprintProbeInput& in, const TensorNamingSchema& schema = {},
     checkpoint::Bundle* bundle_out = nullptr, SelectLayout select = {},
-    WordTablePolicy tables = {}, OpenAdapters open_adapters = {}) {
+    WordTableConfig tables = {}, OpenAdapters open_adapters = {}) {
     const ModelConfig& cfg = in.config;
     const gpu::Profile& profile = in.profile;
     gpu::ModelFootprint fp{};
@@ -841,6 +867,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
     fp.decode_scratch_bytes = std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
     fp.prefill = gpu::WorkingSet{
         std::max<std::size_t>(std::size_t{128} << 20, prefill_chunk * hidden * 32u)};
+    fp.max_prefill_chunk_tokens = std::max(1, profile.prefill_chunk_tokens);
+    fp.aux_pinned_ram_bytes = std::size_t{64} << 20;
     fp.bytes_per_slot_state = std::size_t{16} << 20;
 
     std::vector<std::filesystem::path> extras;

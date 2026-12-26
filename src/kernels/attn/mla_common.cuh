@@ -4,6 +4,8 @@
 #include "kernels/attn/mla.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/fp8x.cuh"
+#include "kernels/common/numerics.cuh"
+#include "kernels/common/pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -22,22 +24,24 @@ inline constexpr float k_fp4_amax_floor = 6.0f * (1.0f / 512.0f);
 inline constexpr float k_mxfp4_amax_floor = 6.0f * 1.1754943508222875e-38f;
 
 struct YarnCoeff {
-    float neg_2_log_theta_over_d = 0.0f;
-    float inv_scale = 1.0f;
-    float yarn_low = 0.0f;
-    float yarn_inv_span = 0.0f;
+    double neg_2_log2_theta_over_d = 0.0;
+    double inv_scale = 1.0;
+    double yarn_low = 0.0;
+    double yarn_inv_span = 0.0;
     float attn_scale = 1.0f;
+    float inv_attn_scale = 1.0f;
 };
 
 inline YarnCoeff make_yarn_coeff(const RopeSpec& p) noexcept {
     const int rotary_dim = p.rotary_dim > 0 ? p.rotary_dim : 64;
     const int half_dim = rotary_dim / 2;
     const double log_theta = std::log(static_cast<double>(p.theta));
+    const double log2_theta = std::log2(static_cast<double>(p.theta));
     YarnCoeff out{};
-    out.neg_2_log_theta_over_d =
-        static_cast<float>(-2.0 * log_theta / static_cast<double>(rotary_dim));
-    out.inv_scale = p.scale > 0.0f ? (1.0f / p.scale) : 1.0f;
+    out.neg_2_log2_theta_over_d = -2.0 * log2_theta / static_cast<double>(rotary_dim);
+    out.inv_scale = p.scale > 0.0f ? (1.0 / static_cast<double>(p.scale)) : 1.0;
     out.attn_scale = p.yarn_attn_scale;
+    out.inv_attn_scale = (p.yarn_attn_scale > 0.0f) ? (1.0f / p.yarn_attn_scale) : 1.0f;
     if (p.orig_max_pos > 0 && p.scale > 1.0f) {
         constexpr double k_two_pi = 6.283185307179586476925286766559;
         auto corr_dim = [&](double n_rot) {
@@ -49,19 +53,18 @@ inline YarnCoeff make_yarn_coeff(const RopeSpec& p) noexcept {
         const double hi = std::min(static_cast<double>(half_dim - 1),
                                    std::ceil(corr_dim(static_cast<double>(p.yarn_beta_slow))));
         const double span = (hi > lo) ? (hi - lo) : 1e-3;
-        out.yarn_low = static_cast<float>(lo);
-        out.yarn_inv_span = static_cast<float>(1.0 / span);
+        out.yarn_low = lo;
+        out.yarn_inv_span = 1.0 / span;
     }
     return out;
 }
 
-__device__ __forceinline__ float pair_inv_freq(int pair, const YarnCoeff& yc) {
-    const float base = expf(static_cast<float>(pair) * yc.neg_2_log_theta_over_d);
-    if (yc.yarn_inv_span > 0.0f) {
-        const float ramp =
-            1.0f - fminf(fmaxf((static_cast<float>(pair) - yc.yarn_low) * yc.yarn_inv_span, 0.0f),
-                         1.0f);
-        return base * fmaf(ramp, 1.0f - yc.inv_scale, yc.inv_scale);
+__device__ __forceinline__ double pair_inv_freq(int pair, const YarnCoeff& yc) {
+    const double base = rope_base_inv_freq_f64(pair, yc.neg_2_log2_theta_over_d);
+    if (yc.yarn_inv_span > 0.0) {
+        const double ramp =
+            1.0 - fmin(fmax((static_cast<double>(pair) - yc.yarn_low) * yc.yarn_inv_span, 0.0), 1.0);
+        return base * fma(ramp, 1.0 - yc.inv_scale, yc.inv_scale);
     }
     return base * yc.inv_scale;
 }
@@ -96,18 +99,83 @@ __device__ __forceinline__ uint8_t ceil_ue8m0_exp(float raw_scale) {
     return static_cast<uint8_t>(max(1, min(253, e)));
 }
 
-__device__ __forceinline__ std::size_t paged_row_offset(int row, std::size_t row_bytes,
-                                                        const int32_t* block_table,
-                                                        int page_tokens) {
+__device__ __forceinline__ int32_t load_res_table_coherent(const int32_t* res_table, int hpid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    return pdl_load_gpu_relaxed_i32(res_table + hpid);
+#else
+    int32_t v;
+    asm("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(res_table + hpid));
+    return v;
+#endif
+}
+
+template <bool HasResTable = false>
+__device__ __forceinline__ int64_t paged_row_offset(int row, std::size_t row_bytes,
+                                                    const int32_t* block_table,
+                                                    int page_tokens,
+                                                    const int32_t* res_table = nullptr,
+                                                    int res_table_pages = 0) {
+    if (row < 0) return -1;
     if (block_table == nullptr) {
-        return static_cast<std::size_t>(row) * row_bytes;
+        return static_cast<int64_t>(static_cast<std::size_t>(row) * row_bytes);
     }
     const int page = row / page_tokens;
     const int off = row - page * page_tokens;
-    const int phys = __ldg(block_table + page);
-    return (static_cast<std::size_t>(phys) * static_cast<std::size_t>(page_tokens) +
-            static_cast<std::size_t>(off)) *
-           row_bytes;
+    const int hpid = __ldg(block_table + page);
+    if (hpid < 0) return -1;
+    int phys = hpid;
+    if constexpr (HasResTable) {
+        if (hpid >= res_table_pages) return -1;
+        phys = load_res_table_coherent(res_table, hpid);
+        if (phys < 0) return -1;
+    }
+    return static_cast<int64_t>(
+        (static_cast<std::size_t>(phys) * static_cast<std::size_t>(page_tokens) +
+         static_cast<std::size_t>(off)) *
+        row_bytes);
+}
+
+struct ResidentRowPtrs {
+    uint8_t* primary = nullptr;
+    uint8_t* secondary = nullptr;
+};
+
+template <bool HasResTable>
+__device__ __forceinline__ ResidentRowPtrs resolve_pack_row_ptrs(
+    int row_idx, std::size_t row_bytes, uint8_t* cache_out, const int32_t* block_table,
+    int page_tokens, KvResidentWrite resident) {
+    if (row_idx < 0) return {};
+    if constexpr (!HasResTable) {
+        (void)resident;
+        const int64_t off = paged_row_offset<false>(row_idx, row_bytes, block_table, page_tokens);
+        if (off < 0 || cache_out == nullptr) return {};
+        return {cache_out + off, nullptr};
+    } else {
+        if (block_table == nullptr || page_tokens <= 0) return {};
+        const int page = row_idx / page_tokens;
+        const int row_in_page = row_idx - page * page_tokens;
+        const int hpid = __ldg(block_table + page);
+        if (hpid < 0 || hpid >= resident.res_table_pages) return {};
+        const int slab_idx = hpid / resident.host_slab_pages;
+        const int page_in_slab = hpid - slab_idx * resident.host_slab_pages;
+        auto* const slab_base = reinterpret_cast<uint8_t*>(resident.host_chunks[slab_idx]);
+        uint8_t* const host_dst =
+            (slab_base != nullptr)
+                ? (slab_base + resident.host_slab_offset_bytes +
+                   static_cast<std::size_t>(page_in_slab) *
+                       static_cast<std::size_t>(resident.host_page_stride_bytes) +
+                   static_cast<std::size_t>(row_in_page) * row_bytes)
+                : nullptr;
+        const int vslot = load_res_table_coherent(resident.res_table, hpid);
+        uint8_t* const vram_dst =
+            (vslot >= 0 && cache_out != nullptr)
+                ? (cache_out + (static_cast<std::size_t>(vslot) *
+                                    static_cast<std::size_t>(page_tokens) +
+                                static_cast<std::size_t>(row_in_page)) *
+                                   row_bytes)
+                : nullptr;
+        return {host_dst, vram_dst};
+    }
 }
 
 __device__ __forceinline__ void mma_m16n8k16_f16_f32(float (&d)[4], const uint32_t (&a)[4],

@@ -298,6 +298,15 @@ int64_t send_nonblock(SocketHandle fd, std::span<const std::byte> src, bool& wou
 #endif
 }
 
+void shutdown_socket_write(SocketHandle fd) noexcept {
+    if (fd == k_invalid_socket) return;
+#ifdef _WIN32
+    (void)::shutdown(to_native(fd), SD_SEND);
+#else
+    (void)::shutdown(to_native(fd), SHUT_WR);
+#endif
+}
+
 void close_socket(SocketHandle fd) noexcept {
     if (fd == k_invalid_socket) return;
 #ifdef _WIN32
@@ -521,6 +530,33 @@ bool wait_socket(SocketHandle fd, bool want_read, bool want_write, int timeout_m
         }
         return rc > 0;
     }
+#endif
+}
+
+bool socket_peer_reset(SocketHandle fd) noexcept {
+    if (fd == k_invalid_socket) return true;
+#ifdef _WIN32
+    const SOCKET s = to_native(fd);
+    int err = 0;
+    int len = static_cast<int>(sizeof(err));
+    if (::getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0 &&
+        err != 0) {
+        return true;
+    }
+    WSAPOLLFD pfd{};
+    pfd.fd = s;
+    pfd.events = POLLWRNORM;
+    return ::WSAPoll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLERR | POLLNVAL)) != 0;
+#else
+    const int s = to_native(fd);
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (::getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err != 0) return true;
+    pollfd pfd{};
+    pfd.fd = s;
+    pfd.events = 0;
+    const int rc = ::poll(&pfd, 1, 0);
+    return rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0;
 #endif
 }
 

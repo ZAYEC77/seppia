@@ -32,7 +32,7 @@ enum class ChatFraming : uint8_t {
     recipient_header,
 };
 
-enum class EffortPolicy : uint8_t {
+enum class EffortMode : uint8_t {
     passthrough = 0,
     quantized_four_tier,
     three_tier_lhm,
@@ -45,6 +45,11 @@ enum class ToolFraming : uint8_t {
     control_token_json = 2,
 };
 
+enum class CallIdStyle : uint8_t {
+    call_hex24 = 0,
+    alnum9 = 1,
+};
+
 struct TagToolSpec {
     std::string_view invoke_open;
     std::string_view invoke_name_close;
@@ -55,6 +60,7 @@ struct TagToolSpec {
     std::string_view param_string_true_attr;
     std::string_view param_string_false_attr;
     bool unwrap_param_newlines = true;
+    bool collapse_repeated_invoke_name = false;
 
     constexpr bool active() const noexcept {
         return !invoke_open.empty() && !invoke_name_close.empty() && !invoke_close.empty() &&
@@ -68,7 +74,7 @@ static_assert(!std::is_polymorphic_v<TagToolSpec>);
 struct ChatDialect {
     std::string_view name;
     ChatFraming framing = ChatFraming::structured_header;
-    EffortPolicy effort_policy = EffortPolicy::passthrough;
+    EffortMode effort_policy = EffortMode::passthrough;
 
     bool strip_generation_tags = false;
     bool require_template = false;
@@ -115,6 +121,7 @@ struct ChatDialect {
     bool inject_json_schema_in_system = false;
     std::string_view image_start{};
     std::string_view image_end{};
+    CallIdStyle call_id_style = CallIdStyle::call_hex24;
 };
 
 static_assert(std::is_trivially_copyable_v<ChatDialect>);
@@ -134,6 +141,8 @@ struct ChatOptions {
     bool force_tool_call = false;
     bool constrain_json = false;
     std::string response_json_schema;
+    uint64_t tenant_ns = 0;
+    bool cache_prompt = true;
 };
 
 struct StreamOptions {
@@ -272,11 +281,13 @@ class ChatFormat {
         std::string_view thinking_channel_alt;
         std::string_view text_channel;
         bool allow_bare_recipient_switch = false;
+        CallIdStyle call_id_style = CallIdStyle::call_hex24;
     };
 
     std::vector<int32_t> stop_ids() const;
     std::vector<int32_t> no_thinking_prefill() const;
     GrammarSpec grammar_spec() const;
+    void clear_render_cache() const noexcept;
     std::string decode(std::span<const int32_t> ids) const;
     const Tokenizer& tokenizer() const;
     const ChatDialect& dialect() const noexcept;

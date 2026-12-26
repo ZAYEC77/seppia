@@ -4,9 +4,11 @@
 #include "core/checkpoint.h"
 #include "core/convert.h"
 #include "core/cuda_check.h"
+#include "core/parse.h"
 #include "core/perf.h"
 #include "kernels/attn/mla.h"
 #include "kernels/blas/blas.h"
+#include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
@@ -135,7 +137,7 @@ std::vector<int32_t> load_expert_profile(const std::filesystem::path& path, int 
     std::vector<int32_t> ids;
     const auto trimmed_pos = text.find_first_not_of(" \t\r\n");
     if (trimmed_pos != std::string::npos && (text[trimmed_pos] == '[' || text[trimmed_pos] == '{')) {
-        auto j = nlohmann::json::parse(text);
+        auto j = parse::json_checked<nlohmann::json>(text);
         const auto& arr = j.is_object() && j.contains("experts") ? j.at("experts") : j;
         if (!arr.is_array()) {
             throw std::invalid_argument("deepseek::load_expert_profile: expected JSON array");
@@ -371,6 +373,14 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
                                           weights_->markov_rank * sizeof(__nv_bfloat16));
 
     init_meta_storage();
+    if (shared_.q8_workspace_dev == nullptr ||
+        shared_.q8_workspace_bytes < kernels::dense::q8_workspace_bytes()) {
+        q8_workspace_owned_ = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+        kernels::dense::init_q8_workspace(q8_workspace_owned_.data(),
+                                          q8_workspace_owned_.bytes(), stream);
+        shared_.q8_workspace_dev = q8_workspace_owned_.data();
+        shared_.q8_workspace_bytes = q8_workspace_owned_.bytes();
+    }
     if (stream != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(tap_ring_dev_.data(), 0, tap_ring_dev_.bytes(), stream));
         CUDA_CHECK(cudaMemsetAsync(tap_committed_dev_.data(), 0, tap_committed_dev_.bytes(), stream));
@@ -386,11 +396,17 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
 }
 
 DeepSeekDSpark::~DeepSeekDSpark() noexcept {
+    if (meta_inflight_ && meta_h2d_ev_) {
+        cuda::drain_teardown(meta_h2d_ev_);
+        meta_inflight_ = false;
+    }
     if (main_stream_ != nullptr) cuda::drain_teardown(main_stream_);
     if (side_stream_.get() != nullptr) cuda::drain_teardown(side_stream_.get());
 }
 
 void DeepSeekDSpark::init_meta_storage() {
+    meta_h2d_ev_ = cuda::Event::create(cudaEventDisableTiming);
+    meta_inflight_ = false;
     if (auto m = cuda::try_map(sizeof(DSparkStepMeta)); m.has_value()) {
         mapped_meta_ = std::move(*m);
         return;

@@ -130,6 +130,24 @@ SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 SHARED_FAMILY_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 CANONICAL_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
 
+JAVA_SLOP_NAME_RE = re.compile(
+    r"(?:Manager|Controller|Coercer|Policy|PolicyConfig|Base|Desc|Machine|"
+    r"Factory|Service|Provider|Lease|Registry|Handler|Strategy|Tracker|"
+    r"Subscriber|Bank|BankSnapshot|Banks)$|[a-z0-9]Tx$|[A-Za-z0-9]+Engine$"
+)
+JAVA_SLOP_NAME_PRECHECK_RE = re.compile(
+    r"\b[A-Za-z_]\w*(?:Manager|Controller|Coercer|Policy|PolicyConfig|Base|Desc|Machine|"
+    r"Factory|Service|Provider|Lease|Registry|Handler|Strategy|Tracker|"
+    r"Subscriber|Bank|BankSnapshot|Banks|[a-z0-9]Tx|[A-Za-z0-9]Engine)\b"
+)
+JAVA_SLOP_NAME_ALLOWLIST: frozenset[str] = frozenset({
+    "Engine",
+    "LiveEngine",
+    "FakeEngine",
+    "Policy",
+    "ResizePolicy",
+})
+
 
 def _norm_rel(rel: str, pfx: str = "") -> str:
     norm = rel.replace("\\", "/")
@@ -689,7 +707,203 @@ def find_dead_sources(root: Path, pfx: str, include_tests: bool, changed: set[st
     return dead
 
 
-MT_TEST_RE = re.compile(r"\b(std::thread|pthread_create|serve::Server)\b")
+MT_TEST_RE = re.compile(r"\b(std::(?:j)?thread|std::async|pthread_create|serve::Server|engine::Loop)\b")
+_L0_CMT_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/")
+_L0_FAST_ASSIGN_RE = re.compile(
+    r"(?:"
+    r'"--fast"[^\n;{}]*?(?:\)\s*\{\s*|\)\s*)([A-Za-z_]\w*)\s*=\s*true\b'
+    r"|\b(?:const\s+)?bool\s+([A-Za-z_]\w*)\s*=\s*[^\n;]*\"--fast\""
+    r")",
+    re.S,
+)
+_L0_BUDGET_RE = re.compile(r"\bLedger::Budget\b")
+
+
+def _l0_skip_balanced(text: str, pos: int, open_ch: str, close_ch: str) -> int:
+    depth = 1
+    i = pos + 1
+    n = len(text)
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+        i += 1
+    return i
+
+
+def _l0_strip_comments(text: str) -> str:
+    def repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        return "\n" * tok.count("\n")
+
+    return _L0_CMT_RE.sub(repl, text)
+
+
+def _l0_parse_functions(code: str) -> list[tuple[str, str, int, int]]:
+    funcs: list[tuple[str, str, int, int]] = []
+    n = len(code)
+    i = 0
+    depth = 0
+    while i < n:
+        ch = code[i]
+        if ch == "{":
+            if depth <= 2:
+                prefix = code[max(0, i - 320) : i]
+                cut = max(prefix.rfind(";"), prefix.rfind("}"), prefix.rfind("{"))
+                cand = prefix[cut + 1 :].strip()
+                if (
+                    cand
+                    and not cand.startswith(("namespace", "struct", "class", "enum", "if", "else", "for", "while", "switch", "try", "catch"))
+                    and "(" in cand
+                    and ")" in cand
+                ):
+                    close_p = cand.rfind(")")
+                    pdepth = 1
+                    k = close_p - 1
+                    while k >= 0 and pdepth > 0:
+                        if cand[k] == ")":
+                            pdepth += 1
+                        elif cand[k] == "(":
+                            pdepth -= 1
+                        k -= 1
+                    if pdepth == 0:
+                        open_p = k + 1
+                        nm = re.search(r"([A-Za-z_]\w*)\s*$", cand[:open_p].rstrip())
+                        if nm and (nm.group(1) == "main" or nm.group(1) not in SKIP_FUNC_NAMES):
+                            end = _l0_skip_balanced(code, i, "{", "}")
+                            funcs.append((nm.group(1), cand[open_p + 1 : close_p], i, end))
+                            i = end
+                            continue
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+        i += 1
+    return funcs
+
+
+def _l0_stmt_span(code: str, start: int) -> tuple[int, int]:
+    n = len(code)
+    i = start
+    while i < n and code[i].isspace():
+        i += 1
+    if i >= n:
+        return i, i
+    if code[i] == "{":
+        return i, _l0_skip_balanced(code, i, "{", "}")
+    j = i
+    paren = 0
+    while j < n:
+        ch = code[j]
+        if ch == "(":
+            paren += 1
+        elif ch == ")" and paren > 0:
+            paren -= 1
+        elif ch == ";" and paren == 0:
+            return i, j + 1
+        j += 1
+    return i, n
+
+
+def _find_l0_fast_budget_skips(src_text: str) -> list[dict]:
+    code = _l0_strip_comments(src_text)
+    if '"--fast"' not in code or not _L0_BUDGET_RE.search(code):
+        return []
+    fast_vars: set[str] = set()
+    for m in _L0_FAST_ASSIGN_RE.finditer(code):
+        var = m.group(1) or m.group(2)
+        if var:
+            fast_vars.add(var)
+    if not fast_vars:
+        fast_vars = {"fast", "fast_mode", "is_fast"}
+
+    funcs = _l0_parse_functions(code)
+    budget_funcs = {nm for nm, _, bs, be in funcs if _L0_BUDGET_RE.search(code[bs:be])}
+    fn_fast_params: dict[str, set[str]] = collections.defaultdict(set)
+    for nm, params, _, _ in funcs:
+        for pm in re.finditer(r"\bbool\s+([A-Za-z_]\w*)\b", params):
+            if re.search(r"fast|skip_oom", pm.group(1), re.IGNORECASE):
+                fn_fast_params[nm].add(pm.group(1))
+    # Propagate --fast local variables passed into helper calls.
+    param_lists = {
+        nm: [p.strip() for p in params.split(",") if p.strip()]
+        for nm, params, _, _ in funcs
+    }
+    for nm, _, bs, be in funcs:
+        if nm != "main":
+            continue
+        main_body = code[bs:be]
+        for callee, plist in param_lists.items():
+            if callee == "main" or not plist:
+                continue
+            for cm in re.finditer(rf"\b{re.escape(callee)}\s*\(", main_body):
+                end_p = _l0_skip_balanced(main_body, cm.end() - 1, "(", ")")
+                call_args = [a.strip() for a in main_body[cm.end() : max(cm.end(), end_p - 1)].split(",")]
+                for idx, arg in enumerate(call_args):
+                    if arg in fast_vars and idx < len(plist):
+                        pm = re.search(r"\b([A-Za-z_]\w*)\s*(?:=.*)?$", plist[idx])
+                        if pm:
+                            fn_fast_params[callee].add(pm.group(1))
+
+    budget_call_re = (
+        re.compile(r"\b(?:" + "|".join(re.escape(f) for f in sorted(budget_funcs)) + r")\s*\(")
+        if budget_funcs
+        else None
+    )
+
+    def has_budget_work(snippet: str) -> bool:
+        return bool(_L0_BUDGET_RE.search(snippet)) or (
+            budget_call_re is not None and bool(budget_call_re.search(snippet))
+        )
+
+    hits: list[dict] = []
+    seen_lines: set[int] = set()
+    for nm, _, bs, be in funcs:
+        flags = fast_vars if nm == "main" else fn_fast_params.get(nm, set())
+        if not flags:
+            continue
+        flag_alt = "|".join(re.escape(v) for v in sorted(flags))
+        neg_flag_re = re.compile(rf"!\s*(?:\(\s*)?(?:{flag_alt})\b|\b(?:{flag_alt})\s*==\s*false\b")
+        pos_flag_re = re.compile(rf"(?<!\!)\b(?:{flag_alt})\b")
+        for im in re.finditer(r"\bif\s*\(", code[bs:be]):
+            open_p = bs + im.end() - 1
+            close_p = _l0_skip_balanced(code, open_p, "(", ")")
+            cond = code[open_p + 1 : max(open_p + 1, close_p - 1)]
+            then_s, then_e = _l0_stmt_span(code, close_p)
+            then_body = code[then_s:then_e]
+            ln = code.count("\n", 0, bs + im.start()) + 1
+            if ln in seen_lines:
+                continue
+            if neg_flag_re.search(cond) and has_budget_work(then_body):
+                seen_lines.add(ln)
+                hits.append({
+                    "line": ln,
+                    "rule": "l0_fast_skips_budget_oom",
+                    "detail": f"L0 test skips Ledger::Budget OOM check under --fast in {nm}()",
+                })
+                continue
+            if pos_flag_re.search(cond) and not neg_flag_re.search(cond):
+                if re.search(r"\breturn\b", then_body) and has_budget_work(code[then_e:be]):
+                    seen_lines.add(ln)
+                    hits.append({
+                        "line": ln,
+                        "rule": "l0_fast_skips_budget_oom",
+                        "detail": f"L0 test returns early under --fast before Ledger::Budget OOM check in {nm}()",
+                    })
+                    continue
+                after = code[then_e:be]
+                em = re.match(r"\s*else\b", after)
+                if em:
+                    else_s, else_e = _l0_stmt_span(code, then_e + em.end())
+                    if has_budget_work(code[else_s:else_e]):
+                        seen_lines.add(ln)
+                        hits.append({
+                            "line": ln,
+                            "rule": "l0_fast_skips_budget_oom",
+                            "detail": f"L0 test skips Ledger::Budget OOM else-branch under --fast in {nm}()",
+                        })
+    return hits
 
 
 def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[tuple[str, dict]]:
@@ -747,6 +961,8 @@ def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[t
                         "detail": f"L0 test '{name}' ({rel_src}) accepts '--fast' without 'sanitizer_fast' CTest label",
                     },
                 ))
+            for hit in _find_l0_fast_budget_skips(src_text):
+                out.append((full_rel, hit))
     return out
 
 
@@ -901,7 +1117,7 @@ def _strip_stmt_attributes(stmt: list[tuple[str, int, int]]) -> tuple[list[tuple
                 flags.add("constructor_attr")
             i = end
             continue
-        if t in ("__launch_bounds__", "__attribute__", "__declspec", "alignas"):
+        if t in ("__launch_bounds__", "__attribute__", "__declspec", "alignas", "__align__"):
             if i + 1 < n and stmt[i + 1][0] == "(":
                 end = _skip_balanced(stmt, i + 1, "(", ")")
                 attr_toks = [x[0] for x in stmt[i:end]]
@@ -1602,12 +1818,112 @@ def _resolve_git_base(root: Path, base_ref: str) -> str:
     raise RuntimeError(f"unable to resolve git base ref '{base_ref}' in '{root}'")
 
 
+def check_java_slop_names(rel: str, text: str, pfx: str = "") -> list[dict]:
+    trimmed = _norm_rel(rel, pfx)
+    if not trimmed.startswith(("src/", "include/")):
+        return []
+    if not JAVA_SLOP_NAME_PRECHECK_RE.search(text):
+        return []
+
+    stripped = _strip_comments_and_strings(text)
+    decl_text = _mask_preprocessor_directives(stripped)
+    starts = _line_starts(text)
+    tokens: list[tuple[str, int, int]] = [(m.group(0), m.start(), m.end()) for m in _TOK_RE.finditer(decl_text)]
+
+    hits: list[dict] = []
+    std_stack: list[bool] = []
+    stmt: list[tuple[str, int, int]] = []
+    pdepth = 0
+    bdepth = 0
+
+    def record_if_slop(kind_label: str, name: str, off: int) -> None:
+        if not name or name in JAVA_SLOP_NAME_ALLOWLIST:
+            return
+        if JAVA_SLOP_NAME_RE.search(name):
+            hits.append({
+                "line": _offset_to_line(starts, off),
+                "rule": "java_slop_name",
+                "detail": (
+                    f"banned Java-enterprise type name '{name}' ({kind_label}); "
+                    f"use C++20 category postfix (Mode/Config/Args/Spec/Offsets/Ops/Fn/Pin) or bare noun"
+                ),
+            })
+
+    for tok in tokens:
+        tk = tok[0]
+        if tk == "(":
+            pdepth += 1
+            stmt.append(tok)
+            continue
+        if tk == ")":
+            pdepth = max(0, pdepth - 1)
+            stmt.append(tok)
+            continue
+        if tk == "[":
+            bdepth += 1
+            stmt.append(tok)
+            continue
+        if tk == "]":
+            bdepth = max(0, bdepth - 1)
+            stmt.append(tok)
+            continue
+
+        if pdepth == 0 and bdepth == 0:
+            if tk == ":" and len(stmt) == 1 and stmt[0][0] in ("public", "protected", "private"):
+                stmt.clear()
+                continue
+
+            in_std = std_stack[-1] if std_stack else False
+
+            if tk == ";":
+                if stmt and not in_std:
+                    clean, _ = _strip_stmt_attributes(stmt)
+                    no_tpl = _strip_leading_templates(clean)
+                    if (
+                        len(no_tpl) >= 3
+                        and no_tpl[0][0] == "using"
+                        and _is_ident(no_tpl[1][0])
+                        and no_tpl[2][0] == "="
+                    ):
+                        record_if_slop("using", no_tpl[1][0], no_tpl[1][1])
+                stmt.clear()
+                continue
+
+            if tk == "}":
+                stmt.clear()
+                if std_stack:
+                    std_stack.pop()
+                continue
+
+            if tk == "{":
+                brace_kind, brace_name = _classify_open_brace(stmt)
+                if brace_kind == "namespace":
+                    is_std = in_std or brace_name == "std" or brace_name.startswith("std::")
+                    std_stack.append(is_std)
+                else:
+                    std_stack.append(in_std)
+                    if not in_std and brace_kind in ("type", "enum") and brace_name:
+                        name_off = stmt[0][1]
+                        for st_tk, st_off, _ in stmt:
+                            if st_tk == ":":
+                                break
+                            if st_tk == brace_name:
+                                name_off = st_off
+                        record_if_slop(brace_kind, brace_name, name_off)
+                stmt.clear()
+                continue
+
+        stmt.append(tok)
+
+    return hits
+
+
 def _git_added_src_lines(
     root: Path,
     resolved_base: str,
     pfx: str,
     head_ref: str | None = None,
-) -> tuple[dict[str, set[int]], set[str]]:
+) -> tuple[dict[str, set[int]], set[str], dict[str, str]]:
     src_prefix = f"{pfx}src"
     diff_cmd = ["git", "-C", str(root), "diff", "-M", "-U0", "--no-color", "--diff-filter=AMCR", resolved_base]
     if head_ref is not None:
@@ -1619,17 +1935,22 @@ def _git_added_src_lines(
 
     added: dict[str, set[int]] = collections.defaultdict(set)
     new_files: set[str] = set()
+    old_paths: dict[str, str] = {}
     cur_file: str | None = None
     saw_dev_null = False
+    prev_old_file: str | None = None
     for line in proc.stdout.splitlines():
         if line.startswith("--- "):
             saw_dev_null = line == "--- /dev/null"
+            prev_old_file = line[6:].strip() if line.startswith("--- a/") else None
         elif line.startswith("+++ b/"):
             rel = line[6:].strip()
             if Path(rel).suffix in CPP_EXTS and "/third_party/" not in f"/{rel}":
                 cur_file = rel
                 if saw_dev_null:
                     new_files.add(rel)
+                elif prev_old_file is not None and prev_old_file != rel:
+                    old_paths[rel] = prev_old_file
             else:
                 cur_file = None
         elif cur_file is not None and line.startswith("@@ "):
@@ -1660,7 +1981,7 @@ def _git_added_src_lines(
                         added[rel].update(range(1, nlines + 1))
                         new_files.add(rel)
 
-    return dict(added), new_files
+    return dict(added), new_files, old_paths
 
 
 def _git_file_at_ref(root: Path, ref: str, rel: str) -> str | None:
@@ -1684,7 +2005,7 @@ def find_dead_wiring(
     head_ref: str | None = None,
 ) -> list[dict]:
     resolved_base = _resolve_git_base(root, base_ref)
-    added_by_file, new_files = _git_added_src_lines(root, resolved_base, pfx, head_ref=head_ref)
+    added_by_file, new_files, old_paths = _git_added_src_lines(root, resolved_base, pfx, head_ref=head_ref)
     if not added_by_file:
         return []
 
@@ -1708,17 +2029,27 @@ def find_dead_wiring(
         if not cur_decls:
             continue
         base_keys: set[tuple[str, str]] = set()
+        renamed_owner_members: set[tuple[str, str]] = set()
         if rel not in new_files:
-            base_text = _git_file_at_ref(root, resolved_base, rel)
+            base_rel = old_paths.get(rel, rel)
+            base_text = _git_file_at_ref(root, resolved_base, base_rel)
             if base_text is not None:
-                base_decls, _ = _extract_cpp_declarations(rel, base_text)
+                base_decls, _ = _extract_cpp_declarations(base_rel, base_text)
                 base_keys = {(d.kind, d.qualified_name) for d in base_decls}
+                cur_owners = {d.owner_type for d in cur_decls if d.owner_type}
+                renamed_owner_members = {
+                    (d.kind, d.name)
+                    for d in base_decls
+                    if d.owner_type and d.owner_type not in cur_owners
+                }
         for d in cur_decls:
             if d.exempt_reason is not None:
                 continue
             if d.line not in added_lines:
                 continue
             if (d.kind, d.qualified_name) in base_keys:
+                continue
+            if d.owner_type and (d.kind, d.name) in renamed_owner_members:
                 continue
             candidates.append(d)
 
@@ -1911,6 +2242,7 @@ def scan_repo(
                 four_space_files += 1
             hits = scan_cpp_file(rel, text, lines, sl, helper_defs, block_hashes, lut_hashes, body_hashes)
             hits.extend(check_src_guardrails(rel, len(lines), pfx, check_stale_allowlists=check_stale))
+            hits.extend(check_java_slop_names(rel, text, pfx))
         else:
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):

@@ -85,12 +85,14 @@ SocketHandle listen_tcp(std::string_view host, int port, int backlog, int& bound
 SocketHandle accept_nonblock(SocketHandle listen_fd);
 int64_t recv_nonblock(SocketHandle fd, std::span<std::byte> dst, bool& would_block);
 int64_t send_nonblock(SocketHandle fd, std::span<const std::byte> src, bool& would_block);
+void shutdown_socket_write(SocketHandle fd) noexcept;
 void close_socket(SocketHandle fd) noexcept;
 void set_tcp_options(SocketHandle fd, int keepalive_idle_s = 10, int keepalive_interval_s = 3,
                      int keepalive_probes = 3, int user_timeout_ms = 15000) noexcept;
 std::optional<ResolvedAddr> parse_ip_literal(std::string_view text) noexcept;
 std::vector<ResolvedAddr> resolve_host(std::string_view host, uint16_t port);
 bool wait_socket(SocketHandle fd, bool want_read, bool want_write, int timeout_ms) noexcept;
+bool socket_peer_reset(SocketHandle fd) noexcept;
 SocketHandle connect_tcp_ip(std::string_view ip_literal, uint16_t port, int timeout_ms);
 int recommended_reactor_shards() noexcept;
 std::string format_http_host_port(std::string_view host, int port);
@@ -225,6 +227,7 @@ class MappedFile {
     bool prefers_cached_read() const noexcept;
     bool prefers_cached_read_cold() const noexcept;
     std::size_t direct_align_bytes() const noexcept;
+    bool release_buffered_mapping() noexcept;
     void read_direct(std::size_t aligned_offset_bytes, void* aligned_dst,
                      std::size_t aligned_bytes) const;
     void read_direct_batch(std::span<const DirectReadOp> ops) const;
@@ -344,7 +347,7 @@ class DirLock {
     static std::optional<DirLock> acquire(const std::filesystem::path& dir, bool blocking);
 };
 
-void* open_library(std::initializer_list<const char*> names) noexcept;
+void* open_library(std::initializer_list<const char*> names, bool system_only = false) noexcept;
 void* library_symbol(void* lib, const char* symbol) noexcept;
 void* open_cuda_driver_library() noexcept;
 void* load_nvml_library() noexcept;

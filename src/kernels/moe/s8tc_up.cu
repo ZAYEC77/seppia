@@ -657,10 +657,11 @@ moe_up_s8tc_persistent_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __re
                 if constexpr (k_emit_q8) {
                     (void)out_bf16;
                     const float amax = warp_reduce_max(fabsf(v));
-                    const float d = amax * (1.0f / 127.0f);
-                    const float inv_d = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
-                    const int q =
-                        (amax >= 1e-30f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
+                    float d = 0.0f;
+                    float inv_d = 0.0f;
+                    const bool valid = valid_quant_amax(amax);
+                    quant_scale_pair(amax, 127.0f, d, inv_d);
+                    const int q = valid ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
                     const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
                     const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
                     const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
@@ -813,9 +814,11 @@ moe_up_shared_s8tc_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __restri
         if (wid < m) {
             const float v = s_g[0][wid][lane];
             const float amax = warp_reduce_max(fabsf(v));
-            const float d = amax * (1.0f / 127.0f);
-            const float inv_d = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
-            const int q = (amax >= 1e-30f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
+            float d = 0.0f;
+            float inv_d = 0.0f;
+            const bool valid = valid_quant_amax(amax);
+            quant_scale_pair(amax, 127.0f, d, inv_d);
+            const int q = valid ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
             const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
             const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
             const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
@@ -966,9 +969,11 @@ moe_up_shared_s8tc_kernel(S8tcWorklist* __restrict__ wl, const int32_t* __restri
             }
             const float v = round_bf16(swiglu_act<k_softcap>(g_val, u_val, swiglu_limit));
             const float amax = warp_reduce_max(fabsf(v));
-            const float d = amax * (1.0f / 127.0f);
-            const float inv_d = (amax >= 1e-30f) ? (127.0f / amax) : 0.0f;
-            const int q = (amax >= 1e-30f) ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
+            float d = 0.0f;
+            float inv_d = 0.0f;
+            const bool valid = valid_quant_amax(amax);
+            quant_scale_pair(amax, 127.0f, d, inv_d);
+            const int q = valid ? max(-127, min(127, __float2int_rn(v * inv_d))) : 0;
             const uint32_t b0 = static_cast<uint32_t>(q) & 0xFFu;
             const uint32_t b1 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
             const uint32_t b2 = __shfl_xor_sync(0xFFFFFFFFu, b0, 2);
@@ -1125,7 +1130,7 @@ void launch_up_s8tc_fmt(const uint16_t* x_bf16, int m, const int32_t* idx, const
 namespace detail {
 
 void up_s8tc_fused_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const int32_t* idx, int m,
-                           const Expert& expert, const LaunchPolicy& policy, const Shape& shape,
+                           const Expert& expert, const LaunchConfig& policy, const Shape& shape,
                            const float2* delta_gu, const uint32_t* x_qs, const float2* x_ds,
                            bool has_x_q8, cudaStream_t stream) {
     const auto* w13 = static_cast<const uint8_t*>(expert.w13);
@@ -1189,7 +1194,7 @@ void launch_up_shared_fmt(dim3 grid, cudaStream_t stream, bool pdl, bool split, 
 
 void up_s8tc_shared_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const int32_t* idx, int m,
                             const Expert& expert, const SharedExpert& shared,
-                            const LaunchPolicy& policy, const Shape& shape, const float2* delta_gu,
+                            const LaunchConfig& policy, const Shape& shape, const float2* delta_gu,
                             const uint32_t* x_qs, const float2* x_ds, bool has_x_q8,
                             cudaStream_t stream) {
     if (!has_x_q8) {
@@ -1221,7 +1226,7 @@ void up_s8tc_shared_emit_q8(const S8tcScratch& s, const uint16_t* x_bf16, const 
 }
 
 void up_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-             uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+             uint16_t* out_bf16, const LaunchConfig& policy, cudaStream_t stream,
              const Shape& shape, const float2* delta_gu, const Workspace* ws) {
     SEPPIA_CHECK(
         supports_moe_s8tc_gate_up(expert.w13_format, expert.gate_up, shape.inter, shape.hidden),

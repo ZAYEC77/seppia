@@ -56,7 +56,7 @@ __device__ __forceinline__ uint32_t mxfp4_pack_hi(uint32_t a, uint32_t b) {
 
 __device__ __forceinline__ void load_mxfp4_block_words(const uint8_t* blk, const uint8_t* row_end,
                                                        uint32_t (&w4)[4], float& scale) {
-    scale = seppia::ue8m0_to_f32(ld_ro_weight_u8(blk));
+    scale = ue8m0_scale_f32(ld_ro_weight_u8(blk), 0xFCu);
     const uint4 q = mxfp4_load_qs_u4_safe(blk + 1, row_end);
     w4[0] = mxfp4_pack_lo(q.x, q.y);
     w4[1] = mxfp4_pack_lo(q.z, q.w);
@@ -74,7 +74,7 @@ __device__ __forceinline__ void st_gpu_relaxed_u32(uint32_t* ptr, uint32_t val) 
 
 __device__ __forceinline__ void load_mxfp4_block_smem(const uint8_t* blk, uint32_t (&w4)[4],
                                                       float& scale) {
-    scale = seppia::ue8m0_to_f32(blk[0]);
+    scale = ue8m0_scale_f32(blk[0], 0xFCu);
     const std::uintptr_t ua = reinterpret_cast<std::uintptr_t>(blk + 1);
     const unsigned rem = static_cast<unsigned>(ua & 3u);
     const auto* const a = reinterpret_cast<const uint32_t*>(ua & ~std::uintptr_t{3});
@@ -796,7 +796,7 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
 
 template <UpActMode ActMode, int Lanes>
 void launch_mxfp4_up_lanes(const uint16_t* x_bf16, int m, const int32_t* idx,
-                           const uint8_t* w_ptr, uint16_t* out_bf16, const LaunchPolicy& policy,
+                           const uint8_t* w_ptr, uint16_t* out_bf16, const LaunchConfig& policy,
                            cudaStream_t stream, const Shape& shape) {
     constexpr int k_rpc = 256 / Lanes;
     const dim3 grid(static_cast<unsigned>(math::ceil_div(shape.inter, k_rpc)),
@@ -815,7 +815,7 @@ void launch_mxfp4_up_lanes(const uint16_t* x_bf16, int m, const int32_t* idx,
 template <int Lanes>
 void launch_mxfp4_down_lanes(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                              const uint8_t* w_ptr, float* out_f32, const Workspace& ws, int split_u,
-                             const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
+                             const LaunchConfig& policy, cudaStream_t stream, const Shape& shape) {
     const int n_tiles = down_tiles(shape.hidden);
     const dim3 block(static_cast<unsigned>(Lanes * 16));
     auto* const sp_buf = (split_u > 1) ? static_cast<float*>(ws.scratch) : nullptr;
@@ -940,8 +940,8 @@ mxfp4_down_sparse_col_m1_kernel(const uint16_t* __restrict__ act, const int32_t*
                 g0 = fmaf(ak, static_cast<float>(static_cast<int8_t>(s8)), g0);
                 g1 = fmaf(ak, static_cast<float>(static_cast<int8_t>(s8 >> 8)), g1);
             }
-            t0 = fmaf(g0, seppia::ue8m0_to_f32_half(static_cast<uint8_t>(sc2 & 0xFFu)), t0);
-            t1 = fmaf(g1, seppia::ue8m0_to_f32_half(static_cast<uint8_t>(sc2 >> 8)), t1);
+            t0 = fmaf(g0, ue8m0_scale_half_f32(static_cast<uint8_t>(sc2 & 0xFFu)), t0);
+            t1 = fmaf(g1, ue8m0_scale_half_f32(static_cast<uint8_t>(sc2 >> 8)), t1);
         }
     }
 
@@ -1104,8 +1104,8 @@ mxfp4_down_sparse_col_multi_kernel(const uint16_t* __restrict__ act, const int32
                         }
                     }
                 }
-                const float sc0 = seppia::ue8m0_to_f32_half(static_cast<uint8_t>(sc2 & 0xFFu));
-                const float sc1 = seppia::ue8m0_to_f32_half(static_cast<uint8_t>(sc2 >> 8));
+                const float sc0 = ue8m0_scale_half_f32(static_cast<uint8_t>(sc2 & 0xFFu));
+                const float sc1 = ue8m0_scale_half_f32(static_cast<uint8_t>(sc2 >> 8));
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     if (i < cnt) {
@@ -1188,7 +1188,7 @@ mxfp4_down_sparse_col_multi_kernel(const uint16_t* __restrict__ act, const int32
 
 void launch_mxfp4_down_sparse_col(const uint16_t* act_bf16, int m, const int32_t* idx,
                                   const float* wts, const uint8_t* w_ptr, float* out_f32,
-                                  const Workspace& ws, const LaunchPolicy& policy,
+                                  const Workspace& ws, const LaunchConfig& policy,
                                   cudaStream_t stream, const Shape& shape) {
     const int n_dtiles = shape.hidden / 64;
     const std::size_t row_bytes = static_cast<std::size_t>(shape.hidden) * sizeof(float);
@@ -1322,7 +1322,7 @@ bool supports_mxfp4_down_decode(const Expert& expert, int m, const Shape& shape,
 }
 
 void up_mxfp4_decode(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
-                     uint16_t* out_bf16, const LaunchPolicy& policy, cudaStream_t stream,
+                     uint16_t* out_bf16, const LaunchConfig& policy, cudaStream_t stream,
                      const Shape& shape) {
     SEPPIA_CHECK(supports_mxfp4_up_decode(expert, m, shape, nullptr),
                  "moe::up_mxfp4_decode: unsupported shape or expert");
@@ -1360,7 +1360,7 @@ void up_mxfp4_decode(const uint16_t* x_bf16, int m, const int32_t* idx, const Ex
 
 void down_mxfp4_decode(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
                        const Expert& expert, float* out_f32, const Workspace& ws,
-                       const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
+                       const LaunchConfig& policy, cudaStream_t stream, const Shape& shape) {
     SEPPIA_CHECK(supports_mxfp4_down_decode(expert, m, shape, nullptr),
                  "moe::down_mxfp4_decode: unsupported shape or expert");
     const auto* w_ptr = static_cast<const uint8_t*>(expert.w2);

@@ -554,7 +554,7 @@ std::vector<float> run_gpu_moe_ref(const GpuContext& ctx, const DualExpertSet& d
     DeviceArray<float> d_out(static_cast<std::size_t>(rows) * ds.hidden);
     d_out.zero(ctx.stream.get());
 
-    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
     if (ds.w13_fmt == Fmt::exl3 && ds.w2_fmt == Fmt::exl3) {
         const std::size_t ws_b = kmoe::exl3_v2_scratch_bytes(rows, ds.shape);
         DeviceArray<uint8_t> d_ws(ws_b);
@@ -764,7 +764,7 @@ void test_multiplane_spill_moe_lifecycle(const GpuContext& ctx) {
         scfg.device_id = 0;
         scfg.max_decode_rows = 8;
         scfg.use_vmm = true;
-        SpillMoeLayerDesc ld{};
+        SpillLayerSpec ld{};
         ld.layer = 0;
         ld.vram_slots = 3;
         ld.plane_strides = ds.strides;
@@ -813,7 +813,7 @@ void test_multiplane_spill_moe_lifecycle(const GpuContext& ctx) {
                                  ctx.stream.get(), false);
 
         if (tc.f13 != Fmt::exl3) {
-            const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+            const kmoe::LaunchConfig pol = nn::moe_policy(ctx.facts, ctx.paths);
             const auto wb = kmoe::workspace_bytes(pol, rows, 0, ds.shape);
             DeviceArray<uint8_t> d_scratch(std::max<std::size_t>(wb.scratch_bytes, 256u));
             DeviceArray<uint32_t> d_counters(
@@ -874,6 +874,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast_mode = true;
     }
+    if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_spill_parity", [&] {
         GpuContext ctx{};
         test_all29_and_heterogeneous_gpu_vs_cpu(ctx, fast_mode);

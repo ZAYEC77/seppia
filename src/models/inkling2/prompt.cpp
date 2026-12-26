@@ -6,11 +6,11 @@ const text::ChatDialect& chat_dialect() noexcept {
     static constexpr text::ChatDialect k_dialect{
         .name = "inkling2",
         .framing = text::ChatFraming::structured_header,
-        .effort_policy = text::EffortPolicy::passthrough,
+        .effort_policy = text::EffortMode::passthrough,
         .strip_generation_tags = false,
         .require_template = false,
         .add_generation_prompt = false,
-        .normalize_content_parts = false,
+        .normalize_content_parts = true,
         .trim_stream_text = false,
         .probe_token = k_message_model,
         .probe_token_alt = {},

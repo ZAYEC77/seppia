@@ -447,7 +447,7 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng, bool fast) {
     }
 
     {
-        const int trials = fast ? 16 : 12000;
+        const int trials = fast ? 512 : 12000;
         constexpr int32_t d0 = 4;
         std::vector<double> p0(k_v), p1(k_v);
         double s0 = 0.0, s1 = 0.0;
@@ -483,8 +483,8 @@ bool test_verify_accept(const GpuContext& ctx, Rng& rng, bool fast) {
         const double acc_rate = static_cast<double>(acc_cnt) / trials;
         const double acc_sd = std::sqrt(p0[d0] * (1.0 - p0[d0]) / trials);
         const HistStats hs = hist_z_stats(counts, trials, p0);
-        const bool pass = fast ? true
-                               : (std::fabs(acc_rate - p0[d0]) <= 5.0 * acc_sd + 1e-9 && hs.max_z < 5.0);
+        const bool pass =
+            (std::fabs(acc_rate - p0[d0]) <= 5.0 * acc_sd + 1e-9 && hs.max_z < 5.0);
         std::printf("%s verify_accept greedy_only point-mass T>0: acc=%.4f (want %.4f) max_z=%.2f\n",
                     pass ? "PASS" : "FAIL", acc_rate, p0[d0], hs.max_z);
         ok &= pass;
@@ -1039,7 +1039,7 @@ struct StubWideDrafter final : seppia::draft::Drafter {
 
 bool test_wide_verify_policy() {
     bool ok = true;
-    const models::WideVerifyPolicy pol{};
+    const models::WideVerifyConfig pol{};
     for (const auto& [in, want] : std::array<std::pair<int, int>, 10>{
              {{0, 0}, {14, 0}, {15, 15}, {30, 15}, {31, 31}, {62, 31}, {63, 63}, {126, 63}, {127, 127}, {200, 127}}}) {
         ok &= (pol.bucket_draft_tokens(in) == want);
@@ -1056,7 +1056,7 @@ bool test_wide_verify_policy() {
     ok &= (pol.plan(d, buf, 128, 20, 256, 0.0f, nullptr, &raw) == 15 && raw == 19);
     ok &= (pol.plan(d, buf, 128, 256, 10, 0.0f, nullptr, &raw) == 0 && raw == 9 &&
            pol.plan(d, buf, 128, 256, 10, 0.0f, nullptr) == 0);
-    models::WideVerifyPolicy greedy_only = pol;
+    models::WideVerifyConfig greedy_only = pol;
     greedy_only.allow_sampled = false;
     ok &= (greedy_only.plan(d, buf, 128, 256, 256, 0.7f, nullptr, &raw) == 0 && raw == 0);
 
@@ -1068,13 +1068,13 @@ bool test_wide_verify_policy() {
     acc = 0;
     next_tok = -1;
     ok &= (!models::match_wide_slice(hit_all, batch, 0, acc, next_tok) && acc == 4 && next_tok == 88);
-    std::printf("%s WideVerifyPolicy bucketing & bounds\n", ok ? "PASS" : "FAIL");
+    std::printf("%s WideVerifyConfig bucketing & bounds\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
 bool test_rejection_sampling_invariance(const GpuContext& ctx, Rng& rng, bool fast) {
     constexpr int k_v = 64;
-    const int k_trials = fast ? 16 : 20000;
+    const int k_trials = fast ? 1024 : 20000;
     const head::SamplingParams sp{
         .temperature = 0.85f, .top_k = 32, .top_p = 0.92f, .softcap = 0.0f, .min_p = 0.02f};
     std::vector<float> tgt_logits(2 * k_v);
@@ -1143,7 +1143,7 @@ bool test_rejection_sampling_invariance(const GpuContext& ctx, Rng& rng, bool fa
         const double chi2_lim = df + 4.0 * std::sqrt(2.0 * df);
         const double tv_lim = 0.5 * std::sqrt(static_cast<double>(support_bins) / k_trials) +
                               2.0 / std::sqrt(static_cast<double>(k_trials));
-        const bool pass = fast ? true : (chi2 <= chi2_lim && l1_tv <= tv_lim);
+        const bool pass = (chi2 <= chi2_lim && l1_tv <= tv_lim);
         std::printf("%s rejection_sampling[%s] (N=%d V=%d supp=%d): TV=%.4f<=%.4f chi2=%.1f<=%.1f (df=%d)\n",
                     pass ? "PASS" : "FAIL", label, k_trials, k_v, support_bins, l1_tv, tv_lim, chi2, chi2_lim, df);
         ok &= pass;

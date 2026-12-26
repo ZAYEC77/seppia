@@ -1,3 +1,4 @@
+#include "l0_q8.h"
 #include "l0_quant_helpers.h"
 
 #include "core/arena.h"
@@ -363,7 +364,8 @@ void test_tail_safe_and_edge_cases(Rng& rng, const gpu::Facts& facts, const gpu:
         cuda::sync_download(stream);
         const auto got = from_bf16(download_vec<uint16_t>(dq_dev.get(), 64));
         SEPPIA_TEST_CHECK(std::isfinite(got[0]));
-        SEPPIA_TEST_CHECK(std::isnan(got[32]));
+        SEPPIA_TEST_CHECK(std::isfinite(got[32]));
+        SEPPIA_TEST_EQ(got[32], 0.0f);
     }
 }
 
@@ -530,7 +532,7 @@ void test_block_gemm_120a_nvfp4(const gpu::Facts& facts, const gpu::Paths& paths
 void test_moe_quant_matrix(Rng& rng, const gpu::Facts& facts, const gpu::Paths& paths,
                            Stream stream, bool fast) {
     using EF = weights::ExpertFormat;
-    const kernels::moe::LaunchPolicy pol = nn::moe_policy(facts, paths);
+    const kernels::moe::LaunchConfig pol = nn::moe_policy(facts, paths);
     const int E = 4;
     const int H = 256;
     const int I = 256;
@@ -1542,6 +1544,7 @@ int main(int argc, char** argv) {
     }
     return seppia::test::run("kernels_quant_matrix", [fast] {
         GpuContext gpu;
+        TestQ8Workspace q8_ws(gpu.stream.get());
         const gpu::Facts& facts = gpu.facts;
         const gpu::Paths& paths = gpu.paths;
         Stream stream = gpu.stream.get();

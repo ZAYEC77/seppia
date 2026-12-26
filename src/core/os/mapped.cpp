@@ -52,8 +52,6 @@ struct MappedFile::DirectState {
     std::once_flag cached_open_once;
     void* direct_handle = nullptr;
     void* cached_handle = nullptr;
-    std::once_flag cache_once;
-    bool warm_cached = false;
 #else
     int direct_fd = -1;
 #ifdef __linux__
@@ -263,7 +261,7 @@ void MappedFile::advise_dontneed_range(const std::byte* ptr, std::size_t bytes) 
         advise_dontneed();
         return;
     }
-    if (ptr < data_ || ptr >= data_ + size_) return;
+    if (data_ == nullptr || ptr < data_ || ptr >= data_ + size_) return;
     advise_dontneed(static_cast<std::size_t>(ptr - data_), bytes);
 }
 
@@ -312,35 +310,59 @@ std::optional<std::size_t> MappedFile::offset_of(const void* ptr,
 bool MappedFile::is_cached(std::size_t offset_bytes, std::size_t bytes) const noexcept {
     if (!data_ || size_ == 0 || offset_bytes >= size_) return false;
 #ifdef _WIN32
-    (void)offset_bytes;
-    (void)bytes;
-    if (!direct_) return false;
-    if (size_ < k_cached_probe_min_bytes) return true;
-    std::call_once(direct_->cache_once, [&] {
-        try {
-            const std::size_t probe_off = size_ / 2;
-            const std::size_t probe_bytes =
-                std::min<std::size_t>(std::size_t{1} << 20, size_ - probe_off);
-            std::vector<std::byte> scratch(probe_bytes);
-            const auto t0 = std::chrono::steady_clock::now();
-            std::memcpy(scratch.data(), data_ + probe_off, probe_bytes);
-            volatile std::uint64_t sink = 0;
-            std::uint64_t acc = 0;
-            for (std::size_t i = 0; i < probe_bytes; i += 4096) {
-                acc ^= static_cast<std::uint64_t>(scratch[i]);
-            }
-            sink = acc;
-            (void)sink;
-            const auto elapsed_ns = static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - t0)
-                    .count());
-            direct_->warm_cached = elapsed_ns * (std::size_t{1} << 20) < 250000ULL * probe_bytes;
-        } catch (...) {
-            direct_->warm_cached = false;
+    const std::size_t len =
+        (bytes == 0 || bytes > size_ - offset_bytes) ? (size_ - offset_bytes) : bytes;
+    const std::size_t pg = page_size_bytes();
+    const std::size_t first_pg = offset_bytes / pg;
+    const std::size_t last_pg = (offset_bytes + len - 1) / pg;
+    const std::size_t total_pgs = last_pg - first_pg + 1;
+    constexpr std::size_t k_samples = 16;
+    const std::size_t sample_count = std::min(total_pgs, k_samples);
+
+    struct WinWsExInfo {
+        PVOID virtual_address;
+        ULONG_PTR flags;
+    };
+    using QueryWsExFn = BOOL(WINAPI*)(HANDLE, PVOID, DWORD);
+    static const QueryWsExFn query_ws_ex = []() noexcept -> QueryWsExFn {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return k32 ? reinterpret_cast<QueryWsExFn>(GetProcAddress(k32, "K32QueryWorkingSetEx"))
+                   : nullptr;
+    }();
+    if (query_ws_ex != nullptr) {
+        WinWsExInfo entries[k_samples]{};
+        for (std::size_t i = 0; i < sample_count; ++i) {
+            const std::size_t p =
+                sample_count == 1
+                    ? first_pg
+                    : (first_pg + (i * (total_pgs - 1)) / (sample_count - 1));
+            entries[i].virtual_address = const_cast<std::byte*>(data_ + p * pg);
         }
-    });
-    return direct_->warm_cached;
+        if (query_ws_ex(GetCurrentProcess(), entries,
+                        static_cast<DWORD>(sample_count * sizeof(WinWsExInfo))) != 0) {
+            std::size_t resident = 0;
+            for (std::size_t i = 0; i < sample_count; ++i) {
+                resident += static_cast<std::size_t>(entries[i].flags & ULONG_PTR{1});
+            }
+            if (resident * 2 >= sample_count) return true;
+        }
+    }
+    if (len < k_cached_probe_min_bytes) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    volatile std::uint8_t sink = 0;
+    std::uint8_t acc = 0;
+    for (std::size_t i = 0; i < sample_count; ++i) {
+        const std::size_t p =
+            sample_count == 1 ? first_pg : (first_pg + (i * (total_pgs - 1)) / (sample_count - 1));
+        const std::size_t byte_off = std::min(p * pg, size_ - 1);
+        acc ^= std::to_integer<std::uint8_t>(data_[byte_off]);
+    }
+    sink = acc;
+    (void)sink;
+    const auto elapsed_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
+            .count());
+    return elapsed_ns < 20000ULL * sample_count;
 #elif defined(__linux__)
     const std::size_t len =
         (bytes == 0 || bytes > size_ - offset_bytes) ? (size_ - offset_bytes) : bytes;
@@ -393,7 +415,10 @@ std::size_t MappedFile::direct_align_bytes() const noexcept {
             direct_->align_bytes.store(align, std::memory_order_release);
         }
 #elif defined(O_DIRECT)
-        const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        int fd = -1;
+        do {
+            fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        } while (fd < 0 && errno == EINTR);
         if (fd >= 0) {
             if (direct_->matches_inode(fd)) {
                 direct_->direct_fd = fd;
@@ -408,17 +433,55 @@ std::size_t MappedFile::direct_align_bytes() const noexcept {
     return direct_->align_bytes.load(std::memory_order_acquire);
 }
 
+bool MappedFile::release_buffered_mapping() noexcept {
+    if (direct_align_bytes() == 0) return false;
+#ifdef _WIN32
+    if (data_ != nullptr) {
+        (void)UnmapViewOfFile(data_);
+        data_ = nullptr;
+    }
+    if (map_handle_ != nullptr) {
+        (void)CloseHandle(static_cast<HANDLE>(map_handle_));
+        map_handle_ = nullptr;
+    }
+    if (file_handle_ != nullptr) {
+        (void)CloseHandle(static_cast<HANDLE>(file_handle_));
+        file_handle_ = nullptr;
+    }
+    if (direct_ && direct_->cached_handle && direct_->cached_handle != INVALID_HANDLE_VALUE) {
+        (void)CloseHandle(static_cast<HANDLE>(direct_->cached_handle));
+        direct_->cached_handle = nullptr;
+    }
+#else
+    if (data_ != nullptr) {
+        ::munmap(const_cast<std::byte*>(data_), size_);
+        data_ = nullptr;
+    }
+#ifdef __linux__
+    if (direct_) {
+        const int cfd = direct_->cached_fd.exchange(-1, std::memory_order_acq_rel);
+        if (cfd >= 0) ::close(cfd);
+    }
+#endif
+#endif
+    return true;
+}
+
 void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst,
                              std::size_t aligned_bytes) const {
     if (aligned_bytes == 0) return;
     if (!aligned_dst) throw std::invalid_argument("MappedFile::read_direct: null dst");
-    if (!data_ || size_ == 0 || aligned_offset_bytes >= size_) {
+    if (size_ == 0 || aligned_offset_bytes >= size_) {
         throw std::out_of_range("MappedFile::read_direct: offset past end");
     }
 
     const std::size_t expected = std::min(aligned_bytes, size_ - aligned_offset_bytes);
     auto fallback_copy = [&](std::size_t done) {
         if (done < expected) {
+            if (!data_) {
+                throw std::runtime_error(path_utf8(path_) +
+                                         ": direct read fallback unavailable after buffered mapping release");
+            }
             copy_stream(static_cast<std::byte*>(aligned_dst) + done,
                         data_ + aligned_offset_bytes + done, expected - done);
         }
@@ -486,7 +549,7 @@ void MappedFile::read_direct_batch(std::span<const DirectReadOp> ops) const {
     for (const DirectReadOp& op : ops) {
         if (op.aligned_bytes == 0) continue;
         if (!op.aligned_dst) throw std::invalid_argument("MappedFile::read_direct_batch: null dst");
-        if (!data_ || size_ == 0 || op.aligned_offset_bytes >= size_) {
+        if (size_ == 0 || op.aligned_offset_bytes >= size_) {
             throw std::out_of_range("MappedFile::read_direct_batch: offset past end");
         }
     }
@@ -593,7 +656,10 @@ void MappedFile::read_cached(std::size_t offset_bytes, void* dst, std::size_t by
 #elif defined(__linux__)
     if (direct_ && !path_.empty()) {
         std::call_once(direct_->cached_open_once, [&] {
-            const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+            int fd = -1;
+            do {
+                fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+            } while (fd < 0 && errno == EINTR);
             if (fd >= 0) {
                 if (direct_->matches_inode(fd)) {
                     (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);

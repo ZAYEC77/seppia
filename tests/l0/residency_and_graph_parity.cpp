@@ -1,4 +1,5 @@
 #include "l0_common.h"
+#include "l0_q8.h"
 
 #include "core/arena.h"
 #include "core/capacity.h"
@@ -148,7 +149,10 @@ void verify_graph_admission(const GpuContext& ctx) {
     } catch (const Exhausted& error) {
         SEPPIA_TEST_EQ(error.resource.kind, ResourceKind::graph_keys);
     }
-    SEPPIA_TEST_THROWS(model::capture_or_replay(cache, 4, stream, unexpected), Exhausted);
+    const auto full = model::capture_or_replay(cache, 4, stream, unexpected);
+    SEPPIA_TEST_EQ(full.status, GraphReplay::fallback);
+    SEPPIA_TEST_CHECK(full.error != nullptr &&
+                      std::string_view(full.error) == "graph_cache_full");
     SEPPIA_TEST_EQ(cache.entries.size(), 2u);
     {
         cuda::DeviceBuffer retained(256);
@@ -183,14 +187,14 @@ void verify_graph_admission(const GpuContext& ctx) {
     result = model::prepare_graph(cache, 4, stream, unexpected);
     SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
     check_marker(25);
-    cache.bind_experts(true);
+    cache.bind_experts(true, stream);
     SEPPIA_TEST_CHECK(!cache.contains(4));
     SEPPIA_TEST_EQ(cache.entries.size(), 0u);
     result = model::prepare_graph(cache, 4, stream, [&] { emit(26); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
     check_marker(26);
     SEPPIA_TEST_EQ(cache.entries.size(), 1u);
-    cache.bind_experts(false);
+    cache.bind_experts(false, stream);
     SEPPIA_TEST_EQ(cache.entries.size(), 0u);
     result = model::capture_or_replay(cache, 4, stream, [&] { emit(24); });
     SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
@@ -480,7 +484,7 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx) {
     SEPPIA_TEST_NEAR(rms_ratio(post_y, eager_m4), 1.0, 1e-12);
 
     store->clear();
-    cache.clear();
+    cache.clear(ctx.stream.get());
 }
 
 }  // namespace
@@ -489,6 +493,7 @@ int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("residency_and_graph_parity", [] {
         GpuContext ctx;
+        TestQ8Workspace q8_ws(ctx.stream.get());
         // Warm CUDA context + cuBLASLt singleton handles before capturing steady-state VramScope baseline.
         verify_graph_and_park_restore_parity(ctx);
         ctx.sync();

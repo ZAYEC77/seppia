@@ -140,9 +140,14 @@ void test_env_parsing() {
     test::ScopedEnv e_graphs("SEPPIA_CUDA_GRAPHS", "0");
     test::ScopedEnv e_cb("SEPPIA_DFLASH2_HOST_CODEBOOKS", nullptr);
     test::ScopedEnv e_suf("SEPPIA_DFLASH2_SUFFIX", nullptr);
+    test::ScopedEnv e_pool("SEPPIA_KV_POOL_TOKENS", "65536");
+    test::ScopedEnv e_pool_floor("SEPPIA_KV_POOL_FLOOR_TOKENS", "4096");
 
     const Options opt = options_from_env();
     SEPPIA_TEST_EQ(opt.checkpoint_slots.value_or(-1), 3);
+    SEPPIA_TEST_CHECK(opt.kv_pool_tokens.has_value());
+    SEPPIA_TEST_EQ(*opt.kv_pool_tokens, 65536);
+    SEPPIA_TEST_EQ(opt.kv_pool_floor_tokens, 4096);
     SEPPIA_TEST_EQ(opt.model_path.string(), std::string("/tmp/inkling-test"));
     SEPPIA_TEST_CHECK(opt.vision_path == std::filesystem::path("/tmp/mmproj.gguf"));
     SEPPIA_TEST_EQ(opt.device_index, 1);
@@ -2992,10 +2997,21 @@ void test_drafter_candidate_boundaries() {
         SEPPIA_TEST_CHECK(!selected.plan.spec_plan->is_auto);
     }
     {
+        Options forced = opts;
+        forced.drafter.host_codebooks = false;
+        std::size_t lo = 1;
+        std::size_t hi = test_fixtures::k_gib;
+        while (lo < hi) {
+            const std::size_t mid = lo + (hi - lo) / 2;
+            PlanHardware probe_hw = hw;
+            probe_hw.host.has_pin_limit_override = true;
+            probe_hw.host.pin_limit_bytes = mid;
+            if (plan_model_memory(forced, detected, probe_hw).plan.is_feasible) hi = mid;
+            else lo = mid + 1;
+        }
         PlanHardware tight = hw;
         tight.host.has_pin_limit_override = true;
-        tight.host.pin_limit_bytes = 1;
-        Options forced = opts;
+        tight.host.pin_limit_bytes = lo;
         forced.drafter.host_codebooks = true;
         const auto rejected = plan_model_memory(forced, detected, tight);
         SEPPIA_TEST_CHECK(!rejected.plan.is_feasible && !rejected.drafter_dropped_for_vram);

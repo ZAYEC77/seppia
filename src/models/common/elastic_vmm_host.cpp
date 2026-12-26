@@ -2,10 +2,10 @@
 
 #include "core/admission.h"
 #include "core/checked.h"
-
 #include "seppia/vram.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <limits>
 #include <numeric>
@@ -18,7 +18,8 @@ template <class Plane>
 std::size_t mapped_target_bytes(const Plane& plane, std::size_t count, std::size_t stride) {
     if (stride == 0) return plane.mapped_bytes;
     const std::size_t bytes = std::max(checked::mul(count, stride), plane.used_bytes);
-    const std::size_t target = checked::round_up(bytes, plane.is_fallback ? 1 : plane.granularity_bytes);
+    const std::size_t target =
+        checked::round_up(bytes, plane.is_fallback ? 1 : plane.granularity_bytes);
     if (target > plane.reserved_bytes) throw std::length_error("VMM: plane exceeds reservation");
     if (target >= plane.mapped_bytes || plane.chunks.empty()) return target;
     std::size_t retained = plane.mapped_bytes;
@@ -29,7 +30,55 @@ std::size_t mapped_target_bytes(const Plane& plane, std::size_t count, std::size
     return retained;
 }
 
+std::vector<cuda::VmmTarget> build_kv_only_shrink_targets(
+    int target_pages, std::span<const KvPlaneSpec> kv_planes,
+    std::span<const MoePlaneSpec> moe_planes) {
+    std::vector<cuda::VmmTarget> targets;
+    targets.reserve(kv_planes.size() + moe_planes.size());
+    for (const auto& plane : kv_planes) {
+        const std::size_t bytes = kv_plane_target_bytes(plane, target_pages);
+        targets.push_back(cuda::VmmTarget::for_plane(plane, bytes));
+    }
+    for (const auto& plane : moe_planes) {
+        targets.push_back(cuda::VmmTarget::for_plane(plane, plane.mapped_bytes));
+    }
+    return targets;
+}
+
+std::vector<std::size_t> collect_unborrowed_pool_indices(
+    std::size_t pool_count, std::span<const cuda::VmmTarget> targets) {
+    std::vector<uint8_t> borrowed(pool_count, 0);
+    for (const auto& target : targets) {
+        for (const std::size_t idx : target.borrowed) {
+            if (idx < pool_count) borrowed[idx] = 1;
+        }
+    }
+    std::vector<std::size_t> drop;
+    for (std::size_t i = 0; i < pool_count; ++i) {
+        if (!borrowed[i]) drop.push_back(i);
+    }
+    return drop;
+}
+
 }  // namespace
+
+ElasticFillCeilings compute_elastic_fill_ceilings(std::size_t vram_floor_bytes,
+                                                  std::size_t budget_cap_bytes,
+                                                  std::size_t cur_free_bytes,
+                                                  std::size_t cur_owned_bytes,
+                                                  std::size_t headroom_bytes) noexcept {
+    ElasticFillCeilings out{};
+    const std::size_t desired_floor = vram::sat_add(vram_floor_bytes, headroom_bytes);
+    out.floor_bytes =
+        cur_free_bytes > vram_floor_bytes ? std::min(cur_free_bytes, desired_floor) : vram_floor_bytes;
+    if (budget_cap_bytes > 0) {
+        const std::size_t desired_cap = vram::sat_sub(budget_cap_bytes, headroom_bytes);
+        out.cap_bytes = cur_owned_bytes < budget_cap_bytes
+                            ? std::max(cur_owned_bytes, desired_cap)
+                            : budget_cap_bytes;
+    }
+    return out;
+}
 
 std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages) {
     if (pages < 0) throw std::invalid_argument("VMM: negative page count");
@@ -42,8 +91,8 @@ std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots) {
         throw std::invalid_argument("VMM: negative slot count");
     }
     const int capped = plane.max_slots > 0 ? std::min(slots, plane.max_slots) : slots;
-    const auto count = static_cast<std::size_t>(capped) +
-                       static_cast<std::size_t>(plane.fetch_scratch_slots);
+    const auto count =
+        static_cast<std::size_t>(capped) + static_cast<std::size_t>(plane.fetch_scratch_slots);
     return mapped_target_bytes(plane, count, plane.stride_bytes);
 }
 
@@ -77,6 +126,48 @@ std::vector<int> fit_cache_prefix(const gpu::Snapshot& snapshot, int device,
     return schedule.prefix(static_cast<std::size_t>(*best));
 }
 
+MoeBorrowPlan plan_moe_borrow_counts(std::span<const gpu::CacheLayer> layers,
+                                     std::span<const int> live,
+                                     std::span<const MoePlaneSpec> planes,
+                                     std::size_t need_bytes) {
+    MoeBorrowPlan out{};
+    out.counts.assign(live.begin(), live.end());
+    if (need_bytes == 0 || layers.empty() || planes.empty()) return out;
+    if (layers.size() != live.size()) throw std::logic_error("incomplete cache counts");
+
+    std::size_t live_prefix = 0;
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        if (live[i] < layers[i].floor_slots || live[i] > layers[i].max_slots) {
+            throw std::logic_error("cache occupancy outside admitted bounds");
+        }
+        live_prefix = checked::add(live_prefix, live[i] - layers[i].floor_slots);
+    }
+    if (live_prefix == 0) return out;
+
+    const gpu::CacheSchedule schedule(layers);
+    const auto freed_for_counts = [&](std::span<const int> counts) {
+        std::size_t freed = 0;
+        for (const auto& plane : planes) {
+            if (plane.is_fallback) continue;
+            const std::size_t target = moe_plane_target_bytes(plane, counts[plane.layer_index]);
+            if (target < plane.mapped_bytes) {
+                freed = checked::add(freed, plane.mapped_bytes - target);
+            }
+        }
+        return freed;
+    };
+
+    const gpu::Interval range{0, checked::narrow<int>(live_prefix), true};
+    const auto best = gpu::largest_fitting(std::span(&range, 1), [&](int prefix) {
+        const auto counts = schedule.prefix(static_cast<std::size_t>(prefix));
+        return freed_for_counts(counts) >= need_bytes;
+    });
+    const std::size_t chosen = best ? static_cast<std::size_t>(*best) : std::size_t{0};
+    out.counts = schedule.prefix(chosen);
+    out.freed_bytes = freed_for_counts(out.counts);
+    return out;
+}
+
 ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
                                   std::span<const KvPlaneSpec> kv_planes,
                                   std::span<const MoePlaneSpec> moe_planes) {
@@ -100,13 +191,14 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
     if (pages == cur && !degraded) return out;
     out.is_noop = false;
     std::vector<std::size_t> kv_targets;
+    kv_targets.reserve(kv_planes.size());
     for (const auto& plane : kv_planes) {
         const auto target = kv_plane_target_bytes(plane, pages);
         kv_targets.push_back(target);
         if (!plane.is_fallback) {
             const auto prior = plane.mapped_bytes;
-            out.kv_delta_bytes = checked::add(out.kv_delta_bytes,
-                                             target > prior ? target - prior : prior - target);
+            out.kv_delta_bytes = checked::add(
+                out.kv_delta_bytes, target > prior ? target - prior : prior - target);
         }
     }
 
@@ -120,11 +212,17 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
         if (!chunk.bytes || chunk.device < 0) throw std::logic_error("invalid cached handle");
         if (chunk.device == in.device) inspect(chunk.bytes);
     }
-    for (const auto& plane : kv_planes) {
+    for (std::size_t i = 0; i < kv_planes.size(); ++i) {
+        const auto& plane = kv_planes[i];
         if (plane.is_fallback) continue;
         inspect(plane.granularity_bytes);
         if (in.shrink) {
-            for (auto bytes : plane.chunks) inspect(bytes);
+            auto tail = plane.mapped_bytes;
+            const auto target = kv_targets[i];
+            for (auto it = plane.chunks.rbegin(); it != plane.chunks.rend() && tail > target; ++it) {
+                inspect(*it);
+                tail -= *it;
+            }
         }
     }
     for (const auto& plane : moe_planes) {
@@ -145,7 +243,8 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
     const gpu::Interval range{in.shrink || pages == cur ? checked::narrow<int>(live_prefix) : 0,
                               checked::narrow<int>(schedule.extra_slots()), monotone};
     std::vector<cuda::VmmExtent> pool;
-    const auto price = [&](int prefix, bool allow_zero_cold_below_floor) {
+    const auto price = [&](int prefix, bool allow_zero_cold_below_floor,
+                           const gpu::Snapshot& active_budget, bool enforce_projected_balance) {
         out.counts = schedule.prefix(static_cast<std::size_t>(prefix));
         out.targets.clear();
         pool.assign(in.reservoir.begin(), in.reservoir.end());
@@ -170,8 +269,8 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
             auto& target = out.targets[i++];
             if (plane.is_fallback || target.bytes <= plane.mapped_bytes) return;
             target.cold = cuda::take_compatible(
-                std::span(pool), in.device, target.bytes - plane.mapped_bytes, plane.granularity_bytes,
-                [&](std::size_t index) {
+                std::span(pool), in.device, target.bytes - plane.mapped_bytes,
+                plane.granularity_bytes, [&](std::size_t index) {
                     target.borrowed.push_back(index);
                     if (index >= reservoir_count) {
                         borrowed_donated_bytes =
@@ -188,17 +287,41 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
         std::size_t return_bytes = 0;
         if (unborrowed_donated > 0) {
             const auto lim = std::ranges::find(
-                in.budget.limits, gpu::Resource{gpu::ResourceKind::device, in.device},
+                active_budget.limits, gpu::Resource{gpu::ResourceKind::device, in.device},
                 &gpu::Limit::resource);
-            if (lim != in.budget.limits.end() && lim->is_resolved) {
+            if (lim != active_budget.limits.end() && lim->is_resolved) {
                 return_bytes = std::min(unborrowed_donated, lim->account.owned_bytes);
             }
         }
-        const gpu::PhaseCost cost{in.shrink ? gpu::Phase::restore : gpu::Phase::grow, 1,
-                                  {gpu::ResourceKind::device, in.device}, out.cold_bytes,
-                                  return_bytes};
-        out.fit = gpu::plan_memory(in.budget, std::span(&cost, 1));
-        if (out.fit.status == gpu::FitStatus::overflow) throw std::overflow_error("VMM budget overflow");
+        const gpu::Phase phase = in.shrink ? gpu::Phase::restore : gpu::Phase::grow;
+        const gpu::Resource dev_res{gpu::ResourceKind::device, in.device};
+        if (out.cold_bytes > 0 && return_bytes > 0) {
+            const std::array<gpu::PhaseCost, 2> phases{{
+                {phase, 1, dev_res, out.cold_bytes, 0},
+                {phase, 2, dev_res, 0, return_bytes},
+            }};
+            out.fit = gpu::plan_memory(active_budget, phases);
+        } else {
+            const gpu::PhaseCost cost{phase, 1, dev_res, out.cold_bytes, return_bytes};
+            out.fit = gpu::plan_memory(active_budget, std::span(&cost, 1));
+        }
+        if (out.fit.status == gpu::FitStatus::overflow) {
+            throw std::overflow_error("VMM budget overflow");
+        }
+        if (out.fit && enforce_projected_balance) {
+            const auto proj = std::ranges::find(
+                out.fit.projection.limits, dev_res, &gpu::Limit::resource);
+            if (proj != out.fit.projection.limits.end() && proj->is_resolved) {
+                const auto gap = proj->account.check(0, 0);
+                if (gap.physical_shortfall_bytes || gap.ownership_shortfall_bytes) {
+                    out.fit.status = gpu::FitStatus::exhausted;
+                    out.fit.is_ownership =
+                        gap.ownership_shortfall_bytes > gap.physical_shortfall_bytes;
+                    out.fit.shortfall_bytes =
+                        std::max(gap.physical_shortfall_bytes, gap.ownership_shortfall_bytes);
+                }
+            }
+        }
         if (out.fit.status == gpu::FitStatus::exhausted) {
             if (allow_zero_cold_below_floor && out.cold_bytes == 0) {
                 out.fit.status = gpu::FitStatus::fits;
@@ -210,20 +333,306 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
         if (!out.fit) throw std::runtime_error("unresolved or invalid VMM budget");
         return true;
     };
-    auto best = gpu::largest_fitting(std::span(&range, 1),
-                                     [&](int prefix) { return price(prefix, false); });
+
+    std::optional<int> best;
+    const gpu::Snapshot* chosen_budget = &in.budget;
+    bool chosen_enforce_balance = false;
     bool used_zero_cold = false;
+    gpu::Snapshot headroom_budget;
+    if (in.elastic_headroom_bytes > 0 && !in.layers.empty()) {
+        headroom_budget = in.budget;
+        const auto lim = std::ranges::find(
+            headroom_budget.limits, gpu::Resource{gpu::ResourceKind::device, in.device},
+            &gpu::Limit::resource);
+        if (lim != headroom_budget.limits.end() && lim->is_resolved) {
+            lim->account.floor_bytes =
+                vram::sat_add(lim->account.floor_bytes, in.elastic_headroom_bytes);
+            if (lim->account.cap_bytes) {
+                *lim->account.cap_bytes =
+                    vram::sat_sub(*lim->account.cap_bytes, in.elastic_headroom_bytes);
+            }
+            best = gpu::largest_fitting(std::span(&range, 1), [&](int prefix) {
+                return price(prefix, false, headroom_budget, true);
+            });
+            if (best) {
+                chosen_budget = &headroom_budget;
+                chosen_enforce_balance = true;
+            }
+        }
+    }
     if (!best) {
-        best = gpu::largest_fitting(std::span(&range, 1),
-                                    [&](int prefix) { return price(prefix, true); });
+        best = gpu::largest_fitting(std::span(&range, 1), [&](int prefix) {
+            return price(prefix, false, in.budget, false);
+        });
+    }
+    if (!best) {
+        best = gpu::largest_fitting(std::span(&range, 1), [&](int prefix) {
+            return price(prefix, true, in.budget, false);
+        });
         used_zero_cold = best.has_value();
     }
-    if (best && !out.fit) price(*best, used_zero_cold);
+    if (best && !out.fit) price(*best, used_zero_cold, *chosen_budget, chosen_enforce_balance);
     out.is_noop = pages == cur && (!best || std::ranges::equal(out.counts, in.live));
     return out;
 }
 
-SpillStats summarize_spill_stats_host(const MoeCacheBankSnapshot& bank,
+std::optional<ElasticStepPlan> plan_largest_fitting_grow(
+    const ElasticStepInput& base, int min_pages, int max_pages,
+    std::span<const KvPlaneSpec> kv_planes, std::span<const MoePlaneSpec> moe_planes) {
+    if (min_pages > max_pages) return std::nullopt;
+    std::optional<ElasticStepPlan> best;
+    int lo = min_pages;
+    int hi = max_pages;
+    while (lo <= hi) {
+        const int mid = lo + (hi - lo) / 2;
+        ElasticStepInput probe = base;
+        probe.target_pages = mid;
+        ElasticStepPlan cand = plan_elastic_step(probe, kv_planes, moe_planes);
+        if (cand.fit && !cand.is_noop) {
+            best = std::move(cand);
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return best;
+}
+
+ElasticApplyResult apply_elastic_step(ElasticStepInput input,
+                                      std::span<const KvPlaneSpec> kv_planes,
+                                      std::span<const MoePlaneSpec> moe_planes,
+                                      const ElasticStepHostOps& ops) {
+    ElasticApplyResult out{};
+    const int cur = std::max(0, input.current_mapped_pages);
+    std::vector<cuda::VmmExtent> pool_extents =
+        ops.take_pool ? ops.take_pool() : std::vector<cuda::VmmExtent>{};
+    std::size_t pre_pool_size = pool_extents.size();
+    bool pool_returned = false;
+
+    auto return_pool_once = [&](bool release_donated) {
+        if (pool_returned) return;
+        pool_returned = true;
+        if (ops.return_pool) ops.return_pool(pre_pool_size, release_donated);
+    };
+
+    try {
+        auto refresh_and_plan = [&]() {
+            input.budget = ops.refresh_budget();
+            input.reservoir = pool_extents;
+            out.plan = plan_elastic_step(input, kv_planes, moe_planes);
+        };
+
+        refresh_and_plan();
+        if (out.plan.is_noop) {
+            return_pool_once(false);
+            return out;
+        }
+
+        if (!out.plan.fit && !pool_extents.empty() && ops.drop_pool_indices) {
+            const auto unborrowed =
+                collect_unborrowed_pool_indices(pool_extents.size(), out.plan.targets);
+            if (!unborrowed.empty()) {
+                pool_extents = ops.drop_pool_indices(unborrowed);
+                pre_pool_size = pool_extents.size();
+                refresh_and_plan();
+                if (out.plan.is_noop) {
+                    return_pool_once(false);
+                    return out;
+                }
+            }
+        }
+
+        bool remap_prepared = false;
+        const bool is_noop_shrink =
+            !out.plan.fit && input.shrink && out.plan.clamped_target_pages == cur;
+        if (!input.is_initial_map && !out.plan.fit && !is_noop_shrink) {
+            if (ops.before_remap) {
+                ops.before_remap();
+                remap_prepared = true;
+                out.graphs_invalidated = true;
+                refresh_and_plan();
+            }
+            if (!out.plan.fit && !input.shrink) {
+                if (ops.reclaim_caches) {
+                    ops.reclaim_caches();
+                    out.caches_reclaimed = true;
+                }
+                if (!pool_extents.empty() && ops.drop_pool_indices) {
+                    std::vector<std::size_t> all_idx(pool_extents.size());
+                    std::iota(all_idx.begin(), all_idx.end(), std::size_t{0});
+                    pool_extents = ops.drop_pool_indices(all_idx);
+                    pre_pool_size = pool_extents.size();
+                }
+                if (input.retry_vram_floor_bytes && ops.lower_floor) {
+                    ops.lower_floor(*input.retry_vram_floor_bytes);
+                }
+                refresh_and_plan();
+            }
+            if (!out.plan.fit && input.is_wddm && ops.settle_wddm_retry) {
+                ops.settle_wddm_retry();
+                out.wddm_settled = true;
+                refresh_and_plan();
+            }
+        }
+
+        if (!input.shrink && !out.plan.fit) {
+            const int target_clamped = out.plan.clamped_target_pages;
+            const int min_pages =
+                input.min_target_pages > 0
+                    ? std::clamp(input.min_target_pages, cur, std::max(cur, input.max_pages))
+                    : target_clamped;
+            if (min_pages > cur && min_pages < target_clamped) {
+                if (auto partial = plan_largest_fitting_grow(
+                        input, min_pages, target_clamped - 1, kv_planes, moe_planes)) {
+                    out.plan = std::move(*partial);
+                    out.oom_clamped = true;
+                }
+            }
+        }
+
+        auto bisect_moe_restore = [&](int mapped_pages_now) {
+            if (moe_planes.empty() || input.layers.empty()) return;
+            const std::vector<KvPlaneSpec> kv_now =
+                ops.snapshot_kv ? ops.snapshot_kv()
+                                : std::vector<KvPlaneSpec>(kv_planes.begin(), kv_planes.end());
+            const std::vector<MoePlaneSpec> moe_now =
+                ops.snapshot_moe ? ops.snapshot_moe()
+                                 : std::vector<MoePlaneSpec>(moe_planes.begin(), moe_planes.end());
+            const gpu::CacheSchedule schedule(input.layers);
+            std::size_t live_prefix = 0;
+            for (std::size_t i = 0; i < input.layers.size(); ++i) {
+                live_prefix = checked::add(live_prefix, input.live[i] - input.layers[i].floor_slots);
+            }
+            int lo = checked::narrow<int>(live_prefix);
+            int hi = checked::narrow<int>(schedule.extra_slots());
+            std::vector<int> committed_counts(input.live.begin(), input.live.end());
+            while (hi > lo) {
+                const int mid = lo + (hi - lo + 1) / 2;
+                std::vector<gpu::CacheLayer> capped_layers(input.layers.begin(),
+                                                           input.layers.end());
+                const auto cand_counts = schedule.prefix(static_cast<std::size_t>(mid));
+                for (std::size_t i = 0; i < capped_layers.size(); ++i) {
+                    capped_layers[i].max_slots = cand_counts[i];
+                }
+                ElasticStepInput retry_in = input;
+                retry_in.current_mapped_pages = mapped_pages_now;
+                retry_in.target_pages = mapped_pages_now;
+                retry_in.layers = capped_layers;
+                retry_in.budget = ops.refresh_budget();
+                if (ops.current_pool_extents) pool_extents = ops.current_pool_extents();
+                retry_in.reservoir = pool_extents;
+                std::vector<MoePlaneSpec> capped_moe = moe_now;
+                for (auto& mp : capped_moe) {
+                    mp.max_slots = capped_layers[mp.layer_index].max_slots;
+                }
+                ElasticStepPlan retry_plan = plan_elastic_step(retry_in, kv_now, capped_moe);
+                if (!retry_plan.fit || retry_plan.is_noop) {
+                    hi = mid - 1;
+                    continue;
+                }
+                try {
+                    ops.transfer_vmm(retry_plan.targets);
+                    committed_counts = retry_plan.counts;
+                    out.plan.counts = committed_counts;
+                    out.applied = true;
+                    out.graphs_invalidated = true;
+                    return;
+                } catch (const admission::Exhausted&) {
+                    if (ops.is_ledger_healthy && !ops.is_ledger_healthy()) {
+                        throw std::logic_error("failed VMM backing cleanup");
+                    }
+                    hi = mid - 1;
+                }
+            }
+            out.plan.counts = std::move(committed_counts);
+        };
+
+        if (!out.plan.fit) {
+            if (input.is_initial_map) {
+                if (out.plan.fit.shortfall_bytes > 0) {
+                    out.shortfall_bytes = out.plan.fit.shortfall_bytes;
+                }
+                return_pool_once(false);
+                return out;
+            }
+            if (input.shrink) {
+                int mapped_now = cur;
+                if (out.plan.clamped_target_pages < cur) {
+                    if (!remap_prepared && ops.before_remap) {
+                        ops.before_remap();
+                        remap_prepared = true;
+                        out.graphs_invalidated = true;
+                    }
+                    pre_pool_size = ops.pool_size ? ops.pool_size() : pre_pool_size;
+                    const auto kv_only_targets = build_kv_only_shrink_targets(
+                        out.plan.clamped_target_pages, kv_planes, moe_planes);
+                    ops.transfer_vmm(kv_only_targets);
+                    mapped_now = out.plan.clamped_target_pages;
+                    out.applied = true;
+                    out.graphs_invalidated = true;
+                    out.plan.counts.assign(input.live.begin(), input.live.end());
+                    out.plan.targets = kv_only_targets;
+                }
+                bisect_moe_restore(mapped_now);
+                return_pool_once(true);
+                return out;
+            }
+            out.oom_clamped = true;
+            if (out.plan.fit.shortfall_bytes > 0) {
+                out.shortfall_bytes = out.plan.fit.shortfall_bytes;
+            }
+            return_pool_once(false);
+            return out;
+        }
+
+        if (!remap_prepared && ops.before_remap) {
+            ops.before_remap();
+            remap_prepared = true;
+            out.graphs_invalidated = true;
+        }
+        pre_pool_size = ops.pool_size ? ops.pool_size() : pre_pool_size;
+        try {
+            ops.transfer_vmm(out.plan.targets);
+            out.applied = true;
+            out.graphs_invalidated = true;
+        } catch (const admission::Exhausted& e) {
+            if (ops.is_ledger_healthy && !ops.is_ledger_healthy()) {
+                throw std::logic_error("failed VMM backing cleanup");
+            }
+            out.shortfall_bytes = e.shortfall_bytes;
+            out.plan.fit = {.status = gpu::FitStatus::exhausted,
+                            .resource = e.resource,
+                            .shortfall_bytes = e.shortfall_bytes.value_or(1)};
+            if (input.shrink) {
+                int mapped_now = cur;
+                if (out.plan.clamped_target_pages < cur) {
+                    const auto kv_only_targets = build_kv_only_shrink_targets(
+                        out.plan.clamped_target_pages, kv_planes, moe_planes);
+                    ops.transfer_vmm(kv_only_targets);
+                    mapped_now = out.plan.clamped_target_pages;
+                    out.applied = true;
+                    out.graphs_invalidated = true;
+                    out.plan.counts.assign(input.live.begin(), input.live.end());
+                    out.plan.targets = kv_only_targets;
+                }
+                bisect_moe_restore(mapped_now);
+                return_pool_once(true);
+                return out;
+            }
+            out.oom_clamped = !input.is_initial_map;
+            return_pool_once(false);
+            return out;
+        }
+
+        return_pool_once(input.shrink || input.release_to_driver);
+        return out;
+    } catch (...) {
+        return_pool_once(false);
+        throw;
+    }
+}
+
+SpillStats summarize_spill_stats_host(const MoeCacheSnapshot& bank,
                                       const SpillStats* spill_moe_stats,
                                       const gpu::MemoryPlan& plan) noexcept {
     int elastic = 0;

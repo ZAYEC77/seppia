@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <latch>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1383,6 +1385,124 @@ void test_issue544_stale_namespace_startup_sweep_and_user_file_safety() {
     }
 }
 
+void test_unremovable_zombie_eviction_no_loop_and_symlink_safety() {
+    test::TempDir tmp("disk_zombie_no_loop");
+    const auto fp = make_fp(0x7777aaaaULL);
+    const auto blob = make_blob(128, 3);
+    auto store = disk::open(tmp.path(), 2 * blob.size(), fp);
+
+    const auto id_a = disk::put(*store, make_entry({10, 20}), blob);
+    SEPPIA_TEST_CHECK(id_a.has_value());
+    const auto path_a = first_kv_file(tmp.path());
+
+    const auto id_b = disk::put(*store, make_entry({30, 40}), blob);
+    SEPPIA_TEST_CHECK(id_b.has_value());
+    SEPPIA_TEST_EQ(store->stats().disk->slots_used, 2);
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, 2 * blob.size());
+
+    std::filesystem::remove(path_a);
+    std::filesystem::create_directory(path_a);
+    const auto blocker = path_a / "blocker";
+    std::ofstream(blocker).put('x');
+
+    std::vector<std::byte> out(blob.size());
+    SEPPIA_TEST_CHECK(!disk::get(*store, *id_a, out));
+    SEPPIA_TEST_EQ(store->stats().disk->slots_used, 1);
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, 2 * blob.size());
+
+    const auto id_c = disk::put(*store, make_entry({50, 60}), blob);
+    SEPPIA_TEST_CHECK(id_c.has_value());
+    SEPPIA_TEST_CHECK(store->meta(*id_b) == nullptr);
+    SEPPIA_TEST_CHECK(store->meta(*id_c) != nullptr);
+    SEPPIA_TEST_EQ(store->stats().disk->slots_used, 1);
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, 2 * blob.size());
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+
+    const auto big_blob = make_blob(2 * blob.size(), 9);
+    SEPPIA_TEST_CHECK(!disk::put(*store, make_entry({70, 80}), big_blob).has_value());
+    SEPPIA_TEST_CHECK(store->meta(*id_c) != nullptr);
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, 2 * blob.size());
+
+    store->clear();
+    SEPPIA_TEST_EQ(store->stats().disk->slots_used, 0);
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, blob.size());
+
+    std::filesystem::remove(blocker);
+    store->clear();
+    SEPPIA_TEST_EQ(store->stats().disk->slots_used, 0);
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, std::size_t{0});
+    SEPPIA_TEST_CHECK(!std::filesystem::exists(path_a));
+
+#ifndef _WIN32
+    test::TempDir outside("disk_symlink_outside");
+    const auto outside_file = outside.child("secret.dat");
+    {
+        std::ofstream out_stream(outside_file, std::ios::binary);
+        out_stream << "do-not-touch";
+    }
+    const auto planted_link = tmp.path() / "0123456789abcdef_0123456789abcdef.kv";
+    std::error_code sym_ec;
+    std::filesystem::create_symlink(outside_file, planted_link, sym_ec);
+    if (!sym_ec) {
+        store.reset();
+        auto reopened = disk::open(tmp.path(), 2 * blob.size(), fp);
+        SEPPIA_TEST_EQ(reopened->stats().disk->slots_used, 0);
+        SEPPIA_TEST_EQ(os::read_text(outside_file), std::string("do-not-touch"));
+        std::filesystem::remove(planted_link, sym_ec);
+    }
+#endif
+}
+
+void test_m2_disk_slot_id_concurrent_read_realloc_and_evicted_ids_tsan() {
+    test::TempDir tmp("disk_m2_slot_id_tsan");
+    const Fingerprint fp = make_fp(0x778899AABBCCDDEEULL);
+    auto store = disk::open(tmp.path(), std::size_t{4} << 20, fp);
+
+    const auto payload_a = make_blob(64 * 1024, 17);
+    const auto id_a = store->park_bytes(make_entry({1, 2, 3, 4}), payload_a);
+    SEPPIA_TEST_CHECK(id_a.has_value());
+
+    std::binary_semaphore read_started{0};
+    std::binary_semaphore allow_finish{0};
+    std::atomic<bool> restore_ok{false};
+
+    std::thread reader([&] {
+        std::vector<std::byte> out(payload_a.size());
+        bool first_chunk = true;
+        const bool ok = store->restore_chunked(
+            *id_a, payload_a.size(),
+            [&](std::size_t off, std::size_t len, const std::byte* src, bool, Stream) {
+                std::memcpy(out.data() + off, src, len);
+                if (first_chunk) {
+                    first_chunk = false;
+                    read_started.release();
+                    allow_finish.acquire();
+                }
+                return true;
+            },
+            nullptr);
+        restore_ok.store(ok && out == payload_a, std::memory_order_release);
+    });
+
+    read_started.acquire();
+    for (int i = 0; i < 48; ++i) {
+        const auto blob = make_blob(4096, static_cast<uint8_t>(i + 1));
+        SEPPIA_TEST_CHECK(
+            store->park_bytes(make_entry({100 + i, 200 + i, 300 + i}), blob).has_value());
+    }
+    store->remove(*id_a);
+    SEPPIA_TEST_CHECK(store->meta(*id_a) == nullptr);
+    std::vector<uint64_t> evicted;
+    store->drain_evicted_ids(evicted);
+    SEPPIA_TEST_CHECK(std::find(evicted.begin(), evicted.end(), *id_a) != evicted.end());
+    const std::size_t used_while_reading = store->stats().disk->used_bytes;
+
+    allow_finish.release();
+    reader.join();
+    SEPPIA_TEST_CHECK(restore_ok.load(std::memory_order_acquire));
+    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, used_while_reading);
+}
+
 }
 
 int main() {
@@ -1410,5 +1530,7 @@ int main() {
         test_chunked_restore_replaced_source();
         test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback();
         test_issue544_stale_namespace_startup_sweep_and_user_file_safety();
+        test_unremovable_zombie_eviction_no_loop_and_symlink_safety();
+        test_m2_disk_slot_id_concurrent_read_realloc_and_evicted_ids_tsan();
     });
 }
