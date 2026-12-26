@@ -72,6 +72,7 @@ void MtpDrafter::reset_slot(int32_t slot_id, Stream stream) {
         return;
     }
     slot_pool_.reset_slot(slot_id, stream);
+    slot_pool_.zero_slot_kv(slot_id, stream);
 }
 
 void MtpDrafter::retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream stream) {
@@ -81,7 +82,10 @@ void MtpDrafter::retain_slot_prefix(int32_t slot_id, int prefix_tokens, Stream s
         reset(stream);
         return;
     }
-    slot_pool_.retain_slot_prefix(slot_id, prefix_tokens, nullptr, stream);
+    const auto& sl = slot_pool_.slot(slot_id);
+    const uint16_t* prev_h =
+        (prefix_tokens > 0 && sl.pending_h_pos == prefix_tokens - 1) ? sl.pending_h_bf16 : nullptr;
+    slot_pool_.retain_slot_prefix(slot_id, prefix_tokens, prev_h, stream);
 }
 
 void MtpDrafter::observe_slot(int32_t slot_id, int start_token_pos, std::span<const int32_t> tokens,
@@ -273,9 +277,10 @@ void MtpDrafter::propose_slots(draft::Source source, std::span<const draft::Prop
                                std::span<int32_t> out_tokens, std::span<float> out_confs,
                                std::span<int32_t> out_counts, int slot_stride_tokens,
                                Stream stream) {
+    static_assert(k_mtp_max_batch_slots == 64);
     MtpBatchStaging::dispatch_propose_slots(
         source, slots, out_tokens, out_confs, out_counts, slot_stride_tokens,
-        "qwen4::mtp: batch slots exceeded 16; chunking",
+        "qwen4::mtp: batch slots exceeded 64; chunking",
         [&](std::span<const draft::ProposeSlot> chunk) {
             return propose_slots_begin(source, chunk, 0, stream);
         },
@@ -298,6 +303,10 @@ void MtpDrafter::emit_kv_only_slot(nn::Ctx& c, int32_t slot_id, int tokens, cons
     const LayerWeights& lw = weights_->layer;
 
     auto sc = c.scope();
+    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && rt_.state_ != nullptr && rt_.state_->q8_workspace.data() != nullptr) {
+        q8_scope.emplace(rt_.state_->q8_workspace.data(), rt_.state_->q8_workspace.bytes());
+    }
     auto hc_state = c.alloc<__nv_bfloat16>(tokens, hc_dim);
     emit_input_proj(c, tokens, tok_dev, host_tokens, nullptr, hc_in, hc_state);
 
@@ -397,6 +406,10 @@ void MtpDrafter::emit_kv_only_slots(nn::Ctx& c, int total_rows, int bucket_slots
     const LayerWeights& lw = weights_->layer;
 
     auto sc = c.scope();
+    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && rt_.state_ != nullptr && rt_.state_->q8_workspace.data() != nullptr) {
+        q8_scope.emplace(rt_.state_->q8_workspace.data(), rt_.state_->q8_workspace.bytes());
+    }
     auto hc_state = c.alloc<__nv_bfloat16>(total_rows, hc_dim);
     emit_input_proj(c, total_rows, tok_dev, {}, nullptr, hc_in, hc_state);
 

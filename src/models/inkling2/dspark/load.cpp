@@ -154,7 +154,8 @@ void copy_small_host_pinned(void* dst_dev, const void* src_host, std::size_t byt
 
 Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                const std::filesystem::path& model_path, const SharedWeights& shared_weights,
-               int max_ctx_tokens, Stream stream, bool emit_linear_tree)
+               int max_ctx_tokens, Stream stream, bool emit_linear_tree,
+               std::size_t vram_floor_bytes)
     : facts_(facts),
       use_cuda_graphs_(use_cuda_graphs),
       emit_linear_tree_(emit_linear_tree),
@@ -180,7 +181,11 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
                  "draft::dspark: invalid valid_vocab_size");
     compact_vram_ = shared_.unembed.format != weights::DenseFormat::bf16 &&
                     shared_.unembed.format != weights::DenseFormat::fp8;
-    markov_grid_ctas_ = facts_.sms >= 128 ? 128 : (facts_.sms >= 64 ? 64 : 32);
+    SEPPIA_CHECK(facts_.has_coop_launch,
+                 "draft::dspark: cooperative launch required for markov_decode");
+    markov_grid_ctas_ = kd::markov_decode_grid_ctas(facts_.sms);
+    SEPPIA_CHECK(markov_grid_ctas_ >= 32,
+                 "draft::dspark: insufficient SM occupancy for markov_decode");
     paths_.l2_hints =
         facts_.has_l2_evict_first ? gpu::L2HintMode::evict_first : gpu::L2HintMode::off;
     paths_.pdl = facts_.has_pdl ? gpu::PdlMode::on : gpu::PdlMode::off;
@@ -190,8 +195,7 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
     tree_opt_in_ = env::flag("SEPPIA_TREE_SPEC").value_or(false);
 
     constexpr std::size_t k_dspark_kv_bytes_per_token = 4u * k_global_slot_bytes;
-    const std::size_t live_vram = cuda::available_vram_above_floor(-1, 0);
-    const std::size_t usable_vram = live_vram > 0 ? live_vram : (facts_.vram_bytes / 2u);
+    const std::size_t usable_vram = cuda::available_vram_above_floor(-1, vram_floor_bytes);
     ctx_ = models::inkling2::plan_dspark_ctx_tokens(max_ctx_tokens, usable_vram,
                                                     k_dspark_kv_bytes_per_token, k_block);
     if (ctx_ < max_ctx_tokens) {
@@ -204,6 +208,13 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
     const std::filesystem::path weights_file = resolve_weights_file(settings, model_path);
     load_weights(weights_file, stream);
     init_scratch_and_shortlist(settings.shortlist_path, stream);
+    if (shared_.q8_workspace_dev == nullptr ||
+        shared_.q8_workspace_bytes < kdense::q8_workspace_bytes()) {
+        q8_workspace_owned_ = cuda::DeviceBuffer(kdense::q8_workspace_bytes());
+        kdense::init_q8_workspace(q8_workspace_owned_.data(), q8_workspace_owned_.bytes(), stream);
+        shared_.q8_workspace_dev = q8_workspace_owned_.data();
+        shared_.q8_workspace_bytes = q8_workspace_owned_.bytes();
+    }
     if (use_cuda_graphs_) {
         capture_graphs(stream);
     } else {

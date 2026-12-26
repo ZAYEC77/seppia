@@ -120,10 +120,10 @@ moe_ring_kernel(SpillRingArgs args, uint32_t zero_opaque) {
     }
 
     if (tid == 0) {
-        // Monotonic 30-bit seq_dev prevents stale merge_state_dev race on abort and wraparound.
-        uint32_t next_seq = (*args.seq_dev + 1u) & 0x3FFFFFFFu;
+        // Monotonic 30-bit seq_dev with GPU acquire/release orders PDL-overlapped ring -> merge reads.
+        uint32_t next_seq = (gpu_load_acquire_u32(args.seq_dev) + 1u) & 0x3FFFFFFFu;
         if (next_seq == 0u) next_seq = 1u;
-        *args.seq_dev = next_seq;
+        gpu_store_release_u32(args.seq_dev, next_seq);
         sh_ticket = next_seq;
         sh_abort = (bell_load_acquire_sys(&args.bell_dev->abort) != 0u) ? 1u : 0u;
     }
@@ -230,7 +230,7 @@ moe_merge_kernel(SpillMergeArgs args, int warm_ctas, int ch_tiles, std::size_t s
     }
 
     if (tid == 0) {
-        const uint32_t expected = pdl_load_gpu_relaxed_u32(args.seq_dev);
+        const uint32_t expected = gpu_load_acquire_u32(args.seq_dev);
         uint32_t aborted = 0u;
         if (expected == 0u) {
             aborted = 1u;
@@ -343,10 +343,10 @@ struct SplitSlotMapSmem {
 __global__ void __launch_bounds__(cache::k_max_experts)
 split_tiles_by_slot_map_kernel(const int32_t* __restrict__ slot_table_dev,
                                const int32_t* __restrict__ miss_slot_map_dev, int experts,
-                               const TileDesc* __restrict__ in_tiles,
+                               const TileArgs* __restrict__ in_tiles,
                                const int32_t* __restrict__ in_tiles_n,
-                               TileDesc* __restrict__ hit_tiles, int32_t* __restrict__ hit_n,
-                               TileDesc* __restrict__ miss_tiles, int32_t* __restrict__ miss_n) {
+                               TileArgs* __restrict__ hit_tiles, int32_t* __restrict__ hit_n,
+                               TileArgs* __restrict__ miss_tiles, int32_t* __restrict__ miss_n) {
     __shared__ SplitSlotMapSmem sh;
     const int tid = static_cast<int>(threadIdx.x);
     const int stride = static_cast<int>(blockDim.x);
@@ -362,7 +362,7 @@ split_tiles_by_slot_map_kernel(const int32_t* __restrict__ slot_table_dev,
     int miss_base = 0;
     for (int i0 = 0; i0 < tiles; i0 += stride) {
         const int i = i0 + tid;
-        TileDesc td{};
+        TileArgs td{};
         int slot = -1;
         int m_slot = -1;
         bool is_hit = false;
@@ -382,7 +382,7 @@ split_tiles_by_slot_map_kernel(const int32_t* __restrict__ slot_table_dev,
         int h_cnt = 0;
         const int h_pos = split_block_rank(is_hit, sh.warp_base, h_cnt);
         if (is_hit) {
-            TileDesc htd = td;
+            TileArgs htd = td;
             htd.expert = slot;
             hit_tiles[hit_base + h_pos] = htd;
         }
@@ -391,7 +391,7 @@ split_tiles_by_slot_map_kernel(const int32_t* __restrict__ slot_table_dev,
         int m_cnt = 0;
         const int m_pos = split_block_rank(is_miss, sh.warp_base, m_cnt);
         if (is_miss) {
-            TileDesc mtd = td;
+            TileArgs mtd = td;
             if (miss_slot_map_dev != nullptr) mtd.expert = m_slot;
             miss_tiles[miss_base + m_pos] = mtd;
         }
@@ -404,9 +404,9 @@ split_tiles_by_slot_map_kernel(const int32_t* __restrict__ slot_table_dev,
 }
 
 __global__ void __launch_bounds__(256)
-filter_miss_tiles_wave_kernel(const TileDesc* __restrict__ miss_tiles,
+filter_miss_tiles_wave_kernel(const TileArgs* __restrict__ miss_tiles,
                               const int32_t* __restrict__ miss_n, int wave_start, int wave_end,
-                              TileDesc* __restrict__ wave_tiles, int32_t* __restrict__ wave_n) {
+                              TileArgs* __restrict__ wave_tiles, int32_t* __restrict__ wave_n) {
     __shared__ int warp_base[33];
     const int tid = static_cast<int>(threadIdx.x);
     const int stride = static_cast<int>(blockDim.x);
@@ -415,7 +415,7 @@ filter_miss_tiles_wave_kernel(const TileDesc* __restrict__ miss_tiles,
     int out_base = 0;
     for (int i0 = 0; i0 < tiles; i0 += stride) {
         const int i = i0 + tid;
-        TileDesc td{};
+        TileArgs td{};
         bool take = false;
         if (i < tiles) {
             td = miss_tiles[i];
@@ -475,8 +475,8 @@ void launch_spill_merge(const SpillMergeArgs& args, Stream stream, bool enable_p
 namespace cache {
 
 void split_tiles_by_slot_map(const int32_t* slot_table_dev, const int32_t* miss_slot_map_dev,
-                             int experts, const RouteWork& work, TileDesc* hit_tiles,
-                             int32_t* hit_n, TileDesc* miss_tiles, int32_t* miss_n,
+                             int experts, const RouteWork& work, TileArgs* hit_tiles,
+                             int32_t* hit_n, TileArgs* miss_tiles, int32_t* miss_n,
                              cudaStream_t stream) {
     SEPPIA_CHECK(experts > 0 && experts <= k_max_experts,
                  "moe::cache::split_tiles_by_slot_map: experts out of range");
@@ -492,7 +492,7 @@ void split_tiles_by_slot_map(const int32_t* slot_table_dev, const int32_t* miss_
 }
 
 void filter_miss_tiles_wave(const RouteWork& miss_work, int wave_start, int wave_slots,
-                            TileDesc* wave_tiles, int32_t* wave_n, cudaStream_t stream) {
+                            TileArgs* wave_tiles, int32_t* wave_n, cudaStream_t stream) {
     SEPPIA_CHECK(wave_start >= 0 && wave_slots > 0,
                  "moe::cache::filter_miss_tiles_wave: invalid wave range");
     SEPPIA_CHECK(miss_work.tiles != nullptr && miss_work.tiles_n != nullptr &&

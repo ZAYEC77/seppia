@@ -10,7 +10,6 @@
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
-#include "models/common/vision_vram.h"
 #include "models/common/weight_layout.h"
 #include "models/qwen4/kernels.h"
 
@@ -110,7 +109,7 @@ BatchSpec Qwen4Runtime::batch_spec() const noexcept {
           (weights_->spill_moe != nullptr && weights_->spill_moe->lent_bytes() > 0)));
     s.supports_device_drafts =
         weights_ != nullptr && supports_device_drafts(weights_->embed_on_host, state_->has_ple,
-                                                      weights_->ple_uva_dev_ptr != nullptr);
+                                                      weights_->ple_uva.active());
     const int gdn_hd = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
     const int gdn_ck = model_.gdn_conv_k > 0 ? model_.gdn_conv_k : k_gdn_conv_k;
     s.supports_batch_trees =
@@ -179,7 +178,7 @@ void Qwen4Runtime::allocate_gdn_stash(int max_rows) {
     const std::size_t qsa_ptrs_off =
         qsa_ptrs_b > 0 ? model::bump_offset(sb, qsa_ptrs_b, k_align) : 0;
     const std::size_t desc_b =
-        static_cast<std::size_t>(state_->num_gdn) * sizeof(kernels::gdn::CommitLayerDesc);
+        static_cast<std::size_t>(state_->num_gdn) * sizeof(kernels::gdn::CommitLayerArgs);
     std::array<std::size_t, 2> desc_off{};
     for (int bank = 0; bank < 2; ++bank) {
         desc_off[static_cast<std::size_t>(bank)] =
@@ -194,7 +193,7 @@ void Qwen4Runtime::allocate_gdn_stash(int max_rows) {
         sb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit),
         k_align);
 
-    state_->gdn_stash_arena.resize(sb.used_bytes(k_align));
+    state_->gdn_stash_arena.resize(sb.used_bytes(k_align), stream_.get());
     state_->gdn_stash_max_rows = max_rows;
     for (int bank = 0; bank < 2; ++bank) {
         const auto bu = static_cast<std::size_t>(bank);
@@ -214,7 +213,7 @@ void Qwen4Runtime::allocate_gdn_stash(int max_rows) {
                 reinterpret_cast<__nv_bfloat16*>(state_->gdn_stash_arena.at(b_off[bu][gi]));
         }
         state_->dev_gdn_commit_descs[bu] =
-            desc_b > 0 ? reinterpret_cast<kernels::gdn::CommitLayerDesc*>(
+            desc_b > 0 ? reinterpret_cast<kernels::gdn::CommitLayerArgs*>(
                              state_->gdn_stash_arena.at(desc_off[bu]))
                        : nullptr;
     }
@@ -260,7 +259,7 @@ void Qwen4Runtime::populate_gdn_commit_descs() {
     const int head_dim = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
     const int qkv_dim = (2 * k_heads + v_heads) * head_dim;
     const int full_iv = model_.full_attn_interval > 0 ? model_.full_attn_interval : k_full_interval;
-    std::vector<kernels::gdn::CommitLayerDesc> descs;
+    std::vector<kernels::gdn::CommitLayerArgs> descs;
     descs.reserve(static_cast<std::size_t>(state_->num_gdn));
     for (int bank = 0; bank < 2; ++bank) {
         const auto bu = static_cast<std::size_t>(bank);
@@ -269,7 +268,7 @@ void Qwen4Runtime::populate_gdn_commit_descs() {
             const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
             if (lw.full_attn) continue;
             const auto gi = static_cast<std::size_t>(gdn_index(il, full_iv));
-            kernels::gdn::CommitLayerDesc d{};
+            kernels::gdn::CommitLayerArgs d{};
             d.qkv_conv = state_->gdn_qkv_stash[bu][gi];
             d.conv_in = state_->gdn_conv_in_stash[bu][gi];
             d.a = state_->gdn_a_stash[bu][gi];
@@ -286,7 +285,7 @@ void Qwen4Runtime::populate_gdn_commit_descs() {
             descs.push_back(d);
         }
         CUDA_CHECK(cudaMemcpyAsync(state_->dev_gdn_commit_descs[bu], descs.data(),
-                                   descs.size() * sizeof(kernels::gdn::CommitLayerDesc),
+                                   descs.size() * sizeof(kernels::gdn::CommitLayerArgs),
                                    cudaMemcpyHostToDevice, stream_.get()));
     }
     cuda::sync_setup(stream_.get());
@@ -456,7 +455,7 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
                           : 0;
         const std::size_t o_taps = taps_b > 0 ? model::bump_offset(b, taps_b, k_align) : 0;
 
-        state_->slot_meta_arena.resize(b.used_bytes(k_align));
+        state_->slot_meta_arena.resize(b.used_bytes(k_align), stream_.get());
         state_->dev_block_tables = reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_bt));
         state_->dev_slot_ple_prev =
             reinterpret_cast<int32_t*>(state_->slot_meta_arena.at(o_ple_prev));
@@ -592,6 +591,10 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
     SEPPIA_CHECK(cfg.reserved_kv_pages >= 1, "qwen4::init_batch_pool: reserved_kv_pages < 1");
     flush_pending_gdn_if_needed(stream_.get());
     clear_all_graphs();
+    if (cfg.prefill_chunk_tokens > 0) {
+        cfg_.profile.prefill_chunk_tokens =
+            std::clamp(cfg.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
+    }
     const ElasticCtxBounds bounds =
         resolve_elastic_ctx_bounds(cfg, kernels::attn::k_kv_page_tokens);
     state_->max_slots = cfg.max_slots;
@@ -609,28 +612,40 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
     ensure_mega_rollback_arena();
     allocate_scratch();
     resize_mtp_drafter_ctx(drafter_, total_ctx);
+    if (!state_->q8_workspace.data()) {
+        state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+        kernels::dense::init_q8_workspace(state_->q8_workspace.data(),
+                                          state_->q8_workspace.bytes(), stream_.get());
+    }
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     kernels::dense::q8_1_prewarm_scratch(stream_.get());
     state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
     state_->batch_pool_initialized = true;
 }
 
-int Qwen4Runtime::grow_kv_pages(int target_pages) {
+int Qwen4Runtime::grow_kv_pages(int target_pages, int min_target_pages) {
     const int clamped = std::clamp(target_pages, 1, std::max(1, state_->max_kv_pages));
     const int target_tokens = clamped * kernels::attn::k_kv_page_tokens;
+    const int min_tokens =
+        min_target_pages > 0
+            ? std::clamp(min_target_pages, 1, clamped) * kernels::attn::k_kv_page_tokens
+            : 0;
     if (target_tokens > state_->mapped_ctx) {
-        grow_kv_mapped(target_tokens);
+        grow_kv_mapped(target_tokens, min_tokens);
     }
     state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
     return state_->mapped_kv_pages;
 }
 
-int Qwen4Runtime::shrink_kv_pages(int target_pages) {
+int Qwen4Runtime::shrink_kv_pages(int target_pages, bool release_to_driver) {
     const int min_pages = math::ceil_div(state_->init_mapped_ctx, kernels::attn::k_kv_page_tokens);
     const int clamped = std::clamp(target_pages, min_pages, std::max(1, state_->max_kv_pages));
     const int target_tokens = clamped * kernels::attn::k_kv_page_tokens;
     if (target_tokens < state_->mapped_ctx ||
-        (target_tokens == state_->mapped_ctx && elastic_cache_state().is_degraded())) {
-        shrink_kv_mapped(target_tokens);
+        (target_tokens == state_->mapped_ctx &&
+         (elastic_cache_state().is_degraded() || release_to_driver))) {
+        shrink_kv_mapped(target_tokens, release_to_driver);
     }
     state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
     return state_->mapped_kv_pages;
@@ -821,15 +836,19 @@ void Qwen4Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
         single_layer_kv_bytes(state_->kv_fmt, kernels::attn::k_kv_page_tokens, model_);
     Stream s = stream_.get();
     const bool kv_res = state_->kv_resident.is_active();
-    if (kv_res) {
-        state_->kv_resident.copy_pages(dst_pages, src_pages, s);
-    }
     for (std::size_t i = 0; i < dst_pages.size(); ++i) {
         const int32_t dst_pid = dst_pages[i];
         const int32_t src_pid = src_pages[i];
         SEPPIA_CHECK(dst_pid >= 0 && dst_pid < state_->mapped_kv_pages && src_pid >= 0 &&
                          src_pid < state_->mapped_kv_pages,
                      "qwen4::copy_kv_pages: page_id out of range");
+    }
+    if (kv_res) {
+        state_->kv_resident.copy_pages(dst_pages, src_pages, s);
+    }
+    for (std::size_t i = 0; i < dst_pages.size(); ++i) {
+        const int32_t dst_pid = dst_pages[i];
+        const int32_t src_pid = src_pages[i];
         if (dst_pid == src_pid) continue;
         const auto du = static_cast<std::size_t>(dst_pid);
         const auto su = static_cast<std::size_t>(src_pid);
@@ -905,6 +924,7 @@ KvResidentRuntimeStats Qwen4Runtime::kv_resident_stats() const noexcept {
 
 void Qwen4Runtime::recover() {
     sync_pending_draft_prompt();
+    drain_ple_staging();
     if (weights_ != nullptr && weights_->spill_moe != nullptr) {
         weights_->spill_moe->recover(stream_.get());
     }

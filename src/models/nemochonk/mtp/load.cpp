@@ -1,4 +1,5 @@
 #include "models/nemochonk/mtp.h"
+#include "core/admission.h"
 #include "core/bump.h"
 #include "core/capacity.h"
 #include "core/parse.h"
@@ -209,8 +210,8 @@ void parse_mtp_json_override(const std::filesystem::path& path, MtpConfig& cfg) 
             }
             if (m->contains("norm_strategy") && (*m)["norm_strategy"].is_string()) {
                 cfg.norm_strategy = ((*m)["norm_strategy"].get<std::string>() == "eagle")
-                                        ? MtpNormStrategy::eagle
-                                        : MtpNormStrategy::megatron;
+                                        ? MtpNormMode::eagle
+                                        : MtpNormMode::megatron;
             }
             if (m->contains("dsa_heads") && (*m)["dsa_heads"].is_number_integer()) {
                 cfg.dsa_heads = (*m)["dsa_heads"].get<int>();
@@ -323,7 +324,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
     const std::string ml = "mtp.layers.0.";
     const std::string lml = "language_model.mtp.layers.0.";
 
-    if (w->cfg.norm_strategy == MtpNormStrategy::megatron) {
+    if (w->cfg.norm_strategy == MtpNormMode::megatron) {
         const auto* enorm_ti = find_canon_or(
             "mtp.enorm.weight",
             {bp + "nextn.enorm.weight", mp + "enorm.weight", "language_model.mtp.enorm.weight",
@@ -721,11 +722,23 @@ MtpDrafter::~MtpDrafter() noexcept {
         cuda::drain_teardown(batch_tok_done_);
         batch_tok_in_flight_ = false;
     }
-    batch_graphs_.clear();
+    batch_graphs_.clear(rt_.stream());
     if (rt_.stream() != nullptr) {
         cuda::drain_teardown(rt_.stream());
     }
     rt_.invalidate_step_graphs();
+}
+
+void MtpDrafter::clear_caches() {
+    batch_staging_.drain_in_flight();
+    if (batch_tok_in_flight_) {
+        cuda::sync_stage(batch_tok_done_);
+        batch_tok_in_flight_ = false;
+    }
+    batch_graphs_.clear(rt_.stream());
+    prompt_tok_arena_.resize(0, rt_.stream());
+    dev_prompt_toks_ = nullptr;
+    prompt_tok_cap_ = 0;
 }
 
 MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx, std::size_t usable_vram_bytes,
@@ -810,7 +823,7 @@ void MtpDrafter::allocate_batch_scratch() {
                         false, 0, nullptr, false, false, nullptr);
         bytes = std::max(bytes, m_obs.total_bytes());
     }
-    batch_scratch_arena_.resize(bytes);
+    batch_scratch_arena_.resize(bytes, rt_.stream());
 }
 
 void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
@@ -844,7 +857,7 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
     const std::size_t spos_off = model::bump_offset(ib, k_max_decode_m * 2u * sizeof(int64_t));
     const std::size_t slog_off =
         model::bump_offset(ib, static_cast<std::size_t>(m.vocab_size) * sizeof(float));
-    io_arena_ = cuda::Arena(ib.offset);
+    io_arena_.resize(ib.offset, stream);
     CUDA_CHECK(cudaMemsetAsync(io_arena_.data(), 0, ib.offset, stream));
     auto* ibase = static_cast<std::byte*>(io_arena_.data());
     dev_prop_tokens_ = reinterpret_cast<int32_t*>(ibase + ptok_off);
@@ -864,9 +877,13 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
     const std::size_t h_out_b = math::align_up(sizeof(StepOutHost), k_align);
     const std::size_t h_btok_b =
         math::align_up(static_cast<std::size_t>(64) * sizeof(int32_t), k_align);
-    auto hpin = cuda::try_pin(h_stage_b + h_out_b + h_btok_b);
-    SEPPIA_CHECK(hpin.has_value(), "nemochonk::mtp: failed to pin host IO buffer");
-    host_io_pinned_ = std::move(*hpin);
+    const std::size_t h_io_b = h_stage_b + h_out_b + h_btok_b;
+    auto hpin = cuda::try_pin(h_io_b);
+    if (!hpin.has_value()) {
+        perf::state().note("unpinned_host",
+                           "nemochonk::mtp: IO staging buffer fell back to pageable");
+    }
+    host_io_pinned_ = hpin.has_value() ? std::move(*hpin) : cuda::PinnedHost::unpinned(h_io_b);
     auto* hp = static_cast<std::byte*>(host_io_pinned_.data());
     host_stage_ = reinterpret_cast<HostStepSlot*>(hp);
     host_stage_idx_ = 0;
@@ -878,7 +895,7 @@ void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
 void MtpDrafter::ensure_prompt_tok_cap(int tokens) {
     if (tokens <= prompt_tok_cap_ && dev_prompt_toks_ != nullptr) return;
     const int cap = std::max(tokens, 64);
-    prompt_tok_arena_ = cuda::Arena(static_cast<std::size_t>(cap) * sizeof(int32_t));
+    prompt_tok_arena_.resize(static_cast<std::size_t>(cap) * sizeof(int32_t), rt_.stream());
     dev_prompt_toks_ = static_cast<int32_t*>(prompt_tok_arena_.data());
     prompt_tok_cap_ = cap;
 }
@@ -928,20 +945,28 @@ const weights::Dense& MtpDrafter::ensure_draft_lm_head(Stream stream) {
     d.rows = src.rows;
     d.cols = src.cols;
     d.format = weights::DenseFormat::q4_0;
-    if (use_s8tc) {
-        draft_head_q4_arena_ = cuda::Arena(s8tc_bytes);
-        kernels::dense::pack_dense_to_q4_0_s8tc_chunked(src, draft_head_q4_arena_.data(), stream);
-        d.layout = weights::DenseLayout::s8tc_16x32;
-        draft_head_q4_bytes_ = s8tc_bytes;
-    } else {
-        if (s8tc_eligible) {
-            perf::state().note("mtp_q4_head_row_major",
-                               "nemochonk::mtp: Q4_0 draft head fell back to row_major (low VRAM)");
+    try {
+        if (use_s8tc) {
+            draft_head_q4_arena_.resize(s8tc_bytes, stream);
+            kernels::dense::pack_dense_to_q4_0_s8tc_chunked(src, draft_head_q4_arena_.data(), stream);
+            d.layout = weights::DenseLayout::s8tc_16x32;
+            draft_head_q4_bytes_ = s8tc_bytes;
+        } else {
+            if (s8tc_eligible) {
+                perf::state().note("mtp_q4_head_row_major",
+                                   "nemochonk::mtp: Q4_0 draft head fell back to row_major (low VRAM)");
+            }
+            draft_head_q4_arena_.resize(need_bytes, stream);
+            kernels::dense::pack_dense_to_q4_0(src, draft_head_q4_arena_.data(), stream);
+            d.layout = weights::DenseLayout::row_major;
+            draft_head_q4_bytes_ = need_bytes;
         }
-        draft_head_q4_arena_ = cuda::Arena(need_bytes);
-        kernels::dense::pack_dense_to_q4_0(src, draft_head_q4_arena_.data(), stream);
-        d.layout = weights::DenseLayout::row_major;
-        draft_head_q4_bytes_ = need_bytes;
+    } catch (const admission::Exhausted&) {
+        draft_head_q4_arena_.resize(0, stream);
+        draft_head_q4_bytes_ = 0;
+        perf::state().note("mtp_q4_head_oom",
+                           "nemochonk::mtp: Q4_0 draft head allocation exhausted VRAM; using full head");
+        return src_full;
     }
     kernels::dense::q8_1_prewarm_scratch(stream);
     d.data = draft_head_q4_arena_.data();

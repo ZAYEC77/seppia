@@ -148,7 +148,7 @@ void MtpSlotPool::init(const MtpSlotPoolSpec& spec, int requested_slots,
             pending_table_bytes > 0 ? aligned_offset(b, pending_table_bytes) : 0;
         const std::size_t o_bt = bt_bytes > 0 ? aligned_offset(b, bt_bytes) : 0;
 
-        arena_.resize(b.used_bytes(k_align_bytes));
+        arena_.resize(b.used_bytes(k_align_bytes), stream);
         if (arena_.capacity_bytes() > 0) {
             CUDA_CHECK(cudaMemsetAsync(arena_.data(), 0, arena_.capacity_bytes(), s));
         }
@@ -223,7 +223,7 @@ void MtpSlotPool::init(const MtpSlotPoolSpec& spec, int requested_slots,
     const std::size_t o_pending =
         pending_table_bytes > 0 ? aligned_offset(b, pending_table_bytes) : 0;
 
-    arena_.resize(b.used_bytes(k_align_bytes));
+    arena_.resize(b.used_bytes(k_align_bytes), stream);
     if (arena_.capacity_bytes() > 0) {
         CUDA_CHECK(cudaMemsetAsync(arena_.data(), 0, arena_.capacity_bytes(), s));
     }
@@ -295,8 +295,10 @@ void MtpSlotPool::retain_slot_prefix(int32_t slot_id, int prefix_tokens,
         }
     }
     if (last_h_bf16_dev != nullptr && v.pending_h_bf16 != nullptr && spec_.pending_h_bytes > 0) {
-        CUDA_CHECK(cudaMemcpyAsync(v.pending_h_bf16, last_h_bf16_dev, spec_.pending_h_bytes,
-                                   cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream)));
+        if (last_h_bf16_dev != v.pending_h_bf16) {
+            CUDA_CHECK(cudaMemcpyAsync(v.pending_h_bf16, last_h_bf16_dev, spec_.pending_h_bytes,
+                                       cudaMemcpyDeviceToDevice, static_cast<cudaStream_t>(stream)));
+        }
         v.pending_h_pos = last_pos;
     } else {
         v.pending_h_pos = -1;
@@ -366,7 +368,7 @@ void MtpBatchStaging::init(Stream stream) {
     const std::size_t o_params = aligned_offset(b, sizeof(MtpBatchParams));
     const std::size_t o_step_toks =
         aligned_offset(b, static_cast<std::size_t>(k_max_batch_slots) * sizeof(int32_t));
-    dev_arena_.resize(b.used_bytes(k_align_bytes));
+    dev_arena_.resize(b.used_bytes(k_align_bytes), stream);
     CUDA_CHECK(
         cudaMemsetAsync(dev_arena_.data(), 0, dev_arena_.capacity_bytes(),
                         static_cast<cudaStream_t>(stream)));

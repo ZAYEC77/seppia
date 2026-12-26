@@ -17,6 +17,7 @@
 #include "kernels/moe/moe.h"
 #include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
+#include "models/common/host_table_uva.h"
 #include "models/common/kv_resident.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
@@ -59,7 +60,7 @@ inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_max_checkpoint_slots = models::k_max_checkpoint_slots;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
 inline constexpr int k_lm_head_strip_rows = 8;
-inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
+inline constexpr int k_evict_tree_m = draft::DraftCostModel::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr int k_short_prefill_tokens = 16;
@@ -345,7 +346,7 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::unique_ptr<SpillMoe> spill_moe;
-    model::MoeCacheBank moe_cache;
+    model::MoeCache moe_cache;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
@@ -356,8 +357,7 @@ struct Weights {
     weights::Dense lm_head{};
     std::vector<LayerWeights> layers;
 
-    cuda::PinnedHost ple_uva_pinned;
-    const void* ple_uva_dev_ptr = nullptr;
+    models::HostTableUvaSlices ple_uva;
     kernels_q4::PleDeviceParams ple_dev_params{};
     PleHostTable ple_table;
     bool has_ple_table = false;
@@ -428,7 +428,7 @@ struct State {
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_conv_in_stash{};
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_a_stash{};
     std::array<std::vector<__nv_bfloat16*>, 2> gdn_b_stash{};
-    std::array<kernels::gdn::CommitLayerDesc*, 2> dev_gdn_commit_descs{};
+    std::array<kernels::gdn::CommitLayerArgs*, 2> dev_gdn_commit_descs{};
     __nv_bfloat16* ple_conv_in_stash = nullptr;
     std::array<__nv_bfloat16*, kv::k_max_full_visits> qsa_k_idx_stash{};
     std::array<void*, kv::k_max_full_visits> seal_kv_stash{};
@@ -504,6 +504,7 @@ struct State {
     models::Sampler batch_sampler;
 
     cuda::Arena fixed_io_arena;
+    cuda::DeviceBuffer q8_workspace;
     StepInDev* step_in_dev = nullptr;
     StepOutDev* step_out_dev = nullptr;
     kernels::TreeSpec* dev_tree_spec = nullptr;
@@ -559,19 +560,27 @@ struct State {
     std::array<cuda::Event, 2> ple_ready_event;
     std::array<cuda::Event, 2> ple_consumed_event;
     std::array<cuda::Event, 2> ple_host_done;
-    std::array<bool, 2> ple_host_in_flight = {false, false};
-    std::array<bool, 2> ple_dev_in_use = {false, false};
+    std::array<cuda::Event, 2> tree_spec_ready_ev;
+    std::array<cuda::Event, 2> tree_spec_d2h_ev;
+    std::array<const void*, 2> tree_spec_shadow_src = {nullptr, nullptr};
     std::array<cuda::PinnedHost, 2> ple_host_ring;
     std::array<cuda::DeviceBuffer, 2> ple_dev_raw;
-    int ple_ring_slot = 0;
-    int ple_active_slot = 0;
+    std::array<cuda::PinnedHost, 2> ple_inv_host;
+    std::array<cuda::DeviceBuffer, 2> ple_inv_dev;
+    PleStagingRing ple_ring;
     int ple_device_id = 0;
     int ple_max_stage_tokens = 0;
     std::size_t ple_row_bytes = 0;
     PlePrefetchWorker ple_prefetch;
 
+    bool has_ple_staging_ring() const noexcept {
+        return static_cast<bool>(ple_host_ring[0]) && static_cast<bool>(ple_host_ring[1]) &&
+               static_cast<bool>(ple_dev_raw[0]) && static_cast<bool>(ple_dev_raw[1]);
+    }
+
     cuda::PinnedHost io_pinned;
     draft::TreeDraftMeta* host_tree_meta_pinned = nullptr;
+    std::array<kernels::TreeSpec*, 2> host_tree_spec_ring = {nullptr, nullptr};
     int32_t* host_ple_prev_ring = nullptr;
     int ple_prev_ring_slot = 0;
     int32_t* host_out_token_pinned = nullptr;
@@ -637,6 +646,7 @@ class Qwen4Runtime final : public ModelRuntime {
     }
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override {
         return kv_cache_bytes(state_->kv_fmt, ctx_tokens, model_);
@@ -675,8 +685,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
-    int grow_kv_pages(int target_pages) override;
-    int shrink_kv_pages(int target_pages) override;
+    int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
+    int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
@@ -731,12 +741,12 @@ class Qwen4Runtime final : public ModelRuntime {
                               const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
-    void clear_caches() override { clear_all_graphs(); }
+    void clear_caches() override;
     SpillStats spill_stats() const noexcept override;
     void bind_expert_dispatch(bool direct) override {
         step_graphs_.bind_experts(direct, stream_.get());
     }
-    model::MoeCacheBank* expert_cache() noexcept override {
+    model::MoeCache* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }
     ElasticCacheState elastic_cache_state() const noexcept override {
@@ -795,11 +805,19 @@ class Qwen4Runtime final : public ModelRuntime {
     void init_pruned_unembed();
     void ensure_kv_capacity(int needed_tokens);
     void set_kv_mapped_tokens(int target_tokens);
-    void grow_kv_mapped(int target_tokens);
-    void shrink_kv_mapped(int target_tokens);
+    void grow_kv_mapped(int target_tokens, int min_target_tokens = 0);
+    void shrink_kv_mapped(int target_tokens, bool release_to_driver = false);
     void stage_ple_from_slot(int slot, int slot_id, std::span<const int32_t> tokens);
+    void stage_ple_rows_deduped(int slot, std::span<const int32_t> row_ids, int n_tokens,
+                                Stream copy_stream);
     void stage_ple_slot0_for_step(std::span<const int32_t> tokens);
     bool allow_staged_ple_graph() const noexcept;
+    void drain_ple_staging() noexcept;
+    std::size_t effective_vram_bytes() const noexcept {
+        return cfg_.memory_plan.vram_budget_bytes
+                   ? std::min(cfg_.facts.vram_bytes, *cfg_.memory_plan.vram_budget_bytes)
+                   : cfg_.facts.vram_bytes;
+    }
     void submit_ple_prefetch_rows(int slot, std::vector<int32_t> row_ids);
     void submit_ple_prefetch(int slot, std::span<const int32_t> tokens,
                              std::span<const int32_t> prev_tokens);
@@ -932,7 +950,7 @@ class Qwen4Runtime final : public ModelRuntime {
     int num_taps_ = 0;
     bool wants_raw_hc_ = false;
     model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
-    draft::DraftPolicy solo_draft_policy_{};
+    draft::DraftCostModel solo_draft_policy_{};
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;
 };

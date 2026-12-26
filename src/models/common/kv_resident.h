@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -28,6 +29,7 @@ struct KvResidentConfig {
     int resident_pages = 0;
     int initial_pages = 0;
     int max_active_slots = 1;
+    int page_tokens = kernels::attn::k_kv_resident_page_tokens;
     int sparse_block_tokens = 4;
     int max_selected_blocks_per_row = 512;
     int max_step_rows = 16;
@@ -35,6 +37,47 @@ struct KvResidentConfig {
     std::span<const KvResidentPlaneSpec> planes{};
     std::size_t headroom_bytes = 0;
 };
+
+struct KvResidentPackView {
+    const int32_t* res_table = nullptr;
+    int res_table_pages = 0;
+    const uint64_t* host_chunks = nullptr;
+    int host_slab_pages = k_kv_resident_slab_pages;
+    std::size_t host_k_slab_offset_bytes = 0;
+    std::size_t host_v_slab_offset_bytes = 0;
+    std::size_t host_aux_slab_offset_bytes = 0;
+    int64_t host_k_page_stride_bytes = 0;
+    int64_t host_v_page_stride_bytes = 0;
+    int64_t host_aux_page_stride_bytes = 0;
+};
+static_assert(std::is_trivially_copyable_v<KvResidentPackView>);
+static_assert(!std::is_polymorphic_v<KvResidentPackView>);
+
+struct KvResidentStageTarget {
+    void* k = nullptr;
+    void* v = nullptr;
+    void* aux = nullptr;
+    const int32_t* identity_block_table = nullptr;
+    int capacity_pages = 0;
+    int page_tokens = kernels::attn::k_kv_resident_page_tokens;
+    int sparse_block_tokens = 1;
+};
+static_assert(std::is_trivially_copyable_v<KvResidentStageTarget>);
+static_assert(!std::is_polymorphic_v<KvResidentStageTarget>);
+
+struct KvResidentPrefillSlice {
+    int row_offset = 0;
+    int num_rows = 0;
+    void* k_cache = nullptr;
+    void* v_cache = nullptr;
+    void* aux_cache = nullptr;
+    const int32_t* res_table = nullptr;
+    int res_table_pages = 0;
+    bool is_linear_staged = false;
+    bool is_dense_prefix = false;
+};
+static_assert(std::is_trivially_copyable_v<KvResidentPrefillSlice>);
+static_assert(!std::is_polymorphic_v<KvResidentPrefillSlice>);
 
 struct KvResidentStats {
     bool is_active = false;
@@ -62,7 +105,10 @@ class KvResident {
     bool is_active() const noexcept { return active_; }
     bool uses_pinned_slabs() const noexcept;
     int max_pages() const noexcept { return max_pages_; }
+    int page_tokens() const noexcept { return page_tokens_; }
+    int layer_sparse_block_tokens(int layer) const;
     const int32_t* res_table(int layer) const;
+    KvResidentPackView pack_view(int layer) const;
 
     int ensure_pages(int target_pages, Stream compute_stream);
     void reset_maps(Stream compute_stream);
@@ -84,6 +130,12 @@ class KvResident {
                                bool read_only_verify, void* vram_k, void* vram_v, void* vram_aux,
                                Stream compute_stream);
 
+    void prefill_stage_and_d2h(int layer, int first_page, int num_pages, bool preserve_first_page,
+                               const int32_t* block_table_dev,
+                               std::span<const int32_t> host_slot_pages, void* vram_k, void* vram_v,
+                               void* vram_aux, Stream compute_stream,
+                               const std::function<void(const KvResidentStageTarget&)>& pack_fn);
+
     void prefill_pack_and_d2h(int layer, kv::Format fmt, const kernels::attn::GqaShape& shape,
                               const void* k, const void* v, int tokens, int pos0,
                               const int32_t* block_table_dev,
@@ -91,6 +143,12 @@ class KvResident {
                               void* vram_aux, Stream compute_stream);
 
     void measure_prefill_stage(int layer, nn::Ctx& c) const;
+    void run_prefill_staged(int layer, int pos0, int num_rows, int kv_len,
+                            const int32_t* block_table_dev, int max_pages,
+                            const int32_t* selected_blocks, int top_blocks, int budget_tokens,
+                            void* vram_k, void* vram_v, void* vram_aux, nn::Ctx& c,
+                            const std::function<void(const KvResidentPrefillSlice&)>& attn_fn,
+                            bool allow_transient_stage = true);
     void run_prefill(int layer, const kernels::attn::GqaPrefill& pf, void* vram_k, void* vram_v,
                      void* vram_aux, nn::Ctx& c, bool allow_transient_stage = true);
 
@@ -137,19 +195,22 @@ class KvResident {
     StageView stage_prefill_dense(int layer, const int32_t* block_table_dev, int num_pages,
                                   const void* vram_k, const void* vram_v, const void* vram_aux,
                                   Stream compute_stream);
-    std::span<const int32_t> plan_sparse_prefill_spans(int pos0, int num_rows,
+    std::span<const int32_t> plan_sparse_prefill_spans(int layer, int pos0, int num_rows,
                                                        const int32_t* selected_blocks,
                                                        int top_blocks, int max_pages, int row_align,
                                                        Stream compute_stream);
     void flush_slab_slice_d2h(int layer, int buf_idx, int stage_start, int count, int first_hpid);
 
     bool active_ = false;
+    int device_ = -1;
     int max_pages_ = 0;
     int resident_pages_ = 0;
+    int page_tokens_ = kernels::attn::k_kv_resident_page_tokens;
     int sparse_block_tokens_ = 4;
     int prefill_stage_pages_ = 0;
     std::size_t headroom_bytes_ = 0;
     Stream bound_compute_stream_ = nullptr;
+    std::mutex ensure_mu_;
 
     std::vector<std::variant<cuda::MappedHost, cuda::PinnedHost>> slabs_;
     KvResidentMirrorCore mirror_{};
@@ -174,10 +235,12 @@ class KvResident {
     cuda::OwnedStream copy_stream_;
     cuda::Event stage_ready_ev_[2]{};
     cuda::Event d2h_done_ev_[2]{};
+    cuda::Event chunks_h2d_ev_{};
     cuda::Event stats_ev_{};
     cuda::Event plan_ev_{};
     bool d2h_pending_compute_[2]{false, false};
     bool d2h_pending_host_[2]{false, false};
+    bool chunks_h2d_pending_ = false;
     bool stats_copy_pending_ = false;
     int stage_buf_idx_ = 0;
     int solo_slot_ring_idx_ = 0;

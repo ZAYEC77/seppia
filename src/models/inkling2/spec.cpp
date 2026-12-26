@@ -843,6 +843,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
     }
 
     const Stream s = stream_.get();
+    kernels::dense::Q8WorkspaceScope q8_scope(state_->q8_workspace.data(),
+                                              state_->q8_workspace.bytes());
     auto* host_blk = static_cast<MappedControlBlock*>(chain_host_.data());
     auto* dev_blk = static_cast<MappedControlBlock*>(chain_host_.device_ptr());
     const head::SamplingParams sp = to_sampling_params(sampling);
@@ -911,7 +913,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
 
     const bool can_wide_verify = !forced && !modifier.has_penalties() && has_width(8) &&
                                  (scratch_->max_prefill_chunk >= 16);
-    const WideVerifyPolicy wide_policy{8, 15, draft::k_suffix_wide_max_tokens, true};
+    const WideVerifyConfig wide_policy{8, 15, draft::k_suffix_wide_max_tokens, true};
 
     const TreeHwConfig tree_hw_cfg{
         .base_hw_ready = drafter.supports_tree_mode() && has_width(k_inkling2_max_tree_nodes) &&

@@ -1,5 +1,6 @@
 #include "models/common/dflash2/internal.h"
 
+#include "core/admission.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
@@ -215,6 +216,9 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
     int tree_wide_win_ = 8;
 };
 
+static_assert(
+    !std::is_same_v<decltype(&HybridDFlash2::clear_caches), void (draft::Drafter::*)()>);
+
 
 }  // namespace
 
@@ -328,12 +332,32 @@ void DFlash2::sync_active_shortlist(Stream stream) {
     if (t >= num_tiers_ - 1) return;
     ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
     if (st.synced_gen == hot_gen_[static_cast<std::size_t>(t)]) return;
+    auto wait_slot = [&](std::size_t slot_idx) {
+        if (shortlist_h2d_inflight_[slot_idx] && shortlist_h2d_ev_[slot_idx]) {
+            cuda::sync_stage(shortlist_h2d_ev_[slot_idx]);
+            shortlist_h2d_inflight_[slot_idx] = false;
+        }
+    };
+    auto record_slot = [&](std::size_t slot_idx) {
+        if (!shortlist_h2d_ev_[slot_idx]) {
+            shortlist_h2d_ev_[slot_idx] = cuda::Event::create(cudaEventDisableTiming);
+        }
+        try {
+            shortlist_h2d_ev_[slot_idx].record(stream);
+            shortlist_h2d_inflight_[slot_idx] = true;
+        } catch (...) {
+            cuda::drain_teardown(stream);
+            shortlist_h2d_inflight_[slot_idx] = false;
+            throw;
+        }
+    };
     if (exl3_strip_mode_) {
         if (st.strip_map_dev == nullptr) return;
         const int pruned_tiers = num_tiers_ - 1;
         const std::size_t slot_idx =
             static_cast<std::size_t>(shortlist_pin_phase_ * pruned_tiers + t);
         shortlist_pin_phase_ ^= 1;
+        wait_slot(slot_idx);
         auto* pin = reinterpret_cast<int32_t*>(shortlist_hot_pinned_.data()) +
                     slot_idx * k_exl3_shortlist_hot_strips;
         std::memcpy(pin, hot_ring_[static_cast<std::size_t>(t)].data(),
@@ -342,17 +366,21 @@ void DFlash2::sync_active_shortlist(Stream stream) {
             st.strip_map_dev + st.hot_offset, pin,
             static_cast<std::size_t>(k_exl3_shortlist_hot_strips) * sizeof(int32_t),
             cudaMemcpyHostToDevice, stream));
+        record_slot(slot_idx);
         st.synced_gen = hot_gen_[static_cast<std::size_t>(t)];
         return;
     }
     if (st.row_map_dev == nullptr) return;
+    const std::size_t slot_idx = static_cast<std::size_t>(t);
+    wait_slot(slot_idx);
     auto* pin = reinterpret_cast<int32_t*>(shortlist_hot_pinned_.data()) +
-                static_cast<std::size_t>(t) * k_shortlist_hot_slots;
+                slot_idx * k_shortlist_hot_slots;
     std::memcpy(pin, hot_ring_[static_cast<std::size_t>(t)].data(),
                 static_cast<std::size_t>(k_shortlist_hot_slots) * sizeof(int32_t));
     CUDA_CHECK(cudaMemcpyAsync(st.row_map_dev + st.hot_offset, pin,
                                static_cast<std::size_t>(k_shortlist_hot_slots) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
+    record_slot(slot_idx);
     st.synced_gen = hot_gen_[static_cast<std::size_t>(t)];
 }
 
@@ -454,7 +482,7 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
                                        sizeof(__nv_bfloat16),
                                    cudaMemcpyDeviceToDevice, stream));
         kernels::set_commit_pos(params_dev_, static_cast<int64_t>(start_pos), stream);
-        commit_graphs_[static_cast<std::size_t>(rows - 1)].launch(stream);
+        launch_commit_graph(rows, stream);
         length_ = start_pos + rows;
         return;
     }
@@ -473,7 +501,7 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
                 cudaMemcpyDeviceToDevice, stream));
             kernels::set_commit_pos(params_dev_, static_cast<int64_t>(start_pos + off_start + s),
                                     stream);
-            commit_graphs_[static_cast<std::size_t>(n - 1)].launch(stream);
+            launch_commit_graph(n, stream);
         }
     };
 
@@ -518,10 +546,7 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
     if (use_tree) {
         const int max_nodes_tier = (target_nodes <= 16) ? 0 : 1;
         if (use_cuda_graphs_ && graph_ready_) {
-            ensure_tree_graph(stream, max_nodes_tier);
-            draft_tree_graphs_[static_cast<std::size_t>(active_tier_)]
-                              [static_cast<std::size_t>(max_nodes_tier)]
-                                  .launch(stream);
+            launch_tree_graph(max_nodes_tier, target_nodes, stream);
         } else {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
             run_draft_pass(c, active_tier_, true, 0, 0, target_nodes);
@@ -534,16 +559,129 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
     }
 }
 
+void DFlash2::clear_caches() {
+    if (batch_pending_slots_ > 0 && batch_draft_done_) {
+        cuda::sync_download(batch_draft_done_);
+        batch_pending_slots_ = 0;
+    }
+    if (batch_commit_h2d_inflight_ && batch_commit_h2d_done_) {
+        cuda::sync_stage(batch_commit_h2d_done_);
+        batch_commit_h2d_inflight_ = false;
+    }
+    if (batch_draft_h2d_inflight_ && batch_draft_h2d_done_) {
+        cuda::sync_stage(batch_draft_h2d_done_);
+        batch_draft_h2d_inflight_ = false;
+    }
+    if (last_stream_) cuda::sync_setup(last_stream_);
+    cuda::release_graphs_and_trim(last_stream_, [&] {
+        for (auto& g : draft_graphs_) g.destroy_handles();
+        for (auto& tier : draft_tree_graphs_) {
+            for (auto& g : tier) g.destroy_handles();
+        }
+        for (auto& g : commit_graphs_) g.destroy_handles();
+    });
+    tree_graph_ready_.fill(false);
+    batch_draft_graphs_.clear(last_stream_);
+    batch_commit_graphs_.clear(last_stream_);
+}
+
+void DFlash2::launch_commit_graph(int rows, Stream stream) {
+    auto emit_eager = [&]() {
+        nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        run_commit(c, commit_taps_stage_dev_, rows, &params_dev_->commit_start_pos, 0);
+    };
+    auto& g = commit_graphs_[static_cast<std::size_t>(rows - 1)];
+    if (!g.is_ready()) {
+        try {
+            g.capture(stream, emit_eager);
+            g.instantiate(stream);
+        } catch (const admission::Exhausted&) {
+            g.reset();
+            cuda::trim_device_mem_pools(stream);
+            perf::state().note("dflash2_graph_recapture_eager",
+                               "vram pressure during commit graph recapture");
+            emit_eager();
+            return;
+        }
+    }
+    try {
+        g.launch(stream);
+    } catch (const admission::Exhausted&) {
+        const bool already_launched = g.has_replayed();
+        g.reset();
+        cuda::trim_device_mem_pools(stream);
+        perf::state().note("dflash2_graph_recapture_eager",
+                           "vram pressure during commit graph launch");
+        if (!already_launched) emit_eager();
+    }
+}
+
 void DFlash2::launch_draft_graph(Stream stream) {
+    auto emit_eager = [&]() {
+        nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        run_draft_pass(c, active_tier_, false);
+    };
     auto& g = draft_graphs_[static_cast<std::size_t>(active_tier_)];
     if (!g.is_ready()) {
-        g.capture(stream, [this, stream]() {
-            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-            run_draft_pass(c, active_tier_, false);
-        });
-        g.instantiate(stream);
+        try {
+            g.capture(stream, emit_eager);
+            g.instantiate(stream);
+        } catch (const admission::Exhausted&) {
+            g.reset();
+            cuda::trim_device_mem_pools(stream);
+            perf::state().note("dflash2_graph_recapture_eager",
+                               "vram pressure during draft graph recapture");
+            emit_eager();
+            return;
+        }
     }
-    g.launch(stream);
+    try {
+        g.launch(stream);
+    } catch (const admission::Exhausted&) {
+        const bool already_launched = g.has_replayed();
+        g.reset();
+        cuda::trim_device_mem_pools(stream);
+        perf::state().note("dflash2_graph_recapture_eager",
+                           "vram pressure during draft graph launch");
+        if (!already_launched) emit_eager();
+    }
+}
+
+void DFlash2::launch_tree_graph(int max_nodes_tier, int target_nodes, Stream stream) {
+    const int tier_idx = (max_nodes_tier > 0) ? 1 : 0;
+    const int tier_nodes = (tier_idx == 0) ? 16 : seppia::kernels::k_max_tree_nodes;
+    auto emit_eager = [&]() {
+        nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        run_draft_pass(c, active_tier_, true, 0, 0, target_nodes);
+    };
+    auto& g = draft_tree_graphs_[static_cast<std::size_t>(active_tier_)]
+                                [static_cast<std::size_t>(tier_idx)];
+    if (!g.is_ready()) {
+        try {
+            g.capture(stream, [this, stream, tier_nodes]() {
+                nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                run_draft_pass(c, active_tier_, true, 0, 0, tier_nodes);
+            });
+            g.instantiate(stream);
+        } catch (const admission::Exhausted&) {
+            g.reset();
+            cuda::trim_device_mem_pools(stream);
+            perf::state().note("dflash2_graph_recapture_eager",
+                               "vram pressure during tree graph recapture");
+            emit_eager();
+            return;
+        }
+    }
+    try {
+        g.launch(stream);
+    } catch (const admission::Exhausted&) {
+        const bool already_launched = g.has_replayed();
+        g.reset();
+        cuda::trim_device_mem_pools(stream);
+        perf::state().note("dflash2_graph_recapture_eager",
+                           "vram pressure during tree graph launch");
+        if (!already_launched) emit_eager();
+    }
 }
 
 void DFlash2::rebuild_hot_mask() noexcept {
@@ -713,13 +851,10 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         evict_nodes);
         }
         sync_active_shortlist(stream);
-        commit_graphs_[static_cast<std::size_t>(commit_rows - 1)].launch(stream);
+        launch_commit_graph(commit_rows, stream);
         if (use_tree) {
             const int max_nodes_tier = (target_nodes <= 16) ? 0 : 1;
-            ensure_tree_graph(stream, max_nodes_tier);
-            draft_tree_graphs_[static_cast<std::size_t>(active_tier_)]
-                              [static_cast<std::size_t>(max_nodes_tier)]
-                                  .launch(stream);
+            launch_tree_graph(max_nodes_tier, target_nodes, stream);
         } else {
             launch_draft_graph(stream);
         }
@@ -853,7 +988,7 @@ void DFlash2::set_max_verify_nodes(int max_nodes) noexcept {
         for (auto& g : tier) g.reset();
     }
     tree_graph_ready_.fill(false);
-    batch_draft_graphs_.clear();
+    batch_draft_graphs_.clear(last_stream_);
 }
 
 void DFlash2::set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept {

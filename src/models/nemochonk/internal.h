@@ -309,7 +309,7 @@ struct Weights {
     EmbedResidency embed_residency = EmbedResidency::vram;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::unique_ptr<SpillMoe> spill_moe;
-    model::MoeCacheBank moe_cache;
+    model::MoeCache moe_cache;
     int mtp_spill_index = -1;
     std::filesystem::path mtp_spill_source_path;
     int moe_host_layers = 0;
@@ -412,11 +412,13 @@ struct State {
     std::vector<__nv_bfloat16*> gdp_conv_in_stash;
     std::vector<__nv_bfloat16*> gdp_a_stash;
     std::vector<__nv_bfloat16*> gdp_b_stash;
-    kernels_nc::GdpCommitLayerDesc* dev_gdp_commit_descs = nullptr;
+    kernels_nc::GdpCommitLayerArgs* dev_gdp_commit_descs = nullptr;
     kernels::TreeCommit* dev_flush_tree_commit = nullptr;
     kernels::SlotInput* dev_flush_slots = nullptr;
     int32_t* dev_flush_accepted = nullptr;
     kernels::SlotTreeCommit* dev_flush_commits = nullptr;
+    cuda::Event ev_flush_h2d_done;
+    bool flush_h2d_in_flight = false;
     PendingGdpState pending_gdp{};
 
     cuda::OwnedStream prefetch_stream_;
@@ -440,6 +442,7 @@ struct State {
     int64_t win_slot_stride = 0;
 
     cuda::Arena slot_meta_arena;
+    cuda::DeviceBuffer q8_workspace;
     int32_t* dev_block_tables = nullptr;
     int32_t* dev_batch_tokens = nullptr;
     kernels::SlotInput* dev_batch_slots = nullptr;
@@ -500,6 +503,10 @@ struct State {
     kernels::head::AcceptResult* host_accept_pinned = nullptr;
     kernels::TreeCommit* host_tree_commit_pinned = nullptr;
     int32_t* host_tree_emitted_pinned = nullptr;
+    kernels::TreeCommit* host_flush_tree_commit_pinned = nullptr;
+    kernels::SlotInput* host_flush_slots_pinned = nullptr;
+    int32_t* host_flush_accepted_pinned = nullptr;
+    kernels::SlotTreeCommit* host_flush_commits_pinned = nullptr;
     uint32_t* host_bitmask_pinned = nullptr;
 
     cuda::Arena taps_arena;
@@ -583,8 +590,9 @@ class NemochonkRuntime final : public ModelRuntime {
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
-    int grow_kv_pages(int target_pages) override;
-    int shrink_kv_pages(int target_pages) override;
+    int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
+    int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
 
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
@@ -648,7 +656,7 @@ class NemochonkRuntime final : public ModelRuntime {
     void bind_expert_dispatch(bool direct) override {
         step_graphs_.bind_experts(direct, stream_.get());
     }
-    model::MoeCacheBank* expert_cache() noexcept override {
+    model::MoeCache* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }
     ElasticCacheState elastic_cache_state() const noexcept override {
@@ -674,7 +682,7 @@ class NemochonkRuntime final : public ModelRuntime {
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }  // dead-wiring-ok: test-hook
 
     void flush_pending_gdp_if_needed(Stream s);
-    void invalidate_step_graphs() noexcept { step_graphs_.clear(); }
+    void invalidate_step_graphs() noexcept { step_graphs_.clear(stream_.get()); }
 
     void emit_step_body(nn::Ctx& c, const StepGraphKey& key, int rows, int pos0,
                         const int64_t* pos_dev, const int32_t* tok_dev,
@@ -755,7 +763,7 @@ class NemochonkRuntime final : public ModelRuntime {
     std::unique_ptr<VisionEncoder> vision_;
     draft::Drafter* drafter_ = nullptr;
     MtpDrafter* mtp_drafter_ = nullptr;
-    draft::DraftPolicy solo_draft_policy_{};
+    draft::DraftCostModel solo_draft_policy_{};
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool graphs_enabled_ = true;

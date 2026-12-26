@@ -49,8 +49,18 @@ os::NvmlDevice lookup_nvml_device(const os::NvmlClient& nvml, int device) {
     } else {
         (void)cudaGetLastError();
     }
+    bool allow_index_fallback = !os::has_env("CUDA_VISIBLE_DEVICES");
+    if (allow_index_fallback && nvml.has_device_count()) {
+        unsigned int count = 0;
+        const os::NvmlReturn crc = nvml.device_count(&count);
+        const bool pci_order = env::str("CUDA_DEVICE_ORDER") == "PCI_BUS_ID";
+        allow_index_fallback =
+            nvml_available_status(crc) &&
+            os::nvml_index_fallback_safe(false, pci_order, count,
+                                         static_cast<unsigned int>(device));
+    }
     return nvml.lookup_device(has_pci ? pci : nullptr, has_uuid ? uuid : nullptr,
-                              static_cast<unsigned int>(device));
+                              static_cast<unsigned int>(device), allow_index_fallback);
 }
 
 std::size_t query_graph_pool_reserved_bytes(int device) noexcept {
@@ -179,6 +189,10 @@ std::optional<DeviceVramInfo> try_device_vram_info(int device) noexcept {
     }
 }
 
+std::optional<DeviceVramInfo> telemetry_vram_info(int device) noexcept {
+    return try_device_vram_info(device);
+}
+
 std::size_t available_vram_above_floor(int device, std::size_t floor_bytes) {
     if (device == -1) CUDA_CHECK(cudaGetDevice(&device));
     const auto free_bytes = free_device_bytes(device);
@@ -200,6 +214,36 @@ std::size_t available_vram_above_floor(int device, std::size_t floor_bytes) {
         return std::min(physical_headroom, cap_headroom);
     }
     return free_bytes > floor_bytes ? free_bytes - floor_bytes : 0;
+}
+
+std::optional<std::size_t> try_available_vram_above_floor(int device,
+                                                          std::size_t floor_bytes) noexcept {
+    try {
+        return available_vram_above_floor(device, floor_bytes);
+    } catch (...) {
+        (void)cudaGetLastError();
+        return std::nullopt;
+    }
+}
+
+std::size_t available_ram_above_floor(std::size_t floor_bytes) noexcept {
+    try {
+        (void)refresh_host_memory();
+        return admission::available_ram_above_floor(&memory_ledger(), os::host_mem_info(),
+                                                    floor_bytes);
+    } catch (...) {
+        return admission::available_ram_above_floor(nullptr, os::host_mem_info(), floor_bytes);
+    }
+}
+
+std::size_t graph_pool_reserved_bytes(int device) noexcept {
+    if (device == -1) {
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+    }
+    return query_graph_pool_reserved_bytes(device);
 }
 
 std::optional<std::size_t> nvml_free_bytes(int device) {

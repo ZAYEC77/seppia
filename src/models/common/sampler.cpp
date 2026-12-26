@@ -118,11 +118,15 @@ void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool recor
                     int first_slot) {
     WarmBatch batch{.slots = slots, .rows = slots, .first_slot = first_slot};
     prepare_batch(runtime, batch);
-    batch.head = WarmHead::masked;
-    prepare_batch(runtime, batch);
-    if (fast_head) {
-        batch.head = WarmHead::dense;
+    if (slots == 1 && first_slot == 0) {
+        batch.head = WarmHead::masked;
         prepare_batch(runtime, batch);
+    }
+    if (fast_head) {
+        if (slots == 1 && first_slot == 0) {
+            batch.head = WarmHead::dense;
+            prepare_batch(runtime, batch);
+        }
         batch.head = WarmHead::topk;
         prepare_batch(runtime, batch);
     }
@@ -138,7 +142,6 @@ void prepare_verify(ModelRuntime& runtime, int slots, int rows, bool fast_head, 
     prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps});
     if (fast_head) {
         prepare_batch(runtime, {slots, rows, WarmHead::topk, record_taps});
-        prepare_batch(runtime, {slots, rows, WarmHead::dense, record_taps});
     }
     if (use_tree) {
         prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps, true});
@@ -176,6 +179,7 @@ void LogitModifier::begin(const PenaltyBuf& buf, const Sampling& sampling,
             CUDA_CHECK(cudaMemcpyAsync(buf_.bias_vals_dev, buf_.bias_vals_host,
                                        static_cast<std::size_t>(num_biases_) * sizeof(float),
                                        cudaMemcpyHostToDevice, stream));
+            cuda::sync_setup(stream);
         }
     }
 
@@ -337,6 +341,17 @@ void apply_batch_bitmask(const BitmaskBuf& bm, float* logits_dev, int vocab,
                                  bm.stride_words, stream);
 }
 
+Sampler::~Sampler() noexcept {
+    if (stage_h2d_inflight_ && stage_h2d_ev_) {
+        cuda::drain_teardown(stage_h2d_ev_);
+        stage_h2d_inflight_ = false;
+    }
+    if (bias_h2d_inflight_ && bias_h2d_ev_) {
+        cuda::drain_teardown(bias_h2d_ev_);
+        bias_h2d_inflight_ = false;
+    }
+}
+
 std::size_t Sampler::per_slot_state_bytes(int vocab_size) noexcept {
     return sampler_per_slot_state_bytes(vocab_size);
 }
@@ -367,7 +382,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
         dev.add(static_cast<std::size_t>(k_max_active_slots) * sizeof(SlotSampling));
     const std::size_t off_mods =
         dev.add(static_cast<std::size_t>(k_max_active_slots) *
-                sizeof(kernels::head::SlotModifierDesc));
+                sizeof(kernels::head::SlotModifierArgs));
     const std::size_t off_draft =
         dev.add(static_cast<std::size_t>(k_max_spec_verify_rows) * sizeof(int32_t));
     const std::size_t off_out =
@@ -394,11 +409,11 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     const std::size_t off_hws = dev.add(head_wb.scratch_bytes);
     const std::size_t off_hzero = dev.add(head_wb.counter_bytes);
 
-    dev_arena_ = cuda::Arena(dev.bytes);
+    dev_arena_.resize(dev.bytes, stream);
     auto* dbase = static_cast<std::byte*>(dev_arena_.data());
     dev_slot_inputs_ = reinterpret_cast<SlotInput*>(dbase + off_in);
     dev_slot_sampling_ = reinterpret_cast<SlotSampling*>(dbase + off_samp);
-    dev_slot_modifiers_ = reinterpret_cast<kernels::head::SlotModifierDesc*>(dbase + off_mods);
+    dev_slot_modifiers_ = reinterpret_cast<kernels::head::SlotModifierArgs*>(dbase + off_mods);
     dev_draft_token_ids_ = reinterpret_cast<int32_t*>(dbase + off_draft);
     dev_sampled_tokens_ = reinterpret_cast<int32_t*>(dbase + off_out);
     dev_slot_accepted_tokens_ = reinterpret_cast<int32_t*>(dbase + off_acc);
@@ -417,7 +432,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     head_ws_.counter_bytes = head_wb.counter_bytes;
     CUDA_CHECK(cudaMemsetAsync(dev_slot_modifiers_, 0,
                                static_cast<std::size_t>(k_max_active_slots) *
-                                   sizeof(kernels::head::SlotModifierDesc),
+                                   sizeof(kernels::head::SlotModifierArgs),
                                stream));
     if (head_wb.counter_bytes > 0) {
         CUDA_CHECK(cudaMemsetAsync(head_ws_.counters, 0, head_wb.counter_bytes, stream));
@@ -430,7 +445,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
         host.add(static_cast<std::size_t>(k_max_active_slots) * sizeof(SlotSampling));
     const std::size_t hoff_mods =
         host.add(static_cast<std::size_t>(k_max_active_slots) *
-                 sizeof(kernels::head::SlotModifierDesc));
+                 sizeof(kernels::head::SlotModifierArgs));
     const std::size_t hoff_draft =
         host.add(static_cast<std::size_t>(k_max_spec_verify_rows) * sizeof(int32_t));
     const std::size_t hoff_out =
@@ -451,8 +466,18 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     const std::size_t hoff_bvals = host.add(static_cast<std::size_t>(max_slots_) *
                                             k_max_logit_bias * sizeof(float));
 
+    if (stage_h2d_inflight_ && stage_h2d_ev_) {
+        cuda::drain_teardown(stage_h2d_ev_);
+        stage_h2d_inflight_ = false;
+    }
+    if (bias_h2d_inflight_ && bias_h2d_ev_) {
+        cuda::drain_teardown(bias_h2d_ev_);
+        bias_h2d_inflight_ = false;
+    }
     host_pinned_ = cuda::PinnedHost{};
     host_pageable_.clear();
+    if (!stage_h2d_ev_) stage_h2d_ev_ = cuda::Event::create(cudaEventDisableTiming);
+    if (!bias_h2d_ev_) bias_h2d_ev_ = cuda::Event::create(cudaEventDisableTiming);
     auto pinned = cuda::try_pin(host.bytes, 0, nullptr,
                                 "slot_meta_pageable");
     if (pinned.has_value()) {
@@ -468,7 +493,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     host_slot_inputs_ = reinterpret_cast<SlotInput*>(host_base_ + hoff_in);
     host_slot_sampling_ = reinterpret_cast<SlotSampling*>(host_base_ + hoff_samp);
     host_slot_modifiers_ =
-        reinterpret_cast<kernels::head::SlotModifierDesc*>(host_base_ + hoff_mods);
+        reinterpret_cast<kernels::head::SlotModifierArgs*>(host_base_ + hoff_mods);
     host_draft_token_ids_ = reinterpret_cast<int32_t*>(host_base_ + hoff_draft);
     host_sampled_tokens_ = reinterpret_cast<int32_t*>(host_base_ + hoff_out);
     host_slot_accepted_tokens_ = reinterpret_cast<int32_t*>(host_base_ + hoff_acc);
@@ -479,7 +504,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,
     host_penalty_tokens_ = reinterpret_cast<int32_t*>(host_base_ + hoff_ptok);
     host_bias_ids_ = reinterpret_cast<int32_t*>(host_base_ + hoff_bids);
     host_bias_vals_ = reinterpret_cast<float*>(host_base_ + hoff_bvals);
-    std::fill_n(host_slot_modifiers_, k_max_active_slots, kernels::head::SlotModifierDesc{});
+    std::fill_n(host_slot_modifiers_, k_max_active_slots, kernels::head::SlotModifierArgs{});
 
     slot_penalties_.assign(static_cast<std::size_t>(max_slots_), SlotPenalty{});
     host_logprobs_.clear();
@@ -537,6 +562,10 @@ void Sampler::set_slot_modifiers(int slot_id, const Sampling& sampling,
 
     if (!sampling.logit_bias.empty()) {
         const std::size_t off = static_cast<std::size_t>(slot_id) * k_max_logit_bias;
+        if (bias_h2d_inflight_ && bias_h2d_ev_) {
+            cuda::sync_stage(bias_h2d_ev_);
+            bias_h2d_inflight_ = false;
+        }
         int32_t* const slot_host_ids = host_bias_ids_ + off;
         float* const slot_host_vals = host_bias_vals_ + off;
         for (const auto& [id, bias] : sampling.logit_bias) {
@@ -553,6 +582,14 @@ void Sampler::set_slot_modifiers(int slot_id, const Sampling& sampling,
             CUDA_CHECK(cudaMemcpyAsync(dev_bias_vals_ + off, slot_host_vals,
                                        static_cast<std::size_t>(sp.num_biases) * sizeof(float),
                                        cudaMemcpyHostToDevice, stream));
+            try {
+                bias_h2d_ev_.record(stream);
+                bias_h2d_inflight_ = true;
+            } catch (...) {
+                cuda::drain_teardown(stream);
+                bias_h2d_inflight_ = false;
+                throw;
+            }
         }
     }
 
@@ -584,6 +621,8 @@ void Sampler::set_slot_modifiers(int slot_id, const Sampling& sampling,
                                                static_cast<int>(chunk), 1, vocab_size_, stream);
             off += chunk;
             cuda::sync_download(stream);
+            stage_h2d_inflight_ = false;
+            bias_h2d_inflight_ = false;
         }
     }
 }
@@ -652,10 +691,14 @@ void Sampler::stage_request(const BatchRequest& req, Stream stream) {
     SEPPIA_CHECK(req.bucket_slots >= 1 && req.bucket_slots <= k_max_active_slots &&
                      req.active_slots >= 0 && req.active_slots <= req.bucket_slots,
                  "models::Sampler::stage_request: invalid slot counts");
+    if (stage_h2d_inflight_ && stage_h2d_ev_) {
+        cuda::sync_stage(stage_h2d_ev_);
+        stage_h2d_inflight_ = false;
+    }
     const int bucket_slots = req.bucket_slots;
     bool any_modifiers = false;
     for (int slot_idx = 0; slot_idx < bucket_slots; ++slot_idx) {
-        host_slot_modifiers_[slot_idx] = kernels::head::SlotModifierDesc{};
+        host_slot_modifiers_[slot_idx] = kernels::head::SlotModifierArgs{};
         if (slot_idx < req.active_slots) {
             host_slot_inputs_[slot_idx] = req.slots[static_cast<std::size_t>(slot_idx)];
             host_slot_sampling_[slot_idx] = req.sampling[static_cast<std::size_t>(slot_idx)];
@@ -694,7 +737,7 @@ void Sampler::stage_request(const BatchRequest& req, Stream stream) {
     if (any_modifiers) {
         CUDA_CHECK(cudaMemcpyAsync(
             dev_slot_modifiers_, host_slot_modifiers_,
-            static_cast<std::size_t>(bucket_slots) * sizeof(kernels::head::SlotModifierDesc),
+            static_cast<std::size_t>(bucket_slots) * sizeof(kernels::head::SlotModifierArgs),
             cudaMemcpyHostToDevice, stream));
     }
 
@@ -722,6 +765,16 @@ void Sampler::stage_request(const BatchRequest& req, Stream stream) {
         CUDA_CHECK(cudaMemcpyAsync(dev_bitmasks_, host_bitmasks_, copy_bytes,
                                    cudaMemcpyHostToDevice, stream));
     }
+    if (stage_h2d_ev_) {
+        try {
+            stage_h2d_ev_.record(stream);
+            stage_h2d_inflight_ = true;
+        } catch (...) {
+            cuda::drain_teardown(stream);
+            stage_h2d_inflight_ = false;
+            throw;
+        }
+    }
 }
 
 void Sampler::stage_prefill_slot(int32_t slot_id, int start_pos, int token_count, Stream stream) {
@@ -729,6 +782,10 @@ void Sampler::stage_prefill_slot(int32_t slot_id, int start_pos, int token_count
     SEPPIA_CHECK(slot_id >= 0 && slot_id < max_slots_ && token_count >= 1 &&
                      token_count <= max_rows_,
                  "models::Sampler::stage_prefill_slot: invalid slot or token_count");
+    if (stage_h2d_inflight_ && stage_h2d_ev_) {
+        cuda::sync_stage(stage_h2d_ev_);
+        stage_h2d_inflight_ = false;
+    }
     host_slot_inputs_[0] = SlotInput{
         .slot_id = slot_id,
         .token_id = 0,
@@ -743,6 +800,16 @@ void Sampler::stage_prefill_slot(int32_t slot_id, int start_pos, int token_count
     host_slot_accepted_tokens_[0] = token_count;
     CUDA_CHECK(cudaMemcpyAsync(dev_slot_accepted_tokens_, host_slot_accepted_tokens_,
                                sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    if (stage_h2d_ev_) {
+        try {
+            stage_h2d_ev_.record(stream);
+            stage_h2d_inflight_ = true;
+        } catch (...) {
+            cuda::drain_teardown(stream);
+            stage_h2d_inflight_ = false;
+            throw;
+        }
+    }
 }
 
 void Sampler::emit_apply_and_sample(float* logits_dev, int64_t logits_stride_elems,
@@ -822,6 +889,8 @@ void Sampler::commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, S
                                            evicted, -1, vocab_size_, stream);
     }
     cuda::sync_download(stream);
+    stage_h2d_inflight_ = false;
+    bias_h2d_inflight_ = false;
 }
 
 BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
@@ -847,6 +916,8 @@ BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
         }
     }
     cuda::sync_download(stream);
+    stage_h2d_inflight_ = false;
+    bias_h2d_inflight_ = false;
 
     bool any_logprobs = false;
     for (int b = 0; b < req.active_slots; ++b) {

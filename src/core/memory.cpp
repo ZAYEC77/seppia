@@ -147,9 +147,19 @@ void check_pin_status(cudaError_t status, const char* operation) {
     switch (classify_pin_status(static_cast<int>(status))) {
         case PinStatus::ok:
             return;
-        case PinStatus::exhausted:
+        case PinStatus::exhausted: {
             (void)cudaGetLastError();
+            if (status == cudaErrorOperatingSystem) {
+                const cudaError_t probe = cudaStreamQuery(nullptr);
+                if (probe != cudaSuccess && probe != cudaErrorNotReady) {
+                    (void)cudaGetLastError();
+                    if (is_fatal_error(probe)) {
+                        check(probe, operation, __FILE__, __LINE__);
+                    }
+                }
+            }
             throw Exhausted(k_pin, operation);
+        }
         case PinStatus::unavailable:
             (void)cudaGetLastError();
             throw PinUnavailable(std::string(operation) + " failed: " + cudaGetErrorString(status));
@@ -309,10 +319,12 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
         std::byte* prev_base = pinned_base_;
         std::size_t prev_bytes = pinned_bytes_;
         if (prev_base) {
-            const auto delta = span > prev_bytes ? span - prev_bytes : 0;
-            (void)reserve_host(0, delta, floor);
             if (prev_base == data_ + first && prev_bytes == span) return true;
+            const auto delta = span > prev_bytes ? span - prev_bytes : 0;
+            Ledger::Grant delta_grant;
+            if (delta > 0) delta_grant = reserve_host(0, delta, floor);
             unpin();
+            delta_grant = {};
         }
         try {
             register_pages(data_ + first, span, reserve_host(0, span, floor));
@@ -322,6 +334,7 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
                 try {
                     register_pages(prev_base, prev_bytes, reserve_host(0, prev_bytes));
                 } catch (...) {
+                    if (perf_key) perf::state().note(perf_key, "cudaHostRegister_rollback_failed");
                 }
             }
             throw;
@@ -340,7 +353,10 @@ void PinnedHost::unregister_pages() {
         DeviceGuard guard(device_);
         CUDA_CHECK(cudaHostUnregister(pinned_base_));
     } catch (...) {
-        clear_views();
+        pinned_base_ = nullptr;
+        device_ptr_ = nullptr;
+        pinned_bytes_ = 0;
+        device_ = -1;
         throw;
     }
     pinned_base_ = nullptr;
@@ -494,6 +510,42 @@ std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes,
         if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
     }
     return {};
+}
+
+std::optional<SlicedPinnedHost> try_pin_sliced(std::size_t total_bytes, std::size_t slice_bytes,
+                                               std::size_t headroom_bytes, std::string* error_out,
+                                               const char* perf_key) {
+    if (error_out) error_out->clear();
+    if (total_bytes == 0 || slice_bytes == 0) {
+        if (error_out) *error_out = "requested sliced pin size must be nonzero";
+        return std::nullopt;
+    }
+    const std::size_t slice_count =
+        (total_bytes / slice_bytes) + ((total_bytes % slice_bytes) != 0 ? std::size_t{1} : 0);
+    if (slice_count == 0 || slice_count > SlicedPinnedHost::k_max_slices) {
+        if (error_out) {
+            *error_out = "requested sliced pin exceeds max slice count (" +
+                         std::to_string(SlicedPinnedHost::k_max_slices) + ")";
+        }
+        return std::nullopt;
+    }
+
+    SlicedPinnedHost out;
+    out.slices_.reserve(slice_count);
+    std::size_t offset_bytes = 0;
+    for (std::size_t s = 0; s < slice_count; ++s) {
+        const std::size_t chunk_bytes = std::min(slice_bytes, total_bytes - offset_bytes);
+        auto slice = try_pin(chunk_bytes, headroom_bytes, error_out, perf_key);
+        if (!slice || slice->device_ptr(error_out) == nullptr) {
+            out.reset();
+            return std::nullopt;
+        }
+        out.slices_.push_back(std::move(*slice));
+        offset_bytes += chunk_bytes;
+    }
+    out.total_bytes_ = total_bytes;
+    out.slice_bytes_ = slice_bytes;
+    return out;
 }
 
 std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes) {

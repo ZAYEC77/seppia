@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace seppia::models::nemochonk {
@@ -102,6 +103,10 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
                                   bool use_pruned_argmax, const weights::Dense* lm_head_override,
                                   int dsa_horizon_blocks, float* max_prob_out, int32_t slot_id) {
     auto sc = c.scope();
+    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && rt_.state().q8_workspace.data() != nullptr) {
+        q8_scope.emplace(rt_.state().q8_workspace.data(), rt_.state().q8_workspace.bytes());
+    }
     const ModelConfig& m = rt_.config();
     const ArchConfig& arch = rt_.arch();
     const int dim = m.hidden;
@@ -130,7 +135,7 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
 
     const __nv_bfloat16* e_cat = emb.data;
     nn::Tensor<__nv_bfloat16> e_norm{};
-    if (weights_->cfg.norm_strategy == MtpNormStrategy::megatron && weights_->enorm != nullptr) {
+    if (weights_->cfg.norm_strategy == MtpNormMode::megatron && weights_->enorm != nullptr) {
         e_norm = c.alloc<__nv_bfloat16>(rows, dim);
         nn::RmsNorm<__nv_bfloat16, float>{weights_->enorm, m.rms_norm_eps}.forward(c, emb, e_norm);
         e_cat = e_norm.data;
@@ -138,7 +143,7 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
 
     const __nv_bfloat16* h_cat = h_in_dev;
     nn::Tensor<__nv_bfloat16> h_norm{};
-    if (weights_->cfg.norm_strategy == MtpNormStrategy::megatron && weights_->hnorm != nullptr) {
+    if (weights_->cfg.norm_strategy == MtpNormMode::megatron && weights_->hnorm != nullptr) {
         h_norm = c.alloc<__nv_bfloat16>(rows, dim);
         nn::RmsNorm<__nv_bfloat16, float>{weights_->hnorm, m.rms_norm_eps}.forward(
             c, nn::Tensor<const __nv_bfloat16>{h_in_dev, rows, dim}, h_norm);
@@ -576,6 +581,10 @@ void MtpDrafter::emit_batch_step(nn::Ctx& c, int rows, int bucket_slots, int ste
                                  __nv_bfloat16* h_out_dev, bool stochastic, bool use_pruned_argmax,
                                  const weights::Dense* lm_head_override) const {
     auto sc = c.scope();
+    std::optional<kernels::dense::Q8WorkspaceScope> q8_scope;
+    if (!c.is_measuring() && rt_.state().q8_workspace.data() != nullptr) {
+        q8_scope.emplace(rt_.state().q8_workspace.data(), rt_.state().q8_workspace.bytes());
+    }
     const ModelConfig& m = rt_.config();
     const ArchConfig& arch = rt_.arch();
     const int dim = m.hidden;
@@ -595,7 +604,7 @@ void MtpDrafter::emit_batch_step(nn::Ctx& c, int rows, int bucket_slots, int ste
 
     const __nv_bfloat16* e_cat = emb.data;
     nn::Tensor<__nv_bfloat16> e_norm{};
-    if (weights_->cfg.norm_strategy == MtpNormStrategy::megatron && weights_->enorm != nullptr) {
+    if (weights_->cfg.norm_strategy == MtpNormMode::megatron && weights_->enorm != nullptr) {
         e_norm = c.alloc<__nv_bfloat16>(rows, dim);
         nn::RmsNorm<__nv_bfloat16, float>{weights_->enorm, m.rms_norm_eps}.forward(c, emb, e_norm);
         e_cat = e_norm.data;
@@ -603,7 +612,7 @@ void MtpDrafter::emit_batch_step(nn::Ctx& c, int rows, int bucket_slots, int ste
 
     const __nv_bfloat16* h_cat = h_in_dev;
     nn::Tensor<__nv_bfloat16> h_norm{};
-    if (weights_->cfg.norm_strategy == MtpNormStrategy::megatron && weights_->hnorm != nullptr) {
+    if (weights_->cfg.norm_strategy == MtpNormMode::megatron && weights_->hnorm != nullptr) {
         h_norm = c.alloc<__nv_bfloat16>(rows, dim);
         nn::RmsNorm<__nv_bfloat16, float>{weights_->hnorm, m.rms_norm_eps}.forward(
             c, nn::Tensor<const __nv_bfloat16>{h_in_dev, rows, dim}, h_norm);

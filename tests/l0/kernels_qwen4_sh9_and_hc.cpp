@@ -1,3 +1,4 @@
+#include "l0_q8.h"
 #include "l0_quant_helpers.h"
 
 #include "core/convert.h"
@@ -146,7 +147,7 @@ bool test_sh9_hc_post_combine_pdl_and_graph_parity(const GpuContext& ctx, Rng& r
                 }
                 const auto q8 = x_q8_ready ? dense::q8_1_scratch(0) : dense::Q8Scratch{};
 
-                auto run_chain = [&](const moe::LaunchPolicy& pol,
+                auto run_chain = [&](const moe::LaunchConfig& pol,
                                      DeviceArray<uint16_t>& hc_st,
                                      DeviceArray<uint16_t>& hc_n) {
                     d_ws.poison(0xFF, stream);
@@ -740,6 +741,7 @@ int main(int argc, char** argv) {
     }
     return seppia::test::run("kernels_qwen4_sh9_and_hc", [fast] {
         GpuContext ctx;
+        TestQ8Workspace q8_ws(ctx.stream.get());
         Rng rng(202612183ULL);
         bool ok = true;
         ok &= test_sh9_hc_post_combine_pdl_and_graph_parity(ctx, rng);

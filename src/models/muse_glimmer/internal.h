@@ -241,7 +241,7 @@ struct State {
     cuda::Arena swa_stash_arena;
     std::vector<void*> swa_k_stash;
     std::vector<void*> swa_v_stash;
-    kernels_mg::SwaLayerRingDesc* dev_swa_descs = nullptr;
+    kernels_mg::SwaLayerRingArgs* dev_swa_descs = nullptr;
     kernels::TreeCommit* dev_swa_flush_commit = nullptr;
     kernels::SlotInput* dev_swa_flush_slots = nullptr;
     int32_t* dev_swa_flush_accepted = nullptr;
@@ -279,6 +279,8 @@ struct State {
     int64_t win_slot_stride = 0;
 
     cuda::Arena slot_meta_arena;
+    cuda::DeviceBuffer q8_workspace;
+    std::size_t decode_scratch_min_bytes = 0;
     int32_t* dev_block_tables = nullptr;
     int32_t* dev_batch_tokens = nullptr;
     kernels::TreeSpec* dev_batch_slot_trees = nullptr;
@@ -331,6 +333,8 @@ struct State {
     kernels::SlotInput* host_swa_flush_slots_pinned = nullptr;
     int32_t* host_swa_flush_accepted_pinned = nullptr;
     kernels::SlotTreeCommit* host_swa_flush_commits_pinned = nullptr;
+    cuda::Event ev_flush_h2d_done;
+    bool flush_h2d_in_flight = false;
     int32_t* host_h2d_i32_ring_pinned = nullptr;
     int host_h2d_i32_ring_pos = 0;
     uint32_t* host_bitmask_pinned = nullptr;
@@ -411,8 +415,9 @@ class Runtime final : public ModelRuntime {
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
                            std::size_t vram_floor_bytes = 0) override;
-    int grow_kv_pages(int target_pages) override;
-    int shrink_kv_pages(int target_pages) override;
+    int grow_kv_pages(int target_pages, int min_target_pages = 0) override;
+    int shrink_kv_pages(int target_pages, bool release_to_driver = false) override;
+    void clamp_max_ctx_tokens(int new_max_ctx_tokens) override;
 
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
@@ -463,7 +468,7 @@ class Runtime final : public ModelRuntime {
     KvMemoryStats kv_memory_stats() const noexcept override;
 
     void flush_pending_swa_if_needed(Stream s);
-    void invalidate_step_graphs() noexcept { step_graphs_.clear(); }
+    void invalidate_step_graphs() noexcept { step_graphs_.clear(stream_.get()); }
     uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
     std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }
 

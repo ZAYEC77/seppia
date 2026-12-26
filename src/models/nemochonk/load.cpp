@@ -1,5 +1,7 @@
 #include "models/nemochonk/load.h"
 
+#include "core/admission.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
@@ -1559,7 +1561,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         SEPPIA_CHECK(backed > 0, "nemochonk::load: missing EXL3 expert cache source");
     };
 
-    std::vector<SpillMoeLayerDesc> spill_descs;
+    std::vector<SpillLayerSpec> spill_descs;
     std::vector<int> spill_layer_blocks;
     std::vector<std::shared_ptr<const void>> spill_host_owners;
     std::vector<MmapAdviseEntry> mmap_advise_entries;
@@ -1609,7 +1611,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const bool use_file_mmap_spill =
         use_hybrid_spill && !has_st_exl3 && !has_gguf_nvfp4 && !planned_spilled_blocks.empty() &&
         (cfg.memory_plan.expert_backing == gpu::ExpertBacking::file_mmap ||
-         !os::has_ram_headroom(total_spilled_host_bytes, k_host_ram_floor) ||
+         cuda::available_ram_above_floor(k_host_ram_floor) < total_spilled_host_bytes ||
          total_spilled_host_bytes > os::host_pin_limit_bytes());
 
     std::shared_ptr<RepackedMxfp4Owner> repacked_st_mmap;
@@ -1640,7 +1642,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             const std::array<std::size_t, k_spill_planes>& plane_strides, int clamped_slots,
             bool is_unpinned, const os::MappedFile* w1_file = nullptr,
             const os::MappedFile* w2_file = nullptr) {
-            SpillMoeLayerDesc desc{};
+            SpillLayerSpec desc{};
             desc.layer = lw.block_idx;
             desc.vram_slots = clamped_slots;
             const std::size_t mi = static_cast<std::size_t>(lw.moe_index);
@@ -1724,9 +1726,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                         dev_out = static_cast<const std::byte*>(pin->device_ptr());
                         return std::move(*pin);
                     }
-                    SEPPIA_CHECK(
-                        os::has_ram_headroom(pending_unpinned_bytes + bytes, k_host_ram_floor),
-                        "nemochonk::load: insufficient host RAM headroom for spilled experts");
+                    if (!os::has_ram_headroom(pending_unpinned_bytes + bytes, k_host_ram_floor)) {
+                        throw admission::Exhausted(
+                            {admission::ResourceKind::ram},
+                            "nemochonk::load: insufficient host RAM headroom for spilled experts",
+                            {}, pending_unpinned_bytes + bytes);
+                    }
                     pending_unpinned_bytes += bytes;
                     unpinned_out = true;
                     if (!noted_unpinned_host) {
@@ -1746,8 +1751,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                   "(layer %d, %s, requested %.1f MiB): ",
                                   lw.block_idx, tag,
                                   static_cast<double>(bytes) / static_cast<double>(std::size_t{1} << 20));
-                    SEPPIA_CHECK(false, std::string(hdr) +
-                                            (pin_err.empty() ? "unknown error" : pin_err));
+                    const std::string msg =
+                        std::string(hdr) + (pin_err.empty() ? "unknown error" : pin_err);
+                    throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {},
+                                               bytes);
                 }
                 dev_out = static_cast<const std::byte*>(dev);
                 return std::move(*pin);
@@ -2179,10 +2186,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     std::string pin_err;
                     auto pin = cuda::try_pin(bytes, os::host_pin_headroom_bytes(), &pin_err);
                     void* dev = pin ? pin->device_ptr(&pin_err) : nullptr;
-                    SEPPIA_CHECK(
-                        pin.has_value() && dev != nullptr,
-                        "nemochonk::load: failed to pin host RAM for EXL3 experts (" +
-                            std::string(tag) + "): " + (pin_err.empty() ? "unknown error" : pin_err));
+                    if (!pin.has_value() || dev == nullptr) {
+                        const std::string msg =
+                            "nemochonk::load: failed to pin host RAM for EXL3 experts (" +
+                            std::string(tag) + "): " +
+                            (pin_err.empty() ? "unknown error" : pin_err);
+                        throw admission::Exhausted({admission::ResourceKind::pin}, msg.c_str(), {},
+                                                   bytes);
+                    }
                     void* host = pin->data();
                     exl3_host_bytes += bytes;
                     w->moe_pinned.push_back(std::move(*pin));
@@ -2391,7 +2402,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 mexp.gate_up = weights::GateUpLayout::nongated;
                 spill_host_owners.push_back(std::move(h1));
                 spill_host_owners.push_back(std::move(h2));
-                SpillMoeLayerDesc desc{};
+                SpillLayerSpec desc{};
                 desc.layer = n_blocks;
                 desc.vram_slots = std::clamp(spill_plan.mtp_vram_slots, 1, m.experts - 1);
                 desc.slot_weight = k_mtp_moe_slot_weight;
@@ -2512,7 +2523,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         scfg.use_l2_prefetch = true;
         scfg.use_vmm = cfg.kv_grow && cuda::vmm_supported();
         if (scfg.use_vmm) {
-            for (SpillMoeLayerDesc& d : spill_descs) {
+            for (SpillLayerSpec& d : spill_descs) {
                 d.initial_slots = std::min(d.vram_slots, d.shape.top_k);
             }
         }

@@ -302,7 +302,9 @@ void test_json_and_gguf_probe() {
     SEPPIA_TEST_EQ(fp.default_kv_format, kv::Format::fp8);
     SEPPIA_TEST_CHECK(fp.prefer_default_kv_format);
     SEPPIA_TEST_CHECK(fp.has_slot_checkpoints);
-    SEPPIA_TEST_EQ(fp.bytes_per_slot_state, std::size_t{78} << 20);
+    const std::size_t expected_sampler_slot =
+        models::sampler_per_slot_state_bytes(det_hf.config.vocab_size);
+    SEPPIA_TEST_EQ(fp.bytes_per_slot_state, (std::size_t{78} << 20) + expected_sampler_slot);
     SEPPIA_TEST_EQ(fp.bytes_per_checkpoint, std::size_t{78} << 20);
     SEPPIA_TEST_EQ(fp.vision_dynamic_peak_bytes, 0u);
     SEPPIA_TEST_EQ(fp.vision_bytes, 0u);
@@ -311,7 +313,9 @@ void test_json_and_gguf_probe() {
     gguf_fpin.model_path = gguf_path;
     gguf_fpin.config = det_gguf.config;
     const gpu::ModelFootprint fp_gguf = models::probe_footprint(det_gguf, gguf_fpin);
-    SEPPIA_TEST_EQ(fp_gguf.bytes_per_slot_state, std::size_t{78} << 20);
+    SEPPIA_TEST_EQ(fp_gguf.bytes_per_slot_state,
+                   (std::size_t{78} << 20) +
+                       models::sampler_per_slot_state_bytes(det_gguf.config.vocab_size));
     SEPPIA_TEST_EQ(fp_gguf.bytes_per_checkpoint, std::size_t{78} << 20);
 
     const auto fp8_idx = static_cast<std::size_t>(kv::Format::fp8);
@@ -512,11 +516,11 @@ void test_verbatim_chat_template_and_prompt_metadata() {
     SEPPIA_TEST_EQ(dialect.required_stops[1], mg::k_eot_token);
     SEPPIA_TEST_CHECK(dialect.allow_bare_recipient_switch);
     SEPPIA_TEST_CHECK(dialect.inject_json_schema_in_system);
-    SEPPIA_TEST_EQ(dialect.effort_policy, text::EffortPolicy::four_tier_lmhx);
+    SEPPIA_TEST_EQ(dialect.effort_policy, text::EffortMode::four_tier_lmhx);
 
     const text::ChatFormat fmt = test::make_muse_glimmer_chat_format();
     SEPPIA_TEST_EQ(fmt.dialect().name, std::string_view("muse_glimmer"));
-    SEPPIA_TEST_EQ(fmt.dialect().effort_policy, text::EffortPolicy::four_tier_lmhx);
+    SEPPIA_TEST_EQ(fmt.dialect().effort_policy, text::EffortMode::four_tier_lmhx);
 
     const auto bos_id = fmt.tokenizer().bos_token_id();
     const auto eos_id = fmt.tokenizer().token_id("<|end_of_text|>");
@@ -759,7 +763,10 @@ void test_concurrent_probe_and_chat_tsan() {
                     fpin.facts.cc_major = 12;
                     fpin.facts.has_fp8 = true;
                     const gpu::ModelFootprint fp = models::probe_footprint(det_gguf, fpin);
-                    SEPPIA_TEST_EQ(fp.bytes_per_slot_state, std::size_t{78} << 20);
+                    SEPPIA_TEST_EQ(fp.bytes_per_slot_state,
+                                   (std::size_t{78} << 20) +
+                                       models::sampler_per_slot_state_bytes(
+                                           det_gguf.config.vocab_size));
 
                     const auto mapped = mg::build_safetensors_key_map(sample_keys, default_params);
                     SEPPIA_TEST_EQ(mapped.size(), sample_keys.size());
@@ -1280,7 +1287,7 @@ void test_issue598_commentary_backtick_and_grammar() {
     }
 
     {
-        text::GrammarEngine engine(byte_fmt);
+        text::GrammarCache engine(byte_fmt);
         const text::Tokenizer& tok = byte_fmt.tokenizer();
         const std::string weather_xml =
             "<atem:function_calls>\n"
