@@ -1034,6 +1034,14 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
     CUDA_CHECK(cudaMemsetAsync(batch_params_dev_, 0, sizeof(BatchDeviceParams), stream));
+    if (shared_.q8_workspace_dev == nullptr ||
+        shared_.q8_workspace_bytes < seppia::kernels::dense::q8_workspace_bytes()) {
+        q8_workspace_owned_ = cuda::DeviceBuffer(seppia::kernels::dense::q8_workspace_bytes());
+        seppia::kernels::dense::init_q8_workspace(q8_workspace_owned_.data(),
+                                                  q8_workspace_owned_.bytes(), stream);
+        shared_.q8_workspace_dev = q8_workspace_owned_.data();
+        shared_.q8_workspace_bytes = q8_workspace_owned_.bytes();
+    }
     cuda::sync_setup(stream);
     uploader.release_gpu();
     stage.reset();
@@ -1042,6 +1050,15 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         perf::state().note("unpinned_host", "dflash2: cascade IO staging fell back to pageable");
     }
     cascade_io_pinned_ = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(k_cascade_io_bytes);
+    auto batch_pinned = cuda::try_pin(sizeof(BatchDeviceParams));
+    if (!batch_pinned) {
+        perf::state().note("unpinned_host", "dflash2: batch params buffer fell back to pageable");
+    }
+    batch_io_pinned_ = batch_pinned ? std::move(*batch_pinned)
+                                    : cuda::PinnedHost::unpinned(sizeof(BatchDeviceParams));
+    batch_draft_done_ = cuda::Event::create();
+    batch_commit_h2d_done_ = cuda::Event::create();
+    batch_draft_h2d_done_ = cuda::Event::create();
     init_shortlist(plan, selected->compact, stream);
     cuda::sync_setup(stream);
     SEPPIA_CHECK(workspace_bytes() == choice.device_bytes, "dflash2: retained placement mismatch");

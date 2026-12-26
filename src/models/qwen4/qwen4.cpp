@@ -91,6 +91,9 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     state_->prefill_draft_event = cuda::Event::create();
     state_->prefill_tok_done[0] = cuda::Event::create();
     state_->prefill_tok_done[1] = cuda::Event::create();
+    state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
+    kernels::dense::init_q8_workspace(state_->q8_workspace.data(), state_->q8_workspace.bytes(),
+                                      stream_.get());
     state_->num_full = num_full_layers(model_);
     state_->num_gdn = num_gdn_layers(model_);
     const int idx_ratio =
@@ -599,11 +602,6 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
             gdn_ct_bytes > 0 ? model::bump_offset(b, gdn_ct_bytes, k_align_bytes) : 0;
 
         state_->fixed_io_arena.resize(b.used_bytes(k_align_bytes), stream_.get());
-        if (!state_->q8_workspace.data()) {
-            state_->q8_workspace = cuda::DeviceBuffer(kernels::dense::q8_workspace_bytes());
-            kernels::dense::init_q8_workspace(state_->q8_workspace.data(),
-                                              state_->q8_workspace.bytes(), stream_.get());
-        }
         state_->step_in_dev = reinterpret_cast<StepInDev*>(state_->fixed_io_arena.at(o_step_in));
         state_->step_out_dev = reinterpret_cast<StepOutDev*>(state_->fixed_io_arena.at(o_step_out));
         state_->dev_tree_spec =
